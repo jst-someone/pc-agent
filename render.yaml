@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: remote-pc-relay
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: HOST
+        value: "0.0.0.0"
+      - key: RELAY_ALLOW_NEW_IDS
+        value: "1"

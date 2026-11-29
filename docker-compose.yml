@@ -1,0 +1,17 @@
+services:
+  relay:
+    build: .
+    container_name: remote-pc-relay
+    restart: unless-stopped
+    ports:
+      - "8766:8766"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8766"
+      RELAY_SECRETS_FILE: "/data/relay_secrets.json"
+      RELAY_ALLOW_NEW_IDS: "1"
+    volumes:
+      - relay_data:/data
+
+volumes:
+  relay_data:
