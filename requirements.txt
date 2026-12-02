@@ -3,3 +3,8 @@ pyautogui>=0.9.54
 websockets>=12.0
 pystray>=0.19.5
 pillow>=10.3.0
+numpy>=1.26.0
+send2trash>=1.8.3
+cryptography>=42.0.0
+# Optional for faster hardware-accelerated JPEG capture:
+# PyTurboJPEG>=1.7.0

@@ -31,16 +31,17 @@
 - Windows limitation: UAC prompts, the lock screen, and elevated windows can't be seen or
   controlled unless the agent itself runs as Administrator.
 
-## Running on startup (after reboot / shutdown)
+## Running on startup (after reboot / login)
 
-Run `install_startup.ps1` in PowerShell to register the `RemotePCAgent` Windows Task Scheduler startup task:
+Run `install_startup.ps1` in PowerShell to register the `RemotePCAgent` Windows Task Scheduler task:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install_startup.ps1
 ```
 
-- Starts automatically on every Windows boot + login (even on laptop battery, with auto-restart on failure).
-- Run `uninstall_startup.ps1` to remove it.
+- Starts automatically whenever you **log into Windows** (`-AtLogOn`, even on laptop battery, with auto-restart on failure). Note that after a fresh reboot, the agent is not reachable until a user logs in (unless `install_system_service.ps1` handles Lock Screen / `Winlogon`).
+- To enable **Lock Screen (`Win+L`) capture and remote Windows PIN unlock**, run `install_system_service.ps1` once as Administrator (`NT AUTHORITY\SYSTEM` `-AtStartup` task installed to `%ProgramData%\RemotePC`).
+- Run `uninstall_startup.ps1` (or `uninstall_system_service.ps1`) to remove them.
 - Note: Software cannot run while the laptop is completely powered off; to power on/wake the laptop remotely, enable **Wake-on-LAN** in BIOS/NIC settings and use **Wake PC (WoL)** in the Android app (works reliably from Sleep, and from Shutdown on Ethernet when BIOS WoL is enabled and Windows Fast Startup is off).
 
 ## Connecting over the Internet
@@ -49,21 +50,40 @@ Two options (both work with automatic LAN-first, Internet-fallback switching in 
 
 1. **Cloud / Self-hosted Relay (`relay_server.py`)** — works behind any router/NAT without port forwarding:
    - Host `relay_server.py` on any VPS or PaaS (e.g. Render, Railway, Fly.io; listens on `PORT` env var, default `8766`, supports `wss://` behind TLS).
+   - **Recommended hardening after registering your PC:**
+     - Persist registered PC hashes with `RELAY_SECRETS_FILE` (defaults to `relay_secrets.json` when writable) or seed them via `RELAY_SEED_SECRETS=<pc_id>=<relay_seed_hash>` (printed by `agent.py` at startup) on stateless hosts such as Render free tier.
+     - Set `RELAY_ALLOW_NEW_IDS=0` once your PC(s) are registered so strangers cannot claim new `pc_id`s after a restart.
+     - Set `RELAY_KEY` on both the relay and PC (`$env:RELAY_KEY=...`) to block unauthorized hosts from registering.
+     - Paired clients automatically prove authorization on `relay_connect` with a nonced HMAC (`relay_client_key`) shared during pairing; unauthenticated `relay_connect` is only allowed while the host's 2-minute **Pairing Mode** window is open.
    - On the PC: tray icon → **Configure Internet Relay...** → enter `wss://your-relay-host` (or set `REMOTE_PC_RELAY_URL`).
-   - Pair once on LAN (or via Relay using the **PC ID** shown in tray → **Show pairing PIN & IP**).
+   - Pair once on LAN (or via Relay while **Pairing Mode** is open, using the **PC ID** shown in tray → **Show pairing PIN & IP**).
 2. **Direct Tunnel / VPN (`wss://` or `ws://`)**:
-   - Run a Cloudflare Tunnel (`cloudflared tunnel ...`), Tailscale, or router port-forward, and enter the `wss://` / `ws://` URL in the Android app's **Internet Setup**.
+   - Run Tailscale, a Cloudflare Tunnel (`cloudflared tunnel ...`), or a WireGuard VPN, and enter the `wss://` / `ws://` URL in the Android app's **Internet Setup**.
 
 ## Features
 
-- Live screen view (JPEG with quality/resolution presets; unchanged screens aren't re-sent)
-- Live cursor tracking + multi-monitor switching
-- Mouse: move, relative trackpad move, click, right-click, double-click, drag, vertical & horizontal scroll
-- Keyboard: any text (including non-English characters), sticky modifiers (Ctrl/Alt/Shift), + Enter/Esc/Tab/arrows/Win and shortcuts
-- Phone → PC file transfer to `%USERPROFILE%\Downloads\RemotePC_Received`
-  (arrives as `.part`, renamed when complete; existing names are never overwritten; 2 GB max)
+- Live screen view (JPEG with quality/resolution presets; unchanged screens aren't re-sent) + live cursor tracking & multi-monitor switching
+- Mouse & Keyboard input (Touch/Trackpad, pinch-to-zoom, drag toggle, non-English text, sticky Ctrl/Alt/Shift modifiers, shortcuts)
+- Bidirectional file transfer:
+  - Phone → PC uploads to `%USERPROFILE%\Documents\Remote PC` (arrives as `.part`, renamed on completion, up to 2 GB)
+  - PC → Phone file browser & downloads, folder creation, rename, and soft delete to Windows Recycle Bin
+- PC monitoring & quick tools: CPU/RAM/GPU/disk/battery/temp stats, running process Task Manager (with confirmation & critical-process protection), installed app launcher, startup inspection, Keep-Awake toggle, quick power actions, and assistant queries
+- WASAPI PC audio streaming (PC → Phone playback)
+- Android Notification Mirroring (via Android Notification Listener while app is active)
+- Bidirectional clipboard synchronization
+- Mobile Control (`mobile_viewer.py` / `start_mobile_viewer.bat`): control a paired Android phone from Windows (via Accessibility/Screen-Share over LAN/Relay or USB/Wireless ADB)
 - Auto-discovery on LAN/hotspot
+
+## Mobile Host & `WRITE_SECURE_SETTINGS`
+
+`WRITE_SECURE_SETTINGS` in the Android manifest is used exclusively by `MobileHostRuntime.ensureWirelessAdbOnWifi()` to keep `adb_wifi_enabled=1` turned on when your phone connects to trusted Wi-Fi (so continuous Wireless ADB survives disconnects without manually toggling Developer Options).
+- It is **completely optional** — normal PC control and non-ADB Phone Host control work without it.
+- Android never prompts for this permission in UI; if you want continuous Wireless ADB re-enablement, grant it once via ADB:
+  ```powershell
+  adb shell pm grant com.example.remotepc android.permission.WRITE_SECURE_SETTINGS
+  ```
+  (`MobileViewer` → **ADB Mode** can run this grant automatically once connected.)
 
 ## Not included
 
-Bluetooth fallback, notification mirroring, PC → phone files, hardware video (H.264).
+Bluetooth fallback, hardware H.264/WebRTC video encoding.

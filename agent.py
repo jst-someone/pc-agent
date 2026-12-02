@@ -4,9 +4,12 @@ import ctypes
 import io
 import json
 import logging
+import os
+import secrets
 import socket
 import subprocess
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,35 +26,62 @@ if sys.platform == "win32":
             pass
 
 from capture import ScreenCapture
+from crypto_utils import E2E_MAGIC, RelayE2E, build_ssl_context, ensure_tls_cert, format_fingerprint
 from discovery import DiscoveryResponder
-from files import DOWNLOAD_MAGIC, FileReceiver, list_directory
+from files import (
+    DOWNLOAD_MAGIC,
+    FileReceiver,
+    delete_path,
+    is_path_allowed,
+    list_directory,
+    mkdir_path,
+    rename_path,
+    resolve_upload_directory,
+)
 from input_control import InputController
 from pairing import PairingManager
+from pc_audio import WasapiLoopbackStream
+from pc_monitor import ActivityRecorder, PCMonitor
 from tray import TrayIcon, _local_ips
 from win_helpers import (
+    LaserOverlay,
+    ensure_shell_send_menu,
     get_clipboard_seq,
     get_clipboard_text,
     get_uac_or_elevated_status,
+    get_volume_state,
+    lock_pc,
     set_clipboard_text,
+    set_volume_mute,
+    set_volume_percent,
+    sleep_pc,
 )
 
 HOST = "0.0.0.0"
 PORT = 8765
-DOWNLOADS_DIR = Path.home() / "Downloads" / "RemotePC_Received"
+BROKER_URL = "ws://127.0.0.1:8769"
+BROKER_KEY_PATH = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "RemotePC" / "broker.key"
+DOWNLOADS_DIR = Path.home() / "Documents" / "Remote PC"
 LOG_PATH = Path.home() / ".remote_pc_agent.log"
+IPC_INFO_PATH = Path.home() / ".remote_pc_ipc.json"
 AUTH_TIMEOUT_SECONDS = 15
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024  # incoming; file chunks from the app are 64 KB
 MAX_FILE_BYTES = 2 * 1024 ** 3
-CURSOR_HZ = 30
+CURSOR_HZ = 60
 
 log = logging.getLogger("agent")
 
 pairing = PairingManager()
 capture = ScreenCapture()
 input_ctrl = InputController()
+activity = ActivityRecorder()
+pc_monitor = PCMonitor(activity=activity)
+laser = LaserOverlay()
 tray = None
 connected_clients = {}  # ws -> device_id
+_hosting_enabled = True
 _mutex_handle = None
+BOOT_SESSION_ID = uuid.uuid4().hex[:12]
 # pyautogui/SendInput calls run on one dedicated thread (keeps order, keeps the stream smooth)
 _input_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="input")
 
@@ -68,6 +98,53 @@ def _acquire_single_instance() -> bool:
         return False
     _mutex_handle = handle
     return True
+
+
+def _release_single_instance():
+    global _mutex_handle
+    if sys.platform == "win32" and _mutex_handle:
+        try:
+            ctypes.windll.kernel32.CloseHandle(_mutex_handle)
+        except Exception:
+            pass
+        _mutex_handle = None
+
+
+def _stop_existing_agent_processes():
+    """Stop any running RemotePCAgent / agent.py instances before taking over."""
+    if sys.platform != "win32":
+        return
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.run(
+            ["schtasks", "/End", "/TN", "RemotePCAgent"],
+            capture_output=True,
+            timeout=5,
+            creationflags=flags,
+        )
+    except Exception:
+        pass
+
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    ps_script = (
+        f"$skip = @({my_pid}, {parent_pid}); "
+        "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { "
+        "$_.ProcessId -notin $skip -and ("
+        "$_.Name -ieq 'RemotePCAgent.exe' -or "
+        "(($_.Name -ieq 'python.exe' -or $_.Name -ieq 'pythonw.exe') -and $_.CommandLine -match 'agent\\.py')"
+        ") } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            capture_output=True,
+            timeout=8,
+            creationflags=flags,
+        )
+    except Exception:
+        pass
+    time.sleep(0.4)
 
 
 def _detect_mac_address() -> str:
@@ -105,6 +182,159 @@ def _detect_mac_address() -> str:
 
 
 MAC_ADDRESS = _detect_mac_address()
+CERT_FINGERPRINT = ""
+TLS_ENABLED = False
+
+
+def _prompt_pairing_approval(
+    device_name: str,
+    remote_ip: str,
+    default_preset: str = "standard",
+    default_expiry_days: int = 0,
+) -> tuple[bool, str, int]:
+    """Prompts on the Windows desktop to approve/deny a pairing request and choose preset & expiry."""
+    result = {"ok": False, "preset": default_preset, "days": default_expiry_days}
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+
+        root = tk.Tk()
+        root.title("Approve Device Pairing")
+        root.configure(bg="#0F172A")
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+
+        # Pack action buttons FIRST on the bottom edge so they can never be pushed off-screen
+        btn_row = tk.Frame(root, bg="#0F172A")
+        btn_row.pack(side="bottom", fill="x", padx=18, pady=(8, 16))
+
+        tk.Label(
+            root,
+            text="Allow Pairing Request?",
+            bg="#0F172A",
+            fg="#F8FAFC",
+            font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w", padx=18, pady=(16, 4))
+
+        tk.Label(
+            root,
+            text=f"Device: {device_name}\nAddress: {remote_ip}",
+            bg="#0F172A",
+            fg="#CBD5E1",
+            justify="left",
+            font=("Segoe UI", 10),
+        ).pack(anchor="w", padx=18, pady=(0, 12))
+
+        preset_map = [
+            ("standard", "Standard (Screen, Input, Files, Power — No Terminal)"),
+            ("view_only", "View only (Screen + Stats only)"),
+            ("full", "Full (All + Remote Terminal)"),
+        ]
+        preset_labels = [lbl for _, lbl in preset_map]
+        idx_p = next((i for i, (k, _) in enumerate(preset_map) if k == default_preset), 0)
+        preset_var = tk.StringVar(value=preset_labels[idx_p])
+
+        tk.Label(root, text="Permission preset:", bg="#0F172A", fg="#94A3B8", font=("Segoe UI", 9)).pack(anchor="w", padx=18)
+        ttk.Combobox(root, textvariable=preset_var, values=preset_labels, state="readonly", width=48).pack(fill="x", padx=18, pady=(2, 10))
+
+        exp_map = [(0, "Never"), (7, "7 days"), (30, "30 days"), (90, "90 days")]
+        exp_labels = [lbl for _, lbl in exp_map]
+        idx_e = next((i for i, (d, _) in enumerate(exp_map) if d == default_expiry_days), 0)
+        exp_var = tk.StringVar(value=exp_labels[idx_e])
+
+        tk.Label(root, text="Token expiry:", bg="#0F172A", fg="#94A3B8", font=("Segoe UI", 9)).pack(anchor="w", padx=18)
+        ttk.Combobox(root, textvariable=exp_var, values=exp_labels, state="readonly", width=24).pack(anchor="w", padx=18, pady=(2, 10))
+
+        def _accept():
+            p_lbl = preset_var.get()
+            result["preset"] = next((k for k, l in preset_map if l == p_lbl), default_preset)
+            e_lbl = exp_var.get()
+            result["days"] = next((d for d, l in exp_map if l == e_lbl), default_expiry_days)
+            result["ok"] = True
+            root.destroy()
+
+        def _deny():
+            result["ok"] = False
+            root.destroy()
+
+        tk.Button(
+            btn_row, text="Approve / Allow", command=_accept, bg="#16A34A", fg="white",
+            relief="flat", padx=18, pady=7, font=("Segoe UI", 10, "bold"),
+        ).pack(side="right", padx=(8, 0))
+        tk.Button(
+            btn_row, text="Deny", command=_deny, bg="#334155", fg="#F8FAFC",
+            relief="flat", padx=16, pady=7, font=("Segoe UI", 10),
+        ).pack(side="right")
+
+        root.update_idletasks()
+        w = max(460, root.winfo_reqwidth() + 12)
+        h = root.winfo_reqheight() + 8
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        root.resizable(False, False)
+        root.bind("<Return>", lambda _e: _accept())
+        root.bind("<Escape>", lambda _e: _deny())
+
+        root.protocol("WM_DELETE_WINDOW", _deny)
+        root.after(60000, _deny)
+        root.mainloop()
+        return result["ok"], result["preset"], result["days"]
+    except Exception:
+        if sys.platform == "win32":
+            rc = ctypes.windll.user32.MessageBoxW(
+                0,
+                f"Allow '{device_name}' ({remote_ip}) to pair with this PC?",
+                "Remote PC Agent",
+                0x04 | 0x20 | 0x40000,  # MB_YESNO | MB_ICONQUESTION | MB_TOPMOST
+            )
+            return (rc == 6), default_preset, default_expiry_days
+        return True, default_preset, default_expiry_days
+
+
+class _E2EWebSocket:
+    """Transparent AES-256-GCM proxy over a Relay WebSocket."""
+
+    def __init__(self, inner_ws, e2e: RelayE2E | None = None):
+        self._inner = inner_ws
+        self.e2e = e2e
+        self.e2e_active = False
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def send(self, data):
+        if self.e2e_active and self.e2e is not None:
+            if isinstance(data, str):
+                data = self.e2e.encrypt_text(data)
+            elif isinstance(data, (bytes, bytearray)):
+                data = self.e2e.encrypt_binary(bytes(data))
+        return await self._inner.send(data)
+
+    async def recv(self):
+        raw = await self._inner.recv()
+        if isinstance(raw, (bytes, bytearray)):
+            b = bytes(raw)
+            if self.e2e is not None and b.startswith(E2E_MAGIC):
+                self.e2e_active = True
+                return self.e2e.decrypt_binary(b)
+            return raw
+        if isinstance(raw, str) and self.e2e is not None and '"e2e"' in raw:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj.get("type") == "e2e":
+                self.e2e_active = True
+                return self.e2e.decrypt_text(obj)
+        return raw
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return await self.recv()
+        except websockets.ConnectionClosed:
+            raise StopAsyncIteration
 
 
 async def run_input(fn, *args):
@@ -123,16 +353,23 @@ def _button(v):
 
 
 _POWER_COMMANDS = {
-    "sleep": ["rundll32.exe", "powrprof.dll,SetSuspendState", "0", "1", "0"],
     "restart": ["shutdown", "/r", "/t", "10", "/c", "Remote PC Agent: restart requested"],
     "shutdown": ["shutdown", "/s", "/t", "10", "/c", "Remote PC Agent: shutdown requested"],
 }
 
 
 def _run_power_cmd(action: str):
-    """Execute a Windows power management command (sleep, restart, shutdown)."""
+    """Execute a Windows power management command (lock, sleep, restart, shutdown)."""
+    if sys.platform != "win32":
+        return
+    if action == "lock":
+        lock_pc()
+        return
+    if action == "sleep":
+        sleep_pc()
+        return
     cmd = _POWER_COMMANDS.get(action)
-    if cmd and sys.platform == "win32":
+    if cmd:
         subprocess.Popen(
             cmd,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -150,8 +387,179 @@ def _read_tail_logs(max_lines: int = 100) -> str:
         return f"(failed to read log: {e})"
 
 
-async def handle_command(ws, receiver, held_buttons, held_keys, data, clip_state=None):
+class _WinlogonBridge:
+    """Bridges frames and input via the LocalSystem broker while Windows is on Winlogon."""
+
+    def __init__(self):
+        self.ws = None
+        self.task = None
+        self.is_active = False
+
+    @staticmethod
+    def _read_key() -> str:
+        try:
+            if BROKER_KEY_PATH.exists():
+                return BROKER_KEY_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        return ""
+
+    async def start(self, client_ws, stream_gate: asyncio.Event) -> bool:
+        if self.is_active:
+            return True
+        secret = self._read_key()
+        if not secret:
+            return False
+        try:
+            bws = await websockets.connect(BROKER_URL, max_size=MAX_MESSAGE_BYTES, open_timeout=2)
+            await bws.send(json.dumps({"type": "broker_auth", "secret": secret}))
+            ack = json.loads(await asyncio.wait_for(bws.recv(), timeout=2))
+            if ack.get("type") != "broker_ok":
+                await bws.close()
+                return False
+            await bws.send(json.dumps({"type": "start_winlogon"}))
+            self.ws = bws
+            self.is_active = True
+
+            async def _pump():
+                try:
+                    async for msg in bws:
+                        if isinstance(msg, (bytes, bytearray)) and stream_gate.is_set():
+                            await client_ws.send(bytes(msg))
+                except (asyncio.CancelledError, websockets.ConnectionClosed):
+                    pass
+                finally:
+                    self.is_active = False
+
+            self.task = asyncio.create_task(_pump())
+            log.info("Winlogon SYSTEM bridge activated")
+            return True
+        except Exception as e:
+            log.debug("Winlogon SYSTEM bridge unavailable: %s", e)
+            await self.stop()
+            return False
+
+    async def forward(self, data: dict):
+        if self.ws is not None and self.is_active:
+            try:
+                await self.ws.send(json.dumps(data))
+            except Exception:
+                pass
+
+    async def send_sas(self) -> bool:
+        if self.ws is not None and self.is_active:
+            try:
+                await self.ws.send(json.dumps({"type": "send_sas"}))
+                return True
+            except Exception:
+                pass
+        secret = self._read_key()
+        if not secret:
+            return False
+        try:
+            async with websockets.connect(BROKER_URL, open_timeout=2) as bws:
+                await bws.send(json.dumps({"type": "broker_auth", "secret": secret}))
+                ack = json.loads(await asyncio.wait_for(bws.recv(), timeout=2))
+                if ack.get("type") == "broker_ok":
+                    await bws.send(json.dumps({"type": "send_sas"}))
+                    return True
+        except Exception:
+            pass
+        return False
+
+    async def stop(self):
+        self.is_active = False
+        bws = self.ws
+        self.ws = None
+        if bws is not None:
+            try:
+                await bws.send(json.dumps({"type": "stop_winlogon"}))
+            except Exception:
+                pass
+            try:
+                await bws.close()
+            except Exception:
+                pass
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None
+
+
+_WINLOGON_FORWARDED = {
+    "mouse_move",
+    "mouse_rel",
+    "click",
+    "double_click",
+    "drag_start",
+    "drag_end",
+    "scroll",
+    "key_text",
+    "key_special",
+    "hotkey",
+}
+
+
+def _show_desktop_notification(title: str, body: str):
+    """Shows a non-blocking Windows notification safely passing text via env vars."""
+    if sys.platform != "win32":
+        return
+    try:
+        env = dict(os.environ)
+        env["RPC_TITLE"] = (title or "Mobile Notification")[:80]
+        env["RPC_BODY"] = (body or "")[:200]
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$n = New-Object System.Windows.Forms.NotifyIcon; "
+            "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+            "$n.Visible = $true; "
+            "$n.ShowBalloonTip(4000, $env:RPC_TITLE, $env:RPC_BODY, [System.Windows.Forms.ToolTipIcon]::Info); "
+            "Start-Sleep -Milliseconds 4200; $n.Dispose()"
+        )
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        pass
+
+
+_INPUT_CMDS = {
+    "mouse_move", "mouse_rel", "click", "double_click", "drag_start", "drag_end",
+    "scroll", "key_text", "key_special", "key_down", "key_up", "hotkey", "send_sas",
+}
+
+
+async def handle_command(
+    ws,
+    receiver,
+    held_buttons,
+    held_keys,
+    data,
+    clip_state=None,
+    stream_gate=None,
+    bridge=None,
+    device_id=None,
+    audio_ctrl=None,
+):
     t = data.get("type")
+    perms = pairing.get_device_permissions(device_id)
+
+    async def _deny(perm_name: str):
+        await ws.send(json.dumps({"type": "permission_denied", "permission": perm_name, "command": t}))
+
+    if t in _INPUT_CMDS and not perms.get("input", True):
+        await _deny("input")
+        return
+
+    if t == "send_sas":
+        if bridge is not None:
+            await bridge.send_sas()
+        return
+    if bridge is not None and bridge.is_active and t in _WINLOGON_FORWARDED:
+        await bridge.forward(data)
+        return
     if t == "mouse_move":
         await run_input(
             input_ctrl.move,
@@ -168,8 +576,15 @@ async def handle_command(ws, receiver, held_buttons, held_keys, data, clip_state
         if dx or dy:
             await run_input(input_ctrl.move_rel, dx, dy)
     elif t == "click":
-        await run_input(input_ctrl.click, _button(data.get("button")))
+        b = _button(data.get("button"))
+        if b in held_buttons:
+            held_buttons.discard(b)
+            await run_input(input_ctrl.mouse_up, b)
+        await run_input(input_ctrl.click, b)
     elif t == "double_click":
+        if "left" in held_buttons:
+            held_buttons.discard("left")
+            await run_input(input_ctrl.mouse_up, "left")
         await run_input(input_ctrl.double_click)
     elif t == "drag_start":
         b = _button(data.get("button"))
@@ -203,15 +618,27 @@ async def handle_command(ws, receiver, held_buttons, held_keys, data, clip_state
     elif t == "hotkey":
         await run_input(input_ctrl.hotkey, data.get("keys"))
     elif t == "power":
+        if not perms.get("power", True):
+            await _deny("power")
+            return
         action = data.get("action", "")
-        if action in _POWER_COMMANDS:
+        if action in ("lock", "sleep") or action in _POWER_COMMANDS:
             log.info("Power command: %s", action)
+            activity.record("power", f"Power action: {action}", device_id or "")
             await run_input(_run_power_cmd, action)
     elif t == "ping":
         # Latency probe — echo back with server timestamp
         await ws.send(json.dumps({"type": "pong", "id": data.get("id")}))
     elif t == "set_quality":
         capture.set_quality(data.get("fps"), data.get("jpeg_quality"), data.get("scale"))
+    elif t == "set_stream":
+        enabled = bool(data.get("enabled", True)) and perms.get("view_screen", True)
+        if stream_gate is not None:
+            if enabled:
+                stream_gate.set()
+            else:
+                stream_gate.clear()
+        await ws.send(json.dumps({"type": "stream_state", "enabled": enabled}))
     elif t == "set_monitor":
         if capture.set_monitor(data.get("index")):
             await ws.send(json.dumps({
@@ -229,11 +656,57 @@ async def handle_command(ws, receiver, held_buttons, held_keys, data, clip_state
                 "screen_h": capture.height,
             }))
     elif t == "ls":
-        res = await asyncio.to_thread(list_directory, data.get("path"))
+        if not perms.get("files", True):
+            await _deny("files")
+            return
+        res = await asyncio.to_thread(list_directory, data.get("path"), 400, pairing.allowed_folders)
         await ws.send(json.dumps(res))
     elif t == "file_meta":
-        await ws.send(json.dumps(receiver.start(data)))
+        if not perms.get("files", True):
+            await _deny("files")
+            return
+        if pairing.file_read_only:
+            await ws.send(json.dumps({"type": "file_error", "reason": "Read-only file access is enabled on PC"}))
+            return
+        receiver.directory = resolve_upload_directory(DOWNLOADS_DIR, pairing.allowed_folders)
+        meta_res = receiver.start(data)
+        if meta_res.get("type") in ("file_ready", "file_done"):
+            activity.record("file_upload", f"Receiving file {data.get('name', '')}", device_id or "")
+        await ws.send(json.dumps(meta_res))
+    elif t == "file_delete":
+        if not perms.get("files", True):
+            await _deny("files")
+            return
+        ok, msg = await asyncio.to_thread(
+            delete_path, data.get("path", ""), pairing.allowed_folders, pairing.file_read_only
+        )
+        if ok:
+            activity.record("file_delete", msg, device_id or "")
+        await ws.send(json.dumps({"type": "file_op_result", "action": "delete", "ok": ok, "message": msg}))
+    elif t == "file_rename":
+        if not perms.get("files", True):
+            await _deny("files")
+            return
+        ok, msg = await asyncio.to_thread(
+            rename_path, data.get("path", ""), data.get("new_name", ""), pairing.allowed_folders, pairing.file_read_only
+        )
+        if ok:
+            activity.record("file_rename", msg, device_id or "")
+        await ws.send(json.dumps({"type": "file_op_result", "action": "rename", "ok": ok, "message": msg}))
+    elif t == "file_mkdir":
+        if not perms.get("files", True):
+            await _deny("files")
+            return
+        ok, msg = await asyncio.to_thread(
+            mkdir_path, data.get("path", ""), data.get("name", ""), pairing.allowed_folders, pairing.file_read_only
+        )
+        if ok:
+            activity.record("file_mkdir", msg, device_id or "")
+        await ws.send(json.dumps({"type": "file_op_result", "action": "mkdir", "ok": ok, "message": msg}))
     elif t == "set_clipboard":
+        if not perms.get("clipboard", True):
+            await _deny("clipboard")
+            return
         text = data.get("text")
         if isinstance(text, str) and text:
             clipped = text[:32768]
@@ -245,12 +718,220 @@ async def handle_command(ws, receiver, held_buttons, held_keys, data, clip_state
     elif t == "get_logs":
         text = _read_tail_logs(data.get("lines", 100))
         await ws.send(json.dumps({"type": "logs", "text": text}))
+    elif t == "get_stats":
+        if not perms.get("system_info", True):
+            await _deny("system_info")
+            return
+        stats = await asyncio.to_thread(pc_monitor.get_stats, bool(data.get("include_sensors", True)))
+        await ws.send(json.dumps({"type": "stats_update", "stats": stats}))
+    elif t == "list_processes":
+        if not perms.get("system_info", True):
+            await _deny("system_info")
+            return
+        procs = await asyncio.to_thread(pc_monitor.list_processes, int(data.get("limit", 75)))
+        await ws.send(json.dumps({"type": "process_list", "processes": procs}))
+    elif t == "kill_process":
+        if not perms.get("power", True):
+            await _deny("power")
+            return
+        ok, msg = await asyncio.to_thread(pc_monitor.kill_process, data.get("pid"), device_id or "")
+        await ws.send(json.dumps({"type": "action_result", "action": "kill_process", "ok": ok, "message": msg}))
+    elif t == "list_apps":
+        if not perms.get("system_info", True):
+            await _deny("system_info")
+            return
+        apps = await asyncio.to_thread(pc_monitor.list_installed_apps, bool(data.get("force", False)))
+        await ws.send(json.dumps({"type": "app_list", "apps": apps}))
+    elif t == "launch_app":
+        if not perms.get("input", True):
+            await _deny("input")
+            return
+        ok, msg = await asyncio.to_thread(pc_monitor.launch_app, data.get("target", ""), device_id or "")
+        await ws.send(json.dumps({"type": "action_result", "action": "launch_app", "ok": ok, "message": msg}))
+    elif t == "list_startup":
+        if not perms.get("system_info", True):
+            await _deny("system_info")
+            return
+        items = await asyncio.to_thread(pc_monitor.list_startup_apps)
+        await ws.send(json.dumps({"type": "startup_list", "items": items}))
+    elif t == "set_keep_awake":
+        if not perms.get("power", True):
+            await _deny("power")
+            return
+        enabled = await asyncio.to_thread(pc_monitor.set_keep_awake, bool(data.get("enabled", True)), device_id or "")
+        if tray:
+            tray.update_menu()
+        await ws.send(json.dumps({"type": "keep_awake_state", "enabled": enabled}))
+    elif t == "get_activity":
+        if not perms.get("system_info", True):
+            await _deny("system_info")
+            return
+        items = activity.recent(int(data.get("limit", 80)))
+        await ws.send(json.dumps({"type": "activity_list", "items": items}))
+    elif t == "schedule_power":
+        if not perms.get("power", True):
+            await _deny("power")
+            return
+        ok, msg = pc_monitor.schedule_power(
+            data.get("action", "shutdown"),
+            int(data.get("delay_seconds", 60)),
+            _run_power_cmd,
+            device=device_id or "",
+        )
+        await ws.send(json.dumps({"type": "action_result", "action": "schedule_power", "ok": ok, "message": msg}))
+    elif t == "cancel_scheduled_power":
+        if not perms.get("power", True):
+            await _deny("power")
+            return
+        pc_monitor.cancel_scheduled_power()
+        await ws.send(json.dumps({"type": "action_result", "action": "cancel_scheduled_power", "ok": True, "message": "Cancelled scheduled power action"}))
+    elif t in ("assistant_query", "exec_command"):
+        if not perms.get("system_info", True):
+            await _deny("system_info")
+            return
+        q = data.get("query") if t == "assistant_query" else data.get("command", "")
+        allow_shell = bool(perms.get("terminal", False))
+        if t == "exec_command" and not allow_shell:
+            await _deny("terminal")
+            return
+        reply_text = await asyncio.to_thread(pc_monitor.run_assistant_query, str(q or ""), allow_shell, device_id or "")
+        await ws.send(json.dumps({"type": "assistant_reply", "query": str(q or ""), "text": reply_text}))
+    elif t == "exec_stream":
+        if not perms.get("terminal", False):
+            await _deny("terminal")
+            return
+        cmd = str(data.get("command", "")).strip()
+        shell = str(data.get("shell", "powershell")).lower()
+        if cmd:
+            asyncio.create_task(_stream_shell_command(ws, cmd, shell, device_id or ""))
+    elif t == "get_snippets":
+        await ws.send(json.dumps({"type": "snippets_list", "snippets": pc_monitor.SAVED_SNIPPETS}))
+    elif t == "open_url":
+        if not perms.get("input", True):
+            await _deny("input")
+            return
+        ok, msg = await asyncio.to_thread(pc_monitor.open_url_on_pc, str(data.get("url", "")), device_id or "")
+        await ws.send(json.dumps({"type": "action_result", "action": "open_url", "ok": ok, "message": msg}))
+    elif t == "get_volume":
+        st = await asyncio.to_thread(get_volume_state)
+        await ws.send(json.dumps({"type": "volume_state", **st}))
+    elif t == "set_volume":
+        if not perms.get("input", True):
+            await _deny("input")
+            return
+        st = await asyncio.to_thread(set_volume_percent, int(data.get("percent", 50)))
+        await ws.send(json.dumps({"type": "volume_state", **st}))
+    elif t == "toggle_mute":
+        if not perms.get("input", True):
+            await _deny("input")
+            return
+        st = await asyncio.to_thread(set_volume_mute, None)
+        await ws.send(json.dumps({"type": "volume_state", **st}))
+    elif t == "media_key":
+        if not perms.get("input", True):
+            await _deny("input")
+            return
+        mk = str(data.get("key", ""))
+        if mk in ("playpause", "nexttrack", "prevtrack", "volumemute", "volumeup", "volumedown"):
+            await run_input(input_ctrl.press_key, mk)
+            if mk in ("volumemute", "volumeup", "volumedown"):
+                st = await asyncio.to_thread(get_volume_state)
+                await ws.send(json.dumps({"type": "volume_state", **st}))
+    elif t == "laser_move":
+        if not perms.get("input", True):
+            await _deny("input")
+            return
+        laser.move(_unit(data["x"]), _unit(data["y"]), capture.width, capture.height, capture.left, capture.top)
+    elif t == "laser_off":
+        laser.hide()
+    elif t == "audio_start":
+        if not perms.get("audio", True):
+            await _deny("audio")
+            return
+        if audio_ctrl is not None:
+            info = await audio_ctrl["start"]()
+            await ws.send(json.dumps({"type": "audio_state", **info}))
+    elif t == "audio_stop":
+        if audio_ctrl is not None:
+            await audio_ctrl["stop"]()
+            await ws.send(json.dumps({"type": "audio_state", "enabled": False}))
+    elif t == "mobile_notification":
+        title = str(data.get("title", "Mobile"))
+        body = str(data.get("text", ""))
+        pkg = str(data.get("app", ""))
+        activity.record("mobile_notification", pkg or title or "Mobile notification", device_id or "")
+        _show_desktop_notification(title, body)
+    elif t == "get_permissions":
+        await ws.send(json.dumps({
+            "type": "permissions_info",
+            "permissions": perms,
+            "file_read_only": pairing.file_read_only,
+            "allowed_folders": pairing.allowed_folders,
+        }))
+    elif t == "rotate_token" and device_id:
+        new_tok = pairing.rotate_token(device_id)
+        if new_tok:
+            activity.record("token_rotate", "Rotated device token", device_id)
+            await ws.send(json.dumps({"type": "token_rotated", "token": new_tok}))
+    elif t == "get_location":
+        if not perms.get("system_info", True):
+            await _deny("system_info")
+            return
+        loc = await asyncio.to_thread(pc_monitor.get_location, bool(data.get("force", True)), True)
+        await ws.send(json.dumps({
+            "type": "location_update",
+            "location": loc,
+            "error": "" if loc is not None else "Location unavailable",
+        }))
 
 
-async def _stream_file_download(ws, raw_path: str):
-    """Streams a local PC file to the phone in 64 KB DOWNLOAD_MAGIC-prefixed binary frames."""
+async def _stream_shell_command(ws, command: str, shell: str = "powershell", device_id: str = ""):
+    """Runs cmd/powershell cleanly and streams output lines up to 60 seconds."""
+    if sys.platform != "win32":
+        await ws.send(json.dumps({"type": "command_done", "exit_code": -1, "summary": "Windows only"}))
+        return
+    activity.record("terminal", f"{shell}: {command[:120]}", device_id)
+    argv = pc_monitor.build_shell_argv(command, shell)
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        deadline = asyncio.get_running_loop().time() + 60.0
+        assert proc.stdout is not None
+        while True:
+            left = deadline - asyncio.get_running_loop().time()
+            if left <= 0:
+                proc.kill()
+                await ws.send(json.dumps({"type": "command_output", "chunk": "\n[Timed out after 60s]\n"}))
+                break
+            raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=left)
+            if not raw_line:
+                break
+            text_line = raw_line.decode("utf-8", errors="replace")
+            await ws.send(json.dumps({"type": "command_output", "chunk": text_line}))
+        rc = await proc.wait()
+        await ws.send(json.dumps({"type": "command_done", "exit_code": int(rc or 0)}))
+    except (asyncio.CancelledError, websockets.ConnectionClosed):
+        if proc and proc.returncode is None:
+            proc.kill()
+    except Exception as e:
+        try:
+            await ws.send(json.dumps({"type": "command_done", "exit_code": -1, "summary": str(e)}))
+        except Exception:
+            pass
+
+
+async def _stream_file_download(ws, raw_path: str, offset: int = 0, check_allowed: bool = True):
+    """Streams a local PC file to the phone in 64 KB DOWNLOAD_MAGIC-prefixed binary frames (supports offset resume)."""
     try:
         p = Path(str(raw_path)).resolve()
+        if check_allowed and not is_path_allowed(p, pairing.allowed_folders):
+            await ws.send(json.dumps({"type": "file_get_error", "reason": "Path is outside allowed folders"}))
+            return
         if not p.is_file():
             await ws.send(json.dumps({"type": "file_get_error", "reason": "Not a regular file"}))
             return
@@ -258,8 +939,11 @@ async def _stream_file_download(ws, raw_path: str):
         if size > MAX_FILE_BYTES:
             await ws.send(json.dumps({"type": "file_get_error", "reason": "File exceeds 2 GB limit"}))
             return
-        await ws.send(json.dumps({"type": "file_get_start", "name": p.name, "size": size}))
+        start_pos = max(0, min(size, int(offset or 0)))
+        await ws.send(json.dumps({"type": "file_get_start", "name": p.name, "size": size, "offset": start_pos}))
         with open(p, "rb") as f:
+            if start_pos > 0:
+                f.seek(start_pos)
             while True:
                 chunk = await asyncio.to_thread(f.read, 65536)
                 if not chunk:
@@ -276,27 +960,101 @@ async def _stream_file_download(ws, raw_path: str):
             pass
 
 
-async def handle_client(ws):
+async def handle_client(ws, is_relay: bool = False):
+    if not _hosting_enabled:
+        await ws.close(1008, "hosting paused")
+        return
+
+    if is_relay:
+        ws = _E2EWebSocket(ws, RelayE2E(pairing.e2e_key))
+
     authed = False
+    device_id = None
     stream_task = None
     cursor_task = None
     events_task = None
     download_task = None
+    audio_task = None
+    audio_stream: WasapiLoopbackStream | None = None
     held_buttons = set()
     held_keys = set()
     clip_state = {"last_seq": get_clipboard_seq(), "last_text": None}
+    stream_gate = asyncio.Event()
+    stream_gate.set()
+    bridge = _WinlogonBridge()
     receiver = FileReceiver(DOWNLOADS_DIR, MAX_FILE_BYTES)
     loop = asyncio.get_running_loop()
+    last_rx = [time.monotonic()]
+    idle_watchdog_task = None
+
+    async def _stop_audio():
+        nonlocal audio_task, audio_stream
+        if audio_task is not None:
+            audio_task.cancel()
+            await asyncio.gather(audio_task, return_exceptions=True)
+            audio_task = None
+        if audio_stream is not None:
+            audio_stream.stop()
+            audio_stream = None
+
+    async def _start_audio() -> dict:
+        nonlocal audio_task, audio_stream
+        await _stop_audio()
+        try:
+            q: asyncio.Queue = asyncio.Queue(maxsize=16)
+            stream = WasapiLoopbackStream()
+            stream.start(loop, q)
+            audio_stream = stream
+
+            async def _pump():
+                try:
+                    while True:
+                        chunk = await q.get()
+                        await ws.send(chunk)
+                except (asyncio.CancelledError, websockets.ConnectionClosed):
+                    pass
+
+            audio_task = asyncio.create_task(_pump())
+            activity.record("audio", f"Started audio stream ({stream.sample_rate} Hz)", device_id or "")
+            return {"enabled": True, "sample_rate": stream.sample_rate, "channels": stream.channels}
+        except Exception as e:
+            log.warning("PC audio capture unavailable: %s", e)
+            return {"enabled": False, "error": str(e)}
+
+    audio_ctrl = {"start": _start_audio, "stop": _stop_audio}
+
+    try:
+        raw_sock = ws.transport.get_extra_info("socket")
+        if raw_sock is not None:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
 
     def _auth_timeout():
         if not authed:
             asyncio.ensure_future(ws.close(1008, "auth timeout"))
 
     timeout_handle = loop.call_later(AUTH_TIMEOUT_SECONDS, _auth_timeout)
+
+    async def _relay_idle_watchdog():
+        try:
+            while True:
+                await asyncio.sleep(5.0)
+                if authed and is_relay and (time.monotonic() - last_rx[0]) > 45.0:
+                    log.info("Relay client idle for >45s without heartbeat; releasing relay slot")
+                    await ws.close(1001, "idle_timeout")
+                    break
+        except (asyncio.CancelledError, websockets.ConnectionClosed):
+            pass
+
+    if is_relay:
+        idle_watchdog_task = asyncio.create_task(_relay_idle_watchdog())
+
     try:
         async for message in ws:
+            last_rx[0] = time.monotonic()
             if isinstance(message, (bytes, bytearray)):
-                if authed:
+                if authed and pairing.get_device_permissions(device_id).get("files", True):
                     reply = receiver.write(bytes(message))
                     if reply:
                         await ws.send(json.dumps(reply))
@@ -312,59 +1070,137 @@ async def handle_client(ws):
 
             if not authed:
                 if msg_type == "pair":
-                    token, reason = pairing.try_pin(data.get("pin"), device_name=data.get("device_name"))
-                    if token:
-                        log.info("New device paired from %s", ws.remote_address)
-                        print(f"\nDevice paired. New PIN for the next device: {pairing.current_pin}\n")
-                        if tray:
-                            tray.update_menu()
-                        await ws.send(json.dumps({
-                            "type": "pair_ok",
-                            "token": token,
-                            "pc_name": socket.gethostname(),
-                            "pc_id": pairing.pc_id,
-                            "relay_url": pairing.relay_url,
-                            "mac": MAC_ADDRESS,
-                        }))
-                    else:
-                        log.warning("Failed pairing attempt from %s (%s)", ws.remote_address, reason)
-                        await ws.send(json.dumps({"type": "pair_fail", "reason": reason}))
+                    pin_err = pairing.verify_pin_only(data.get("pin"))
+                    if pin_err is not None:
+                        log.warning("Failed pairing attempt from %s (%s)", ws.remote_address, pin_err)
+                        await ws.send(json.dumps({"type": "pair_fail", "reason": pin_err}))
+                        continue
+
+                    dev_name = pairing._clean_device_name(data.get("device_name"))
+                    chosen_preset = pairing.default_preset
+                    chosen_days = pairing.default_expiry_days
+                    if pairing.require_approval and os.environ.get("REMOTE_PC_NO_PAIR_PROMPT", "0") != "1":
+                        timeout_handle.cancel()
+                        remote_ip = str(ws.remote_address[0]) if ws.remote_address else "Relay"
+                        approved, chosen_preset, chosen_days = await asyncio.to_thread(
+                            _prompt_pairing_approval,
+                            dev_name,
+                            remote_ip,
+                            pairing.default_preset,
+                            pairing.default_expiry_days,
+                        )
+                        if not approved:
+                            log.warning("Pairing from %s (%s) denied on PC", dev_name, remote_ip)
+                            await ws.send(json.dumps({"type": "pair_fail", "reason": "denied"}))
+                            continue
+
+                    token = pairing.issue_device_token(
+                        device_name=dev_name,
+                        expires_days=chosen_days,
+                        preset=chosen_preset,
+                    )
+                    log.info("New device paired from %s (preset=%s)", ws.remote_address, chosen_preset)
+                    print(f"\nDevice paired. New PIN for the next device: {pairing.current_pin}\n")
+                    if tray:
+                        tray.update_menu()
+                    await ws.send(json.dumps({
+                        "type": "pair_ok",
+                        "token": token,
+                        "pc_name": socket.gethostname(),
+                        "pc_id": pairing.pc_id,
+                        "relay_url": pairing.relay_url,
+                        "relay_client_key": pairing.relay_client_key,
+                        "e2e_key": pairing.e2e_key,
+                        "cert_fp": CERT_FINGERPRINT,
+                        "tls": TLS_ENABLED,
+                        "mac": MAC_ADDRESS,
+                    }))
                 elif msg_type == "auth":
                     device_id = pairing.verify_token_device(data.get("token"))
                     if device_id is not None:
                         authed = True
+                        pairing.mark_seen(device_id)
+                        perms = pairing.get_device_permissions(device_id)
+                        if data.get("no_screen") or not perms.get("view_screen", True):
+                            stream_gate.clear()
                         capture.set_crop(0.0, 0.0, 1.0, 1.0)
                         capture.refresh_monitors()
                         connected_clients[ws] = device_id
+                        activity.record("session_start", f"Device connected from {ws.remote_address}", device_id)
                         if tray:
                             tray.set_connected(True)
+                            if is_relay:
+                                tray.set_relay_status("Session active")
                         await ws.send(json.dumps({
                             "type": "auth_ok",
                             "screen_w": capture.width,
                             "screen_h": capture.height,
                             "pc_name": socket.gethostname(),
+                            "boot_id": BOOT_SESSION_ID,
                             "monitors": capture.monitor_count,
                             "monitor_index": capture.monitor_index,
                             "pc_id": pairing.pc_id,
                             "relay_url": pairing.relay_url,
+                            "relay_client_key": pairing.relay_client_key,
+                            "e2e_key": pairing.e2e_key,
+                            "cert_fp": CERT_FINGERPRINT,
+                            "tls": TLS_ENABLED,
+                            "file_read_only": pairing.file_read_only,
+                            "allowed_folders": pairing.allowed_folders,
                             "mac": MAC_ADDRESS,
+                            "screen_enabled": stream_gate.is_set(),
+                            "permissions": perms,
+                            "location": pc_monitor.get_location(allow_lookup=False),
                         }))
-                        stream_task = asyncio.create_task(stream_screen(ws))
-                        cursor_task = asyncio.create_task(stream_cursor(ws))
-                        events_task = asyncio.create_task(stream_session_events(ws, clip_state))
+
+                        async def _push_initial_status(sock=ws, via="relay" if is_relay else "lan"):
+                            try:
+                                loc = await asyncio.to_thread(pc_monitor.get_location, False, True)
+                                await sock.send(json.dumps({
+                                    "type": "pc_online",
+                                    "pc_name": socket.gethostname(),
+                                    "boot_id": BOOT_SESSION_ID,
+                                    "via": via,
+                                    "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                    "location": loc,
+                                }))
+                                if loc is not None:
+                                    await sock.send(json.dumps({"type": "location_update", "location": loc}))
+                            except Exception:
+                                pass
+
+                        asyncio.create_task(_push_initial_status())
+                        stream_task = asyncio.create_task(stream_screen(ws, stream_gate, bridge))
+                        cursor_task = asyncio.create_task(stream_cursor(ws, stream_gate))
+                        events_task = asyncio.create_task(stream_session_events(ws, clip_state, stream_gate, bridge))
                     else:
                         log.warning("Bad token from %s", ws.remote_address)
                         await ws.send(json.dumps({"type": "auth_fail"}))
                 continue
 
             if msg_type == "get_file":
+                if not pairing.get_device_permissions(device_id).get("files", True):
+                    await ws.send(json.dumps({"type": "permission_denied", "permission": "files", "command": "get_file"}))
+                    continue
                 if download_task and not download_task.done():
                     download_task.cancel()
-                download_task = asyncio.create_task(_stream_file_download(ws, data.get("path", "")))
+                activity.record("file_download", f"Download {data.get('path', '')}", device_id or "")
+                download_task = asyncio.create_task(_stream_file_download(ws, data.get("path", ""), int(data.get("offset", 0) or 0)))
                 continue
 
             try:
-                await handle_command(ws, receiver, held_buttons, held_keys, data, clip_state)
+                await handle_command(
+                    ws,
+                    receiver,
+                    held_buttons,
+                    held_keys,
+                    data,
+                    clip_state,
+                    stream_gate,
+                    bridge,
+                    device_id=device_id,
+                    audio_ctrl=audio_ctrl,
+                )
             except websockets.ConnectionClosed:
                 raise
             except (KeyError, TypeError, ValueError) as e:
@@ -376,6 +1212,9 @@ async def handle_client(ws):
         pass
     finally:
         timeout_handle.cancel()
+        if idle_watchdog_task:
+            idle_watchdog_task.cancel()
+        await _stop_audio()
         if stream_task:
             stream_task.cancel()
         if cursor_task:
@@ -384,7 +1223,11 @@ async def handle_client(ws):
             events_task.cancel()
         if download_task:
             download_task.cancel()
+        await bridge.stop()
         receiver.abort()
+        laser.hide()
+        if authed and device_id:
+            activity.record("session_end", "Session disconnected", device_id)
         for b in list(held_buttons):  # don't leave a mouse button stuck down
             try:
                 await run_input(input_ctrl.mouse_up, b)
@@ -400,21 +1243,31 @@ async def handle_client(ws):
             tray.set_connected(False)
 
 
-async def stream_screen(ws):
+async def stream_screen(ws, stream_gate: asyncio.Event | None = None, bridge: _WinlogonBridge | None = None):
     try:
-        async for frame_bytes in capture.frame_stream():
-            await ws.send(frame_bytes)
+        while True:
+            if stream_gate is not None and not stream_gate.is_set():
+                await stream_gate.wait()
+            async for frame_bytes in capture.frame_stream():
+                if stream_gate is not None and not stream_gate.is_set():
+                    break
+                if bridge is not None and bridge.is_active:
+                    continue
+                await ws.send(frame_bytes)
     except (asyncio.CancelledError, websockets.ConnectionClosed):
         pass
     except Exception:
         log.exception("stream failed")
 
 
-async def stream_cursor(ws):
+async def stream_cursor(ws, stream_gate: asyncio.Event | None = None):
     last_pos = None
     interval = 1.0 / CURSOR_HZ
     try:
         while True:
+            if stream_gate is not None and not stream_gate.is_set():
+                await stream_gate.wait()
+                last_pos = None
             pos = capture.get_cursor_normalized()
             if pos is not None:
                 if last_pos is None or abs(pos[0] - last_pos[0]) > 0.0005 or abs(pos[1] - last_pos[1]) > 0.0005:
@@ -431,11 +1284,18 @@ async def stream_cursor(ws):
         log.exception("cursor stream failed")
 
 
-async def stream_session_events(ws, clip_state: dict):
+async def stream_session_events(ws, clip_state: dict, stream_gate: asyncio.Event | None = None, bridge: _WinlogonBridge | None = None):
     last_uac = None
-    tick = 0
+    last_loc_push = time.monotonic()
     try:
         while True:
+            # Refresh location periodically (~3 min) so last recorded offline location stays current
+            now_mono = time.monotonic()
+            if now_mono - last_loc_push >= 180.0:
+                last_loc_push = now_mono
+                loc = await asyncio.to_thread(pc_monitor.get_location, True, True)
+                if loc is not None:
+                    await ws.send(json.dumps({"type": "location_update", "location": loc}))
             # Clipboard sync check (~0.5s)
             seq = get_clipboard_seq()
             if seq != clip_state["last_seq"]:
@@ -445,17 +1305,26 @@ async def stream_session_events(ws, clip_state: dict):
                     clip_state["last_text"] = text
                     await ws.send(json.dumps({"type": "clipboard", "text": text}))
 
-            # Elevated window / UAC check (~1.0s)
-            if tick % 2 == 0:
-                uac_state = await asyncio.to_thread(get_uac_or_elevated_status)
-                if uac_state != last_uac:
-                    last_uac = uac_state
-                    await ws.send(json.dumps({
-                        "type": "uac_warning",
-                        "active": uac_state[0],
-                        "reason": uac_state[1],
-                    }))
-            tick += 1
+            # Elevated window / Winlogon secure desktop check (~0.5s)
+            active_uac, reason = await asyncio.to_thread(get_uac_or_elevated_status)
+            if bridge is not None and stream_gate is not None:
+                if active_uac and reason == "secure_desktop":
+                    if not bridge.is_active:
+                        await bridge.start(ws, stream_gate)
+                    if bridge.is_active:
+                        reason = "secure_desktop_bridged"
+                elif bridge.is_active:
+                    await bridge.stop()
+                    capture._config_version += 1
+
+            uac_state = (active_uac, reason)
+            if uac_state != last_uac:
+                last_uac = uac_state
+                await ws.send(json.dumps({
+                    "type": "uac_warning",
+                    "active": active_uac,
+                    "reason": reason,
+                }))
             await asyncio.sleep(0.5)
     except (asyncio.CancelledError, websockets.ConnectionClosed):
         pass
@@ -475,7 +1344,55 @@ async def _wait_sleep_or_wakeup(delay_s: float, stop: asyncio.Event, wakeup: asy
     await asyncio.gather(*pending, return_exceptions=True)
 
 
+_idle_relay_ws = None
+
+
+async def _broadcast_pc_online(via: str, ips: list[str] | None = None):
+    if not connected_clients:
+        return
+    loc = await asyncio.to_thread(pc_monitor.get_location, False, True)
+    payload = json.dumps({
+        "type": "pc_online",
+        "pc_name": socket.gethostname(),
+        "boot_id": BOOT_SESSION_ID,
+        "via": via,
+        "ips": ips or _local_ips(),
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "location": loc,
+    })
+    for sock in list(connected_clients.keys()):
+        try:
+            await sock.send(payload)
+            if loc is not None:
+                await sock.send(json.dumps({"type": "location_update", "location": loc}))
+        except Exception:
+            pass
+
+
+async def _network_watcher(stop: asyncio.Event, wakeup: asyncio.Event, discovery: DiscoveryResponder):
+    """Detects LAN/Wi-Fi connect or IP changes, broadcasts LAN online beacon, and wakes Relay immediately."""
+    prev_ips = tuple(sorted(_local_ips()))
+    if prev_ips:
+        await asyncio.to_thread(discovery.announce_online)
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=4.0)
+            break
+        except asyncio.TimeoutError:
+            pass
+        cur_ips = tuple(sorted(_local_ips()))
+        if cur_ips != prev_ips:
+            prev_ips = cur_ips
+            if cur_ips:
+                log.info("Network changed/connected (%s); notifying clients and waking relay", ", ".join(cur_ips))
+                activity.record("network_online", f"Network connected ({', '.join(cur_ips)})")
+                await asyncio.to_thread(discovery.announce_online)
+                wakeup.set()
+                await _broadcast_pc_online("lan", list(cur_ips))
+
+
 async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
+    global _idle_relay_ws
     backoff = 2.0
     while not stop.is_set():
         wakeup.clear()
@@ -492,14 +1409,27 @@ async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
             async with websockets.connect(
                 url,
                 max_size=MAX_MESSAGE_BYTES,
+                compression=None,
+                open_timeout=30,
+                happy_eyeballs_delay=0.25,
                 ping_interval=20,
                 ping_timeout=20,
             ) as ws:
-                await ws.send(json.dumps({
+                _idle_relay_ws = ws
+                reg_payload = {
                     "type": "relay_register",
                     "pc_id": pairing.pc_id,
                     "secret": pairing.relay_secret,
-                }))
+                    "client_key": pairing.relay_client_key,
+                    "pc_name": socket.gethostname(),
+                    "boot_id": BOOT_SESSION_ID,
+                    "location": pc_monitor.get_location(allow_lookup=False),
+                    "pairing_open_seconds": pairing.pairing_seconds_left(),
+                }
+                relay_key = os.environ.get("RELAY_KEY", "").strip()
+                if relay_key:
+                    reg_payload["relay_key"] = relay_key
+                await ws.send(json.dumps(reg_payload))
                 while not stop.is_set() and not wakeup.is_set():
                     recv_task = asyncio.create_task(ws.recv())
                     stop_task = asyncio.create_task(stop.wait())
@@ -527,10 +1457,15 @@ async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
                         log.info("Registered on relay %s as %s", url, pairing.pc_id)
                         if tray:
                             tray.set_relay_status("Online")
+                        await _broadcast_pc_online("relay")
                     elif mtype == "relay_session_start":
+                        _idle_relay_ws = None
                         if tray:
-                            tray.set_relay_status("Session active")
-                        await handle_client(ws)
+                            tray.set_relay_status("Connecting client...")
+                        await handle_client(ws, is_relay=True)
+                        backoff = 0.4
+                        if tray:
+                            tray.set_relay_status("Reconnecting...")
                         break
                     elif mtype == "relay_error":
                         log.warning("Relay rejected registration: %s", msg.get("reason"))
@@ -538,11 +1473,14 @@ async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
                             tray.set_relay_status(f"Error ({msg.get('reason')})")
                         break
         except asyncio.CancelledError:
+            _idle_relay_ws = None
             break
         except Exception as e:
             log.warning("Relay connection error: %s", e)
             if tray:
                 tray.set_relay_status("Reconnecting...")
+        finally:
+            _idle_relay_ws = None
 
         if not stop.is_set() and not wakeup.is_set():
             await _wait_sleep_or_wakeup(backoff, stop, wakeup)
@@ -568,6 +1506,28 @@ def _revoke_all():  # runs on the event loop
     log.info("All paired devices revoked")
 
 
+def _toggle_hosting():  # runs on the event loop
+    global _hosting_enabled
+    _hosting_enabled = not _hosting_enabled
+    if not _hosting_enabled:
+        for c in list(connected_clients):
+            asyncio.ensure_future(c.close(1008, "hosting paused"))
+    activity.record("hosting_toggle", f"Hosting enabled = {_hosting_enabled}")
+    if tray:
+        tray.update_menu()
+
+
+def _set_device_perms(device_id: str, perms: dict):  # runs on the event loop
+    updated = pairing.set_device_permissions(device_id, perms)
+    if updated is not None:
+        activity.record("permission_change", f"Updated permissions for {device_id}: {updated}", device_id)
+        for c, did in list(connected_clients.items()):
+            if did == device_id:
+                asyncio.ensure_future(c.send(json.dumps({"type": "permissions_info", "permissions": updated})))
+        if tray:
+            tray.update_menu()
+
+
 def _setup_logging():
     handlers = [logging.FileHandler(LOG_PATH, encoding="utf-8")]
     if sys.stdout is not None:  # None under pythonw
@@ -576,23 +1536,88 @@ def _setup_logging():
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
-async def main():
-    global tray
+async def main(replace_existing: bool = False):
+    global tray, CERT_FINGERPRINT, TLS_ENABLED
     _setup_logging()
-    if not _acquire_single_instance():
+    if replace_existing:
+        log.info("Stopping any previous PC Agent instance before starting...")
+        _stop_existing_agent_processes()
+    acquired = _acquire_single_instance()
+    if not acquired and replace_existing:
+        for _ in range(16):
+            time.sleep(0.25)
+            acquired = _acquire_single_instance()
+            if acquired:
+                break
+    if not acquired:
         log.info("Remote PC Agent is already running; exiting duplicate instance.")
         return
+
+    ips_list = _local_ips()
+    ssl_ctx = None
+    if os.environ.get("REMOTE_PC_TLS", "1") != "0":
+        try:
+            cert_p, key_p, CERT_FINGERPRINT = ensure_tls_cert(socket.gethostname(), ips_list)
+            ssl_ctx = build_ssl_context(cert_p, key_p)
+            TLS_ENABLED = True
+        except Exception as e:
+            log.warning("TLS disabled (cert init failed): %s", e)
+            TLS_ENABLED = False
 
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     relay_wakeup = asyncio.Event()
+    restart_requested = False
+
+    def _request_restart():
+        nonlocal restart_requested
+        restart_requested = True
+        loop.call_soon_threadsafe(stop.set)
 
     def _update_relay_url(new_url: str):
         pairing.set_relay_url(new_url)
         loop.call_soon_threadsafe(relay_wakeup.set)
 
+    def _toggle_keep_awake():
+        enabled = pc_monitor.set_keep_awake(not pc_monitor._sleep_prevented)
+        if tray:
+            tray.update_menu()
+        return enabled
+
+    def _open_pairing():
+        secs = pairing.open_pairing_window()
+        async def _notify_relay():
+            ws_ref = _idle_relay_ws
+            if ws_ref is not None:
+                try:
+                    await ws_ref.send(json.dumps({
+                        "type": "relay_pairing_window",
+                        "pairing_open_seconds": secs,
+                    }))
+                except Exception:
+                    pass
+        loop.call_soon_threadsafe(lambda: asyncio.create_task(_notify_relay()))
+        return secs
+
+    def _apply_security_update(**kw):
+        def _do():
+            if "require_approval" in kw:
+                pairing.set_require_approval(kw["require_approval"])
+            if "default_preset" in kw:
+                pairing.set_default_preset(kw["default_preset"])
+            if "default_expiry_days" in kw:
+                pairing.set_default_expiry_days(kw["default_expiry_days"])
+            if "file_read_only" in kw:
+                pairing.set_file_read_only(kw["file_read_only"])
+            if "allowed_folders" in kw:
+                pairing.set_allowed_folders(kw["allowed_folders"])
+            if tray:
+                tray.update_menu()
+        loop.call_soon_threadsafe(_do)
+
     tray = TrayIcon(
         on_quit=lambda: loop.call_soon_threadsafe(stop.set),
+        on_restart=_request_restart,
         get_pin=lambda: pairing.current_pin,
         on_revoke=lambda: loop.call_soon_threadsafe(_revoke_all),
         folder=DOWNLOADS_DIR,
@@ -602,26 +1627,267 @@ async def main():
         on_set_relay_url=_update_relay_url,
         get_devices=pairing.list_devices,
         on_revoke_device=lambda did: loop.call_soon_threadsafe(_revoke_device, did),
+        on_toggle_hosting=lambda: loop.call_soon_threadsafe(_toggle_hosting),
+        get_hosting_enabled=lambda: _hosting_enabled,
+        on_toggle_keep_awake=_toggle_keep_awake,
+        get_keep_awake=lambda: pc_monitor._sleep_prevented,
+        get_activity=lambda: activity.recent(25),
+        on_set_device_perms=lambda did, perms: loop.call_soon_threadsafe(_set_device_perms, did, perms),
+        on_open_pairing=_open_pairing,
+        get_pairing_left=pairing.pairing_seconds_left,
+        get_cert_fp=lambda: CERT_FINGERPRINT,
+        get_e2e_key=lambda: pairing.e2e_key,
+        on_rotate_device=lambda did: loop.call_soon_threadsafe(pairing.rotate_token, did),
+        get_security_settings=lambda: {
+            "require_approval": pairing.require_approval,
+            "default_preset": pairing.default_preset,
+            "default_expiry_days": pairing.default_expiry_days,
+            "file_read_only": pairing.file_read_only,
+            "allowed_folders": pairing.allowed_folders,
+        },
+        on_update_security=lambda **kw: _apply_security_update(**kw),
     )
-    DiscoveryResponder(PORT).start()
+    activity.record("agent_start", f"Agent started on port {PORT} ({'wss' if TLS_ENABLED else 'ws'})")
+    await asyncio.to_thread(ensure_shell_send_menu)
+    ipc_key = secrets.token_hex(24)
+    ipc_server = await _start_local_ipc(ipc_key)
+    discovery = DiscoveryResponder(PORT, tls=TLS_ENABLED, cert_fp=CERT_FINGERPRINT, pc_id=pairing.pc_id)
+    discovery.start()
     tray.start_in_thread()
     relay_task = asyncio.create_task(relay_loop(stop, relay_wakeup))
+    net_task = asyncio.create_task(_network_watcher(stop, relay_wakeup, discovery))
 
-    ips = ", ".join(_local_ips()) or "unknown"
+    ips = ", ".join(ips_list) or "unknown"
     print("=" * 56)
     print("Remote PC Agent running (tray icon -> Quit to stop)")
-    print(f"PC Name: {socket.gethostname()} | LAN IP: {ips} | Port: {PORT}")
+    print(f"PC Name: {socket.gethostname()} | LAN IP: {ips} | Port: {PORT} | LAN TLS: {'ON (wss)' if TLS_ENABLED else 'OFF (ws)'}")
+    if CERT_FINGERPRINT:
+        print(f"TLS Cert SHA-256: {format_fingerprint(CERT_FINGERPRINT)}")
     print(f"PC ID (for Relay): {pairing.pc_id} | MAC: {MAC_ADDRESS}")
     print(f"Internet Relay: {pairing.relay_url or 'Not configured (tray -> Configure Internet Relay)'}")
+    print(f"Relay Seed (RELAY_SEED_SECRETS): {pairing.pc_id}={pairing.relay_secret_hash}")
     print(f"Pairing PIN (enter this once in the Android app): {pairing.current_pin}")
     print("=" * 56)
 
-    async with websockets.serve(handle_client, HOST, PORT, max_size=MAX_MESSAGE_BYTES):
+    async with websockets.serve(handle_client, HOST, PORT, max_size=MAX_MESSAGE_BYTES, compression=None, ssl=ssl_ctx):
         await stop.wait()
+    pc_monitor.set_keep_awake(False)
     relay_task.cancel()
-    await asyncio.gather(relay_task, return_exceptions=True)
+    net_task.cancel()
+    await asyncio.gather(relay_task, net_task, return_exceptions=True)
+    ipc_server.close()
+    await ipc_server.wait_closed()
+    try:
+        IPC_INFO_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
     tray.stop()
+    _release_single_instance()
+    if restart_requested:
+        log.info("Restarting Remote PC Agent...")
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--restart"]
+        else:
+            cmd = [sys.executable, str(Path(__file__).resolve()), "--restart"]
+        env = os.environ.copy()
+        env.pop("_MEIPASS2", None)
+        creationflags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        try:
+            subprocess.Popen(
+                cmd,
+                cwd=str(Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent),
+                env=env,
+                close_fds=True,
+                creationflags=creationflags,
+            )
+        except Exception as e:
+            log.error("Failed to spawn restarted agent: %s", e)
+
+
+def _choose_target_device_dialog(candidates: list[tuple[str, str]], file_label: str) -> str | None:
+    """When multiple phones/devices are connected, lets the PC user pick which one receives the file."""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0][0]
+    try:
+        import tkinter as tk
+
+        chosen = {"id": candidates[0][0]}
+        root = tk.Tk()
+        root.title("Send to Connected Device")
+        root.configure(bg="#0F172A")
+        root.attributes("-topmost", True)
+        tk.Label(
+            root,
+            text=f"Send '{file_label}' to:",
+            bg="#0F172A",
+            fg="#F8FAFC",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=16, pady=(14, 8))
+        for dev_id, dev_name in candidates:
+            tk.Button(
+                root,
+                text=f"{dev_name} ({dev_id})",
+                bg="#2563EB",
+                fg="white",
+                relief="flat",
+                padx=14,
+                pady=7,
+                font=("Segoe UI", 9, "bold"),
+                command=lambda did=dev_id: (chosen.__setitem__("id", did), root.destroy()),
+            ).pack(fill="x", padx=16, pady=4)
+        tk.Button(
+            root,
+            text="Cancel",
+            bg="#334155",
+            fg="#F8FAFC",
+            relief="flat",
+            padx=14,
+            pady=6,
+            command=lambda: (chosen.__setitem__("id", None), root.destroy()),
+        ).pack(fill="x", padx=16, pady=(6, 14))
+        root.update_idletasks()
+        w = max(360, root.winfo_reqwidth() + 16)
+        h = root.winfo_reqheight() + 8
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        root.resizable(False, False)
+        root.mainloop()
+        return chosen["id"]
+    except Exception:
+        return candidates[0][0]
+
+
+async def _push_files_to_connected_device(paths: list[str]) -> dict:
+    valid_files: list[Path] = []
+    for raw in paths:
+        try:
+            p = Path(str(raw).strip().strip('"')).resolve()
+            if p.is_file():
+                valid_files.append(p)
+        except OSError:
+            continue
+    if not valid_files:
+        return {"ok": False, "message": "Selected item is not a valid file."}
+
+    name_map = {d["id"]: d["name"] for d in pairing.list_devices()}
+    by_dev: dict[str, object] = {}
+    for ws, dev_id in list(connected_clients.items()):
+        key = dev_id or "connected_device"
+        by_dev[key] = ws
+    if not by_dev:
+        return {
+            "ok": False,
+            "message": f"No mobile or connected device is online right now.\nOpen PC Helper on your phone to receive '{valid_files[0].name}'.",
+        }
+
+    candidates = [(did, name_map.get(did, did)) for did in by_dev.keys()]
+    label = valid_files[0].name if len(valid_files) == 1 else f"{len(valid_files)} files"
+    chosen_id = await asyncio.to_thread(_choose_target_device_dialog, candidates, label)
+    if not chosen_id or chosen_id not in by_dev:
+        return {"ok": False, "cancelled": True, "message": "Cancelled"}
+
+    target_ws = by_dev[chosen_id]
+    dev_name = name_map.get(chosen_id, chosen_id)
+    _show_desktop_notification("PC Helper", f"Sending {label} to {dev_name}...")
+
+    async def _do_send():
+        for p in valid_files:
+            activity.record("file_send", f"Sent {p.name} to {dev_name}", chosen_id)
+            await _stream_file_download(target_ws, str(p), 0, check_allowed=False)
+        _show_desktop_notification("PC Helper", f"Sent {label} to {dev_name}")
+
+    asyncio.create_task(_do_send())
+    return {"ok": True, "device": dev_name, "count": len(valid_files)}
+
+
+async def _start_local_ipc(ipc_key: str):
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=4.0)
+            req = json.loads(raw.decode("utf-8", errors="replace"))
+            if not isinstance(req, dict) or req.get("key") != ipc_key:
+                writer.write(json.dumps({"ok": False, "message": "Unauthorized IPC"}).encode() + b"\n")
+                await writer.drain()
+                return
+            if req.get("action") == "send_file":
+                resp = await _push_files_to_connected_device(req.get("paths") or [])
+                writer.write(json.dumps(resp).encode() + b"\n")
+                await writer.drain()
+            else:
+                writer.write(json.dumps({"ok": False, "message": "Unknown IPC action"}).encode() + b"\n")
+                await writer.drain()
+        except Exception as e:
+            try:
+                writer.write(json.dumps({"ok": False, "message": str(e)}).encode() + b"\n")
+                await writer.drain()
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    IPC_INFO_PATH.write_text(json.dumps({"port": port, "key": ipc_key}), encoding="utf-8")
+    return server
+
+
+def _show_send_error_box(msg: str):
+    if sys.platform == "win32":
+        ctypes.windll.user32.MessageBoxW(0, msg, "Send to Connected Device", 0x30 | 0x40000)
+    else:
+        print(msg)
+
+
+def _cli_send_files(paths: list[str]):
+    if not paths:
+        _show_send_error_box("No file path provided.")
+        return
+    try:
+        info = json.loads(IPC_INFO_PATH.read_text(encoding="utf-8"))
+        port = int(info["port"])
+        key = str(info["key"])
+    except Exception:
+        _show_send_error_box("Remote PC Agent is not running.\nStart RemotePCAgent.exe and connect your mobile device first.")
+        return
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            sock.settimeout(65.0)
+            payload = json.dumps({"key": key, "action": "send_file", "paths": paths}).encode("utf-8") + b"\n"
+            sock.sendall(payload)
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        resp = json.loads(buf.decode("utf-8", errors="replace")) if buf else {"ok": False, "message": "No response from agent."}
+        if not resp.get("ok") and not resp.get("cancelled"):
+            _show_send_error_box(str(resp.get("message") or "Could not send file."))
+    except OSError:
+        _show_send_error_box("Could not reach running Remote PC Agent.\nMake sure RemotePCAgent.exe is running and try again.")
+    except Exception as e:
+        _show_send_error_box(f"Send failed: {e}")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if "--viewer" in sys.argv[1:]:
+        from mobile_viewer import main as viewer_main
+        viewer_main()
+    elif "--send" in sys.argv[1:]:
+        idx = sys.argv.index("--send")
+        send_paths = [a for a in sys.argv[idx + 1 :] if not a.startswith("--")]
+        _cli_send_files(send_paths)
+    else:
+        should_replace = ("--restart" in sys.argv[1:]) or (
+            getattr(sys, "frozen", False) and "--no-replace" not in sys.argv[1:]
+        )
+        asyncio.run(main(replace_existing=should_replace))

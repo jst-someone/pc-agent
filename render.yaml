@@ -7,5 +7,15 @@ services:
     envVars:
       - key: HOST
         value: "0.0.0.0"
+      # Start with RELAY_ALLOW_NEW_IDS=1 on first deploy so your PC can register,
+      # OR pre-seed RELAY_SEED_SECRETS and set RELAY_ALLOW_NEW_IDS=0 immediately.
+      # Once registered, set RELAY_ALLOW_NEW_IDS=0, set RELAY_KEY, and set
+      # RELAY_SECRETS_FILE (if using a persistent disk) or RELAY_SEED_SECRETS.
       - key: RELAY_ALLOW_NEW_IDS
         value: "1"
+      - key: RELAY_SECRETS_FILE
+        value: "relay_secrets.json"
+      - key: RELAY_KEY
+        sync: false
+      - key: RELAY_SEED_SECRETS
+        sync: false

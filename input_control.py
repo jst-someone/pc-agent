@@ -30,8 +30,37 @@ if sys.platform == "win32":
         _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
 
     _MOUSEEVENTF_MOVE = 0x0001
+    _MOUSEEVENTF_LEFTDOWN = 0x0002
+    _MOUSEEVENTF_LEFTUP = 0x0004
+    _MOUSEEVENTF_RIGHTDOWN = 0x0008
+    _MOUSEEVENTF_RIGHTUP = 0x0010
+    _MOUSEEVENTF_MIDDLEDOWN = 0x0020
+    _MOUSEEVENTF_MIDDLEUP = 0x0040
+    _MOUSEEVENTF_WHEEL = 0x0800
+    _MOUSEEVENTF_HWHEEL = 0x01000
     _KEYEVENTF_KEYUP = 0x0002
     _KEYEVENTF_UNICODE = 0x0004
+
+    _BTN_FLAGS = {
+        "left": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
+        "right": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
+        "middle": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
+    }
+
+    def _send_mouse_flag(flags: int, data: int = 0):
+        inp = _INPUT()
+        inp.type = 0  # INPUT_MOUSE
+        inp.mi = _MOUSEINPUT(0, 0, ctypes.c_uint32(data).value, flags, 0, 0)
+        ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+    def _mouse_click(button: str = "left"):
+        down_flag, up_flag = _BTN_FLAGS.get(button, (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP))
+        events = (_INPUT * 2)()
+        events[0].type = 0
+        events[0].mi = _MOUSEINPUT(0, 0, 0, down_flag, 0, 0)
+        events[1].type = 0
+        events[1].mi = _MOUSEINPUT(0, 0, 0, up_flag, 0, 0)
+        ctypes.windll.user32.SendInput(2, events, ctypes.sizeof(_INPUT))
 
     def _send_unicode(ch: str):
         """Types any character (accents, Hindi, emoji...) regardless of keyboard layout."""
@@ -59,6 +88,16 @@ if sys.platform == "win32":
         inp.type = 0  # INPUT_MOUSE
         inp.mi = _MOUSEINPUT(dx, dy, 0, _MOUSEEVENTF_MOVE, 0, 0)
         ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+    def _mouse_down(button: str = "left"):
+        _send_mouse_flag(_BTN_FLAGS.get(button, (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP))[0])
+
+    def _mouse_up(button: str = "left"):
+        _send_mouse_flag(_BTN_FLAGS.get(button, (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP))[1])
+
+    def _mouse_scroll(amount: int, horiz: bool = False):
+        flag = _MOUSEEVENTF_HWHEEL if horiz else _MOUSEEVENTF_WHEEL
+        _send_mouse_flag(flag, int(amount) * 120)
 else:
     def _send_unicode(ch: str):
         if ch.isascii() and ch.isprintable():
@@ -69,6 +108,21 @@ else:
 
     def _move_rel(dx: int, dy: int):
         pyautogui.moveRel(dx, dy)
+
+    def _mouse_click(button: str = "left"):
+        pyautogui.click(button=button)
+
+    def _mouse_down(button: str = "left"):
+        pyautogui.mouseDown(button=button)
+
+    def _mouse_up(button: str = "left"):
+        pyautogui.mouseUp(button=button)
+
+    def _mouse_scroll(amount: int, horiz: bool = False):
+        if horiz:
+            pyautogui.hscroll(amount)
+        else:
+            pyautogui.scroll(amount)
 
 
 class InputController:
@@ -85,22 +139,23 @@ class InputController:
             _move_rel(dx, dy)
 
     def click(self, button="left"):
-        pyautogui.click(button=button)
+        _mouse_click(button)
 
     def double_click(self):
-        pyautogui.doubleClick()
+        _mouse_click("left")
+        _mouse_click("left")
 
     def mouse_down(self, button="left"):
-        pyautogui.mouseDown(button=button)
+        _mouse_down(button)
 
     def mouse_up(self, button="left"):
-        pyautogui.mouseUp(button=button)
+        _mouse_up(button)
 
     def scroll(self, amount):
-        pyautogui.scroll(amount)
+        _mouse_scroll(amount, horiz=False)
 
     def hscroll(self, amount):
-        pyautogui.hscroll(amount)
+        _mouse_scroll(amount, horiz=True)
 
     def type_text(self, text):
         for ch in text:

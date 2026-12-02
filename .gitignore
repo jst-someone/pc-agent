@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.exe
+*.spec
+*.log
+.remote_pc_agent.json
+.remote_pc_agent.log
+.remote_pc_activity.jsonl
+.remote_pc_adb.json
+.remote_pc_viewer.json
+.remote_pc_ipc.json
+relay_secrets.json

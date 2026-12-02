@@ -9,7 +9,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import mss
-from PIL import Image
+from PIL import Image, ImageDraw
 
 try:
     import numpy as _np
@@ -23,6 +23,25 @@ except Exception:
 log = logging.getLogger("capture")
 
 KEEPALIVE_SECONDS = 2.0  # resend an unchanged screen at least this often
+_LOCKED_SENTINEL_CRC = -999
+
+
+def _build_locked_frame(width: int = 960, height: int = 540) -> bytes:
+    """Generates a clean placeholder JPEG shown while Windows is on the Winlogon/UAC desktop."""
+    w = max(480, min(1280, int(width)))
+    h = max(320, min(720, int(height)))
+    im = Image.new("RGB", (w, h), (15, 23, 42))
+    draw = ImageDraw.Draw(im)
+    draw.text((w // 2, h // 2 - 22), "PC Locked / Secure Desktop Active", fill=(248, 250, 252), anchor="mm")
+    draw.text(
+        (w // 2, h // 2 + 16),
+        "Windows isolates the Lock Screen from user-session apps. Unlock PC to auto-resume video.",
+        fill=(148, 163, 184),
+        anchor="mm",
+    )
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=70, subsampling=2)
+    return buf.getvalue()
 
 if sys.platform == "win32":
     from ctypes import wintypes
@@ -48,9 +67,9 @@ class ScreenCapture:
         self.top = 0
         self.width = 1
         self.height = 1
-        self.fps = 15
-        self.jpeg_quality = 60
-        self.scale = 1.0
+        self.fps = 24
+        self.jpeg_quality = 62
+        self.scale = 0.85
         self._config_version = 0
         self._local = threading.local()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture")
@@ -133,7 +152,7 @@ class ScreenCapture:
         changed = False
         try:
             if fps is not None:
-                new_fps = max(1, min(30, int(fps)))
+                new_fps = max(1, min(60, int(fps)))
                 if new_fps != self.fps:
                     self.fps = new_fps
                     changed = True
@@ -183,13 +202,24 @@ class ScreenCapture:
                 last_version = version
                 yield frame
             elapsed = time.monotonic() - start
-            await asyncio.sleep(max(0.0, (1 / self.fps) - elapsed))
+            await asyncio.sleep(max(0.004, (1 / self.fps) - elapsed))
 
     def _grab(self, monitor, quality, scale, last_crc, force):
         sct = getattr(self._local, "sct", None)
         if sct is None:
             sct = self._local.sct = mss.mss()
-        img = sct.grab(monitor)
+        try:
+            img = sct.grab(monitor)
+        except Exception:
+            # Windows blocks BitBlt when locked (Winlogon) or showing a UAC secure desktop.
+            # Return a clean placeholder instead of crashing the stream so video auto-resumes on unlock.
+            self._local.sct = None
+            if last_crc == _LOCKED_SENTINEL_CRC and not force:
+                return None, _LOCKED_SENTINEL_CRC
+            cached = getattr(self, "_locked_jpeg", None)
+            if cached is None:
+                cached = self._locked_jpeg = _build_locked_frame()
+            return cached, _LOCKED_SENTINEL_CRC
         crc = zlib.crc32(img.raw)
         if crc == last_crc and not force:
             return None, crc
@@ -207,5 +237,5 @@ class ScreenCapture:
             return _TURBO_INSTANCE.encode(_np.asarray(pil_img), quality=quality, pixel_format=TJPF_RGB), crc
 
         buf = io.BytesIO()
-        pil_img.save(buf, format="JPEG", quality=quality, optimize=False)
+        pil_img.save(buf, format="JPEG", quality=quality, optimize=False, subsampling=2)
         return buf.getvalue(), crc
