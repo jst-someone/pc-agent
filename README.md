@@ -73,6 +73,13 @@ Two options (both work with automatic LAN-first, Internet-fallback switching in 
 - Bidirectional clipboard synchronization
 - Mobile Control (`mobile_viewer.py` / `start_mobile_viewer.bat`): control a paired Android phone from Windows (via Accessibility/Screen-Share over LAN/Relay or USB/Wireless ADB)
 - Auto-discovery on LAN/hotspot
+- **Phone Link** (tray icon -> **Open Phone Link...**), Link to Windows style, over the same paired connection:
+  - **Phone**: battery, network, sound mode, Do Not Disturb; **Ring my phone** (plays at full volume for up to 60 s).
+  - **Messages**: conversation list, read, send texts from the PC, desktop toast for incoming texts.
+  - **Calls**: call log, live incoming-call banner and toast, answer / reject / dial from the PC.
+  - **Photos**: recent photo thumbnails; send any photo to `Documents\Remote PC`.
+  - Each feature is switched on in the phone app (**Settings > Phone Link**), which also asks for the Android permission it needs. Needs `tkinter` (included with the standard python.org installer).
+  - Protocol and state live in `phone_link.py` (tested in `tests/test_phone_link.py`); the window is `phone_link_ui.py`.
 
 ## Mobile Host & `WRITE_SECURE_SETTINGS`
 

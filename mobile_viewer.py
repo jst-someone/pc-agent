@@ -20,6 +20,7 @@ import websockets
 from adb_bridge import AdbMobileBridge
 from discovery import DISCOVERY_PORT, MAGIC
 from files import DOWNLOAD_MAGIC, safe_name
+import win_ui as ui
 
 CONFIG_PATH = Path.home() / ".remote_pc_viewer.json"
 DOWNLOADS_DIR = Path.home() / "Documents" / "Remote PC"
@@ -397,19 +398,13 @@ class RemoteSessionClient:
 
 class MobileViewerApp:
     def __init__(self, root: tk.Tk):
+        ui.enable_dpi_awareness()
         self.root = root
         self.root.title("Remote Mobile / Device Controller")
-        self.root.geometry("960x760")
-        self.root.minsize(640, 520)
-        self.root.configure(bg="#0F172A")
-        try:
-            base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-            logo_path = base_dir / "app_logo.png"
-            if logo_path.exists():
-                self._window_icon = tk.PhotoImage(file=str(logo_path))
-                self.root.iconphoto(True, self._window_icon)
-        except Exception:
-            pass
+        self.root.geometry("980x780")
+        self.root.minsize(680, 540)
+        self.root.configure(bg=ui.BG)
+        ui.apply_window_icon(self.root)
 
         self.config = ViewerConfig()
         self.ui_queue: queue.Queue = queue.Queue()
@@ -438,54 +433,52 @@ class MobileViewerApp:
         self.root.after(20, self._poll_queue)
 
     def _build_ui(self):
-        style = ttk.Style()
-        style.theme_use("clam")
+        ui.style_ttk(self.root)
 
-        top = tk.Frame(self.root, bg="#1E293B", padx=10, pady=8)
+        top = tk.Frame(self.root, bg=ui.SURFACE, padx=12, pady=10)
         top.pack(fill=tk.X)
+        tk.Frame(self.root, bg=ui.BORDER, height=1).pack(fill=tk.X)
 
-        tk.Label(top, text="Saved:", bg="#1E293B", fg="#94A3B8").pack(side=tk.LEFT)
+        tk.Label(top, text="Saved:", bg=ui.SURFACE, fg=ui.MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
         self.saved_var = tk.StringVar()
         self.saved_combo = ttk.Combobox(top, textvariable=self.saved_var, state="readonly", width=22)
-        self.saved_combo.pack(side=tk.LEFT, padx=(4, 8))
+        self.saved_combo.pack(side=tk.LEFT, padx=(6, 8))
         self.saved_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_select_saved())
 
-        tk.Button(top, text="Scan LAN", bg="#334155", fg="#F8FAFC", relief=tk.FLAT,
-                  padx=8, command=self._scan_lan).pack(side=tk.LEFT, padx=(0, 8))
+        ui.flat_btn(top, "Scan LAN", self._scan_lan, bg=ui.CARD, padx=10, pady=5).pack(side=tk.LEFT, padx=(0, 8))
 
         self.relay_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(top, text="Relay", variable=self.relay_var, bg="#1E293B", fg="#CBD5E1",
-                       selectcolor="#0F172A", activebackground="#1E293B",
-                       command=self._toggle_relay_fields).pack(side=tk.LEFT)
+        tk.Checkbutton(top, text="Relay", variable=self.relay_var, bg=ui.SURFACE, fg=ui.FG,
+                       selectcolor=ui.CARD, activebackground=ui.SURFACE, activeforeground=ui.FG,
+                       font=("Segoe UI", 9), command=self._toggle_relay_fields).pack(side=tk.LEFT)
 
         self.host_var = tk.StringVar()
-        self.host_entry = tk.Entry(top, textvariable=self.host_var, width=22,
-                                   bg="#0F172A", fg="#F8FAFC", insertbackground="#F8FAFC", relief=tk.FLAT)
-        self.host_entry.pack(side=tk.LEFT, padx=(4, 6), ipady=3)
+        self.host_entry = tk.Entry(top, textvariable=self.host_var, width=21,
+                                   bg=ui.CARD, fg=ui.FG, insertbackground=ui.FG, relief=tk.FLAT,
+                                   font=("Segoe UI", 9))
+        self.host_entry.pack(side=tk.LEFT, padx=(4, 6), ipady=4)
 
-        self.id_label = tk.Label(top, text="ID:", bg="#1E293B", fg="#94A3B8")
+        self.id_label = tk.Label(top, text="ID:", bg=ui.SURFACE, fg=ui.MUTED, font=("Segoe UI", 9))
         self.pc_id_var = tk.StringVar()
-        self.pc_id_entry = tk.Entry(top, textvariable=self.pc_id_var, width=14,
-                                    bg="#0F172A", fg="#F8FAFC", insertbackground="#F8FAFC", relief=tk.FLAT)
+        self.pc_id_entry = tk.Entry(top, textvariable=self.pc_id_var, width=13,
+                                    bg=ui.CARD, fg=ui.FG, insertbackground=ui.FG, relief=tk.FLAT,
+                                    font=("Segoe UI", 9))
 
-        tk.Label(top, text="PIN:", bg="#1E293B", fg="#94A3B8").pack(side=tk.LEFT)
+        tk.Label(top, text="PIN:", bg=ui.SURFACE, fg=ui.MUTED, font=("Segoe UI", 9)).pack(side=tk.LEFT)
         self.pin_var = tk.StringVar()
         self.pin_entry = tk.Entry(top, textvariable=self.pin_var, width=8,
-                                  bg="#0F172A", fg="#F8FAFC", insertbackground="#F8FAFC", relief=tk.FLAT)
-        self.pin_entry.pack(side=tk.LEFT, padx=(4, 8), ipady=3)
+                                  bg=ui.CARD, fg=ui.FG, insertbackground=ui.FG, relief=tk.FLAT,
+                                  font=("Segoe UI", 9))
+        self.pin_entry.pack(side=tk.LEFT, padx=(4, 8), ipady=4)
 
-        self.connect_btn = tk.Button(top, text="Connect / Pair", bg="#2563EB", fg="#FFFFFF",
-                                     relief=tk.FLAT, padx=10, command=self._connect_clicked)
+        self.connect_btn = ui.flat_btn(top, "Connect / Pair", self._connect_clicked, bg=ui.PRIMARY, padx=12, pady=5, bold=True)
         self.connect_btn.pack(side=tk.LEFT, padx=(0, 6))
 
-        tk.Button(top, text="Forget", bg="#451A1A", fg="#FCA5A5", relief=tk.FLAT,
-                  padx=8, command=self._forget_selected).pack(side=tk.LEFT, padx=(0, 6))
-
-        tk.Button(top, text="ADB Mode", bg="#0F766E", fg="#CCFBF1", relief=tk.FLAT,
-                  padx=8, command=self._connect_adb_dialog).pack(side=tk.LEFT)
+        ui.flat_btn(top, "Forget", self._forget_selected, bg=ui.BAD_BG, fg="#FCA5A5", hover_bg="#7F1D1D", padx=10, pady=5).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(top, "ADB Mode", self._connect_adb_dialog, bg="#0F766E", fg="#CCFBF1", hover_bg="#115E59", padx=10, pady=5).pack(side=tk.LEFT)
 
         # Remote screen canvas
-        self.canvas = tk.Canvas(self.root, bg="#020617", highlightthickness=0, takefocus=1)
+        self.canvas = tk.Canvas(self.root, bg=ui.BG, highlightthickness=0, takefocus=1)
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.canvas.bind("<Configure>", lambda _e: self._render_current_frame())
         self.canvas.bind("<ButtonPress-1>", self._on_left_down)
@@ -497,11 +490,12 @@ class MobileViewerApp:
         self.canvas.bind("<Key>", self._on_key)
 
         # Bottom mobile navigation & quality bar (two neat rows so nothing clips)
-        bot_wrap = tk.Frame(self.root, bg="#1E293B", padx=10, pady=6)
+        tk.Frame(self.root, bg=ui.BORDER, height=1).pack(fill=tk.X)
+        bot_wrap = tk.Frame(self.root, bg=ui.SURFACE, padx=12, pady=8)
         bot_wrap.pack(fill=tk.X)
 
-        bot_nav = tk.Frame(bot_wrap, bg="#1E293B")
-        bot_nav.pack(fill=tk.X, pady=(0, 5))
+        bot_nav = tk.Frame(bot_wrap, bg=ui.SURFACE)
+        bot_nav.pack(fill=tk.X, pady=(0, 6))
 
         nav_buttons = [
             ("◀ Back", {"type": "key_special", "key": "back"}),
@@ -513,36 +507,28 @@ class MobileViewerApp:
             ("🔒 Lock/Wake", {"type": "power", "action": "lock"}),
         ]
         for label, cmd in nav_buttons:
-            tk.Button(
-                bot_nav, text=label, bg="#334155", fg="#F8FAFC", relief=tk.FLAT, padx=10, pady=4,
-                command=lambda c=cmd: self._send_nav(c),
+            ui.flat_btn(
+                bot_nav, label, lambda c=cmd: self._send_nav(c), bg=ui.CARD, padx=10, pady=5, size=9
             ).pack(side=tk.LEFT, padx=(0, 6))
 
         self.status_var = tk.StringVar(value="Ready — Scan LAN, ADB Mode, or select a saved device.")
-        tk.Label(bot_nav, textvariable=self.status_var, bg="#1E293B", fg="#94A3B8", anchor=tk.E).pack(
-            side=tk.RIGHT, fill=tk.X, expand=True
-        )
+        tk.Label(bot_nav, textvariable=self.status_var, bg=ui.SURFACE, fg=ui.MUTED,
+                 font=("Segoe UI", 9), anchor=tk.E).pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
-        bot_tools = tk.Frame(bot_wrap, bg="#1E293B")
+        bot_tools = tk.Frame(bot_wrap, bg=ui.SURFACE)
         bot_tools.pack(fill=tk.X)
 
-        tk.Button(bot_tools, text="Send Text", bg="#2563EB", fg="#FFFFFF", relief=tk.FLAT,
-                  padx=9, pady=4, command=self._send_text_prompt).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Button(bot_tools, text="Send File", bg="#334155", fg="#34D399", relief=tk.FLAT,
-                  padx=9, pady=4, command=self._send_file).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Button(bot_tools, text="Get File", bg="#334155", fg="#34D399", relief=tk.FLAT,
-                  padx=9, pady=4, command=self._browse_files).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Button(bot_tools, text="Clipboard", bg="#334155", fg="#60A5FA", relief=tk.FLAT,
-                  padx=9, pady=4, command=self._send_clipboard).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Button(bot_tools, text="Stats", bg="#334155", fg="#FBBF24", relief=tk.FLAT,
-                  padx=9, pady=4, command=lambda: self.client.send_cmd({"type": "get_stats"})).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Button(bot_tools, text="Apps", bg="#334155", fg="#C084FC", relief=tk.FLAT,
-                  padx=9, pady=4, command=lambda: self.client.send_cmd({"type": "list_apps"})).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(bot_tools, "Send Text", self._send_text_prompt, bg=ui.PRIMARY, padx=10, pady=5, size=9, bold=True).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(bot_tools, "Send File", self._send_file, bg=ui.CARD, fg="#34D399", padx=10, pady=5, size=9).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(bot_tools, "Get File", self._browse_files, bg=ui.CARD, fg="#34D399", padx=10, pady=5, size=9).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(bot_tools, "Clipboard", self._send_clipboard, bg=ui.CARD, fg="#60A5FA", padx=10, pady=5, size=9).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(bot_tools, "Stats", lambda: self.client.send_cmd({"type": "get_stats"}), bg=ui.CARD, fg="#FBBF24", padx=10, pady=5, size=9).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(bot_tools, "Apps", lambda: self.client.send_cmd({"type": "list_apps"}), bg=ui.CARD, fg="#C084FC", padx=10, pady=5, size=9).pack(side=tk.LEFT, padx=(0, 6))
 
         self.no_screen_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(bot_tools, text="No Screen", variable=self.no_screen_var, bg="#1E293B", fg="#CBD5E1",
-                       selectcolor="#0F172A", activebackground="#1E293B",
-                       command=self._toggle_stream).pack(side=tk.LEFT, padx=(4, 6))
+        tk.Checkbutton(bot_tools, text="No Screen", variable=self.no_screen_var, bg=ui.SURFACE, fg=ui.FG,
+                       selectcolor=ui.CARD, activebackground=ui.SURFACE, activeforeground=ui.FG,
+                       font=("Segoe UI", 9), command=self._toggle_stream).pack(side=tk.LEFT, padx=(4, 6))
 
         self.quality_var = tk.StringVar(value="balanced")
         q_menu = ttk.Combobox(bot_tools, textvariable=self.quality_var, values=["fast", "balanced", "sharp"],
@@ -550,8 +536,7 @@ class MobileViewerApp:
         q_menu.pack(side=tk.LEFT, padx=(4, 8))
         q_menu.bind("<<ComboboxSelected>>", lambda _e: self._apply_quality())
 
-        tk.Button(bot_tools, text="ADB Mode", bg="#0F766E", fg="#CCFBF1", relief=tk.FLAT,
-                  padx=10, pady=4, command=self._connect_adb_dialog).pack(side=tk.RIGHT)
+        ui.flat_btn(bot_tools, "ADB Mode", self._connect_adb_dialog, bg="#0F766E", fg="#CCFBF1", hover_bg="#115E59", padx=11, pady=5, size=9).pack(side=tk.RIGHT)
         self._last_pil_image: Image.Image | None = None
 
     def _toggle_relay_fields(self):
@@ -611,9 +596,14 @@ class MobileViewerApp:
 
         win = tk.Toplevel(self.root)
         win.title("Select Device")
-        win.configure(bg="#0F172A")
-        lb = tk.Listbox(win, bg="#1E293B", fg="#F8FAFC", width=42, height=min(8, len(devices)))
-        lb.pack(padx=12, pady=12)
+        win.configure(bg=ui.BG)
+        ui.apply_window_icon(win)
+        tk.Label(win, text="Discovered LAN Devices", bg=ui.BG, fg=ui.FG, font=("Segoe UI", 11, "bold")).pack(
+            anchor="w", padx=14, pady=(12, 6)
+        )
+        lb = tk.Listbox(win, bg=ui.CARD, fg=ui.FG, selectbackground=ui.PRIMARY, highlightthickness=0,
+                        borderwidth=0, font=("Segoe UI", 10), width=42, height=min(8, len(devices)))
+        lb.pack(padx=14, pady=(0, 10), fill=tk.BOTH, expand=True)
         for d in devices:
             lb.insert(tk.END, f"{d['name']} — {d['host']}:{d['port']}")
 
@@ -629,8 +619,8 @@ class MobileViewerApp:
             win.destroy()
 
         lb.bind("<Double-Button-1>", choose)
-        tk.Button(win, text="Use Selected", bg="#2563EB", fg="#FFFFFF", relief=tk.FLAT,
-                  command=choose).pack(pady=(0, 12))
+        ui.flat_btn(win, "Use Selected", choose, bg=ui.PRIMARY, padx=16, pady=7, bold=True).pack(pady=(0, 12))
+        ui.center_window(win, 380, 240)
 
     def _connect_clicked(self):
         if self._adb is not None:
@@ -639,7 +629,8 @@ class MobileViewerApp:
         if self.connected:
             self.client.disconnect()
             self.connected = False
-            self.connect_btn.configure(text="Connect / Pair", bg="#2563EB")
+            self.connect_btn._base_bg = ui.PRIMARY
+            self.connect_btn.configure(text="Connect / Pair", bg=ui.PRIMARY)
             self.status_var.set("Disconnected.")
             return
 
@@ -703,7 +694,8 @@ class MobileViewerApp:
             messagebox.showinfo("PIN Required", "Enter the 6-digit pairing PIN shown on the mobile device.")
             return
 
-        self.connect_btn.configure(text="Disconnect", bg="#DC2626")
+        self.connect_btn._base_bg = ui.BAD_HOVER
+        self.connect_btn.configure(text="Disconnect", bg=ui.BAD_HOVER)
         self.client.start_connect(endpoints, token=token, pin=pin, no_screen=self.no_screen_var.get())
 
     def _forget_selected(self):
@@ -755,11 +747,16 @@ class MobileViewerApp:
         else:
             win = tk.Toplevel(self.root)
             self._file_browser_win = win
-            win.configure(bg="#0F172A")
+            win.configure(bg=ui.BG)
+            ui.apply_window_icon(win)
         win.title(cur_path or "Remote Files")
 
-        lb = tk.Listbox(win, bg="#1E293B", fg="#F8FAFC", width=62, height=16)
-        lb.pack(padx=12, pady=10, fill=tk.BOTH, expand=True)
+        tk.Label(win, text=cur_path or "Remote Files", bg=ui.BG, fg=ui.FG, font=("Segoe UI", 11, "bold")).pack(
+            anchor="w", padx=14, pady=(12, 6)
+        )
+        lb = tk.Listbox(win, bg=ui.CARD, fg=ui.FG, selectbackground=ui.PRIMARY, highlightthickness=0,
+                        borderwidth=0, font=("Segoe UI", 10), width=62, height=16)
+        lb.pack(padx=14, pady=(0, 10), fill=tk.BOTH, expand=True)
         items = []
         if parent:
             lb.insert(tk.END, ".. (Up)")
@@ -810,16 +807,12 @@ class MobileViewerApp:
                 self.client.send_cmd({"type": "file_delete", "path": target})
 
         lb.bind("<Double-Button-1>", activate)
-        btn_row = tk.Frame(win, bg="#0F172A")
-        btn_row.pack(pady=(0, 10))
-        tk.Button(btn_row, text="Open / Download", bg="#2563EB", fg="#FFFFFF", relief=tk.FLAT,
-                  padx=8, command=activate).pack(side=tk.LEFT, padx=4)
-        tk.Button(btn_row, text="New Folder", bg="#334155", fg="#E2E8F0", relief=tk.FLAT,
-                  padx=8, command=new_folder).pack(side=tk.LEFT, padx=4)
-        tk.Button(btn_row, text="Rename", bg="#334155", fg="#E2E8F0", relief=tk.FLAT,
-                  padx=8, command=rename_sel).pack(side=tk.LEFT, padx=4)
-        tk.Button(btn_row, text="Delete", bg="#7F1D1D", fg="#FCA5A5", relief=tk.FLAT,
-                  padx=8, command=delete_sel).pack(side=tk.LEFT, padx=4)
+        btn_row = tk.Frame(win, bg=ui.BG)
+        btn_row.pack(pady=(0, 12), padx=14, fill=tk.X)
+        ui.flat_btn(btn_row, "Open / Download", activate, bg=ui.PRIMARY, padx=10, pady=6, bold=True).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(btn_row, "New Folder", new_folder, bg=ui.CARD, padx=10, pady=6).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(btn_row, "Rename", rename_sel, bg=ui.CARD, padx=10, pady=6).pack(side=tk.LEFT, padx=(0, 6))
+        ui.flat_btn(btn_row, "Delete", delete_sel, bg=ui.BAD_BG, fg="#FCA5A5", hover_bg="#7F1D1D", padx=10, pady=6).pack(side=tk.RIGHT)
 
     def _send_nav(self, cmd: dict):
         if self._adb is not None:
@@ -854,13 +847,15 @@ class MobileViewerApp:
             return
         win = tk.Toplevel(self.root)
         win.title("Continuous Wireless / USB ADB Mode")
-        win.configure(bg="#0F172A")
+        win.configure(bg=ui.BG)
+        ui.apply_window_icon(win)
 
-        tk.Label(win, text="Available ADB Devices & mDNS Targets:", bg="#0F172A", fg="#F8FAFC").pack(
-            anchor=tk.W, padx=12, pady=(10, 4)
+        tk.Label(win, text="Available ADB Devices & mDNS Targets:", bg=ui.BG, fg=ui.FG, font=("Segoe UI", 10, "bold")).pack(
+            anchor=tk.W, padx=14, pady=(12, 6)
         )
-        lb = tk.Listbox(win, bg="#1E293B", fg="#F8FAFC", width=54, height=6)
-        lb.pack(padx=12, pady=(0, 8))
+        lb = tk.Listbox(win, bg=ui.CARD, fg=ui.FG, selectbackground=ui.PRIMARY, highlightthickness=0,
+                        borderwidth=0, font=("Segoe UI", 9), width=56, height=6)
+        lb.pack(padx=14, pady=(0, 8), fill=tk.BOTH, expand=True)
         targets: list[tuple[str, str]] = []  # ("serial" | "mdns" | "saved", value)
 
         def reload_list():
@@ -884,11 +879,11 @@ class MobileViewerApp:
         reload_list()
 
         # Connect IP:Port row
-        wf = tk.Frame(win, bg="#0F172A")
-        wf.pack(fill=tk.X, padx=12, pady=4)
-        tk.Label(wf, text="IP:Port:", bg="#0F172A", fg="#CBD5E1", width=9, anchor=tk.W).pack(side=tk.LEFT)
-        w_entry = tk.Entry(wf, bg="#1E293B", fg="#F8FAFC", width=24, relief=tk.FLAT)
-        w_entry.pack(side=tk.LEFT, padx=4)
+        wf = tk.Frame(win, bg=ui.BG)
+        wf.pack(fill=tk.X, padx=14, pady=4)
+        tk.Label(wf, text="IP:Port:", bg=ui.BG, fg=ui.MUTED, width=9, anchor=tk.W, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        w_entry = tk.Entry(wf, bg=ui.CARD, fg=ui.FG, insertbackground=ui.FG, width=24, relief=tk.FLAT)
+        w_entry.pack(side=tk.LEFT, padx=4, ipady=3)
         saved_hint = str(probe.config.data.get("last_serial") or "")
         if saved_hint:
             w_entry.insert(0, saved_hint)
@@ -903,20 +898,18 @@ class MobileViewerApp:
             if not ok:
                 messagebox.showinfo("ADB Connect", msg, parent=win)
 
-        tk.Button(wf, text="Connect", bg="#334155", fg="#FFFFFF", relief=tk.FLAT,
-                  command=connect_wireless).pack(side=tk.LEFT, padx=4)
-        tk.Button(wf, text="Scan mDNS", bg="#334155", fg="#60A5FA", relief=tk.FLAT,
-                  command=reload_list).pack(side=tk.LEFT)
+        ui.flat_btn(wf, "Connect", connect_wireless, bg=ui.CARD, padx=10, pady=4).pack(side=tk.LEFT, padx=4)
+        ui.flat_btn(wf, "Scan mDNS", reload_list, bg=ui.CARD, fg="#60A5FA", padx=10, pady=4).pack(side=tk.LEFT)
 
         # Pair Wireless Debugging (Android 11+) row
-        pf = tk.Frame(win, bg="#0F172A")
-        pf.pack(fill=tk.X, padx=12, pady=4)
-        tk.Label(pf, text="Pair IP:Port:", bg="#0F172A", fg="#CBD5E1", width=9, anchor=tk.W).pack(side=tk.LEFT)
-        pair_hp = tk.Entry(pf, bg="#1E293B", fg="#F8FAFC", width=18, relief=tk.FLAT)
-        pair_hp.pack(side=tk.LEFT, padx=4)
-        tk.Label(pf, text="Code:", bg="#0F172A", fg="#CBD5E1").pack(side=tk.LEFT)
-        pair_code = tk.Entry(pf, bg="#1E293B", fg="#F8FAFC", width=8, relief=tk.FLAT)
-        pair_code.pack(side=tk.LEFT, padx=4)
+        pf = tk.Frame(win, bg=ui.BG)
+        pf.pack(fill=tk.X, padx=14, pady=4)
+        tk.Label(pf, text="Pair IP:Port:", bg=ui.BG, fg=ui.MUTED, width=9, anchor=tk.W, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        pair_hp = tk.Entry(pf, bg=ui.CARD, fg=ui.FG, insertbackground=ui.FG, width=18, relief=tk.FLAT)
+        pair_hp.pack(side=tk.LEFT, padx=4, ipady=3)
+        tk.Label(pf, text="Code:", bg=ui.BG, fg=ui.MUTED, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        pair_code = tk.Entry(pf, bg=ui.CARD, fg=ui.FG, insertbackground=ui.FG, width=8, relief=tk.FLAT)
+        pair_code.pack(side=tk.LEFT, padx=4, ipady=3)
 
         def pair_wireless():
             hp = pair_hp.get().strip()
@@ -929,30 +922,31 @@ class MobileViewerApp:
             if ok:
                 reload_list()
 
-        tk.Button(pf, text="Pair", bg="#334155", fg="#34D399", relief=tk.FLAT,
-                  command=pair_wireless).pack(side=tk.LEFT, padx=4)
+        ui.flat_btn(pf, "Pair", pair_wireless, bg=ui.CARD, fg="#34D399", padx=10, pady=4).pack(side=tk.LEFT, padx=4)
 
         cont_var = tk.BooleanVar(value=bool(probe.config.data.get("continuous_tcpip", True)))
         tk.Checkbutton(
             win,
             text="Continuous Wireless (lock static port 5555 + auto-enable grant + watchdog)",
             variable=cont_var,
-            bg="#0F172A",
-            fg="#CBD5E1",
-            selectcolor="#1E293B",
-            activebackground="#0F172A",
-        ).pack(anchor=tk.W, padx=12, pady=(6, 2))
+            bg=ui.BG,
+            fg=ui.FG,
+            selectcolor=ui.CARD,
+            activebackground=ui.BG,
+            activeforeground=ui.FG,
+        ).pack(anchor=tk.W, padx=14, pady=(8, 2))
 
         hybrid_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             win,
             text="Hybrid Tunnel Video (stream fast via adb forward + Phone Host if paired)",
             variable=hybrid_var,
-            bg="#0F172A",
-            fg="#94A3B8",
-            selectcolor="#1E293B",
-            activebackground="#0F172A",
-        ).pack(anchor=tk.W, padx=12, pady=(0, 8))
+            bg=ui.BG,
+            fg=ui.MUTED,
+            selectcolor=ui.CARD,
+            activebackground=ui.BG,
+            activeforeground=ui.FG,
+        ).pack(anchor=tk.W, padx=14, pady=(0, 8))
 
         def start_sel():
             sel = lb.curselection()
@@ -977,8 +971,7 @@ class MobileViewerApp:
             self._start_adb(serial, continuous=cont_var.get(), hybrid_tunnel=hybrid_var.get())
 
         lb.bind("<Double-Button-1>", lambda _e: start_sel())
-        tk.Button(win, text="Start Continuous ADB Control", bg="#0F766E", fg="#FFFFFF", relief=tk.FLAT,
-                  padx=14, command=start_sel).pack(pady=10)
+        ui.flat_btn(win, "Start Continuous ADB Control", start_sel, bg="#0F766E", hover_bg="#115E59", padx=16, pady=8, bold=True).pack(pady=12)
 
     def _start_adb(self, serial: str, continuous: bool = True, hybrid_tunnel: bool = True):
         self.client.disconnect()
@@ -986,7 +979,8 @@ class MobileViewerApp:
         adb = AdbMobileBridge(serial=serial)
         self._adb = adb
         self._adb_stop.clear()
-        self.connect_btn.configure(text="Disconnect", bg="#DC2626")
+        self.connect_btn._base_bg = ui.BAD_HOVER
+        self.connect_btn.configure(text="Disconnect", bg=ui.BAD_HOVER)
         self.status_var.set(f"ADB Initializing • {serial}...")
 
         def _loop():
@@ -1065,28 +1059,51 @@ class MobileViewerApp:
         if adb is not None:
             adb.close()
         self.client.disconnect()
-        self.connect_btn.configure(text="Connect / Pair", bg="#2563EB")
+        self.connect_btn._base_bg = ui.PRIMARY
+        self.connect_btn.configure(text="Connect / Pair", bg=ui.PRIMARY)
         self.status_var.set("Disconnected.")
 
     def _show_stats_popup(self, stats: dict):
         bat = stats.get("battery", {}) or {}
         ram = stats.get("ram", {}) or {}
         wifi = stats.get("wifi", {}) or {}
-        lines = [
-            f"CPU: {stats.get('cpu_percent', '-')}%",
-            f"RAM: {ram.get('used_gb', '-')}/{ram.get('total_gb', '-')} GB ({ram.get('percent', '-')}%)",
-            f"Battery: {bat.get('percent', '-')}% (Charging: {bat.get('charging')}, Health: {bat.get('health_percent', '-')}%)",
-            f"Temp: {stats.get('temp_c', '-')} C | GPU: {stats.get('gpu_percent', '-')}%",
-            f"Wi-Fi: {wifi.get('ssid') or wifi.get('ip') or '-'} ({wifi.get('signal_percent', '-')}%)",
+        win = tk.Toplevel(self.root)
+        win.title("Remote Device Stats")
+        win.configure(bg=ui.BG)
+        ui.apply_window_icon(win)
+
+        tk.Label(win, text="Device Telemetry", bg=ui.BG, fg=ui.FG, font=("Segoe UI", 13, "bold")).pack(
+            anchor="w", padx=18, pady=(14, 10)
+        )
+        card = tk.Frame(win, bg=ui.CARD, padx=16, pady=12, highlightbackground=ui.BORDER, highlightthickness=1)
+        card.pack(fill=tk.X, padx=18)
+        rows = [
+            ("CPU Usage", f"{stats.get('cpu_percent', '-')}%"),
+            ("Memory (RAM)", f"{ram.get('used_gb', '-')}/{ram.get('total_gb', '-')} GB ({ram.get('percent', '-')}%)"),
+            ("Battery", f"{bat.get('percent', '-')}%  •  {'Charging' if bat.get('charging') else 'On battery'} (Health: {bat.get('health_percent', '-')}%)"),
+            ("Temp / GPU", f"{stats.get('temp_c', '-')} °C  •  GPU {stats.get('gpu_percent', '-')}%"),
+            ("Wi-Fi", f"{wifi.get('ssid') or wifi.get('ip') or '-'} ({wifi.get('signal_percent', '-')}%)"),
         ]
-        messagebox.showinfo("Remote Device Stats", "\n".join(lines), parent=self.root)
+        for label, val in rows:
+            r = tk.Frame(card, bg=ui.CARD)
+            r.pack(fill=tk.X, pady=4)
+            tk.Label(r, text=label, bg=ui.CARD, fg=ui.MUTED, font=("Segoe UI", 9, "bold"), width=14, anchor="w").pack(side=tk.LEFT)
+            tk.Label(r, text=val, bg=ui.CARD, fg=ui.FG, font=("Segoe UI", 10), anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ui.flat_btn(win, "Close", win.destroy, bg=ui.PRIMARY, padx=18, pady=7, bold=True).pack(pady=14)
+        ui.center_window(win, 400, 260)
 
     def _show_apps_popup(self, apps: list):
         win = tk.Toplevel(self.root)
         win.title("Launch Remote App")
-        win.configure(bg="#0F172A")
-        lb = tk.Listbox(win, bg="#1E293B", fg="#F8FAFC", width=48, height=16)
-        lb.pack(padx=12, pady=10, fill=tk.BOTH, expand=True)
+        win.configure(bg=ui.BG)
+        ui.apply_window_icon(win)
+        tk.Label(win, text="Installed / Launchable Apps", bg=ui.BG, fg=ui.FG, font=("Segoe UI", 11, "bold")).pack(
+            anchor="w", padx=14, pady=(12, 6)
+        )
+        lb = tk.Listbox(win, bg=ui.CARD, fg=ui.FG, selectbackground=ui.PRIMARY, highlightthickness=0,
+                        borderwidth=0, font=("Segoe UI", 10), width=48, height=16)
+        lb.pack(padx=14, pady=(0, 10), fill=tk.BOTH, expand=True)
         for a in apps:
             lb.insert(tk.END, a.get("name", ""))
 
@@ -1099,8 +1116,7 @@ class MobileViewerApp:
             win.destroy()
 
         lb.bind("<Double-Button-1>", launch)
-        tk.Button(win, text="Launch", bg="#2563EB", fg="#FFFFFF", relief=tk.FLAT,
-                  command=launch).pack(pady=(0, 10))
+        ui.flat_btn(win, "Launch", launch, bg=ui.PRIMARY, padx=18, pady=7, bold=True).pack(pady=(0, 12))
 
     def _send_clipboard(self):
         try:
@@ -1236,12 +1252,28 @@ class MobileViewerApp:
             self.client.send_cmd({"type": "key_text", "text": event.char})
 
     def _render_current_frame(self):
-        img = self._last_pil_image
-        if img is None:
-            return
         cw = max(1, self.canvas.winfo_width())
         ch = max(1, self.canvas.winfo_height())
-        scale = min(cw / img.width, ch / img.height)
+        img = self._last_pil_image
+        if img is None:
+            self.canvas.delete("all")
+            pw, ph = min(280, max(180, cw - 80)), min(440, max(240, ch - 80))
+            x0, y0 = (cw - pw) // 2, (ch - ph) // 2
+            ui.draw_round_rect(self.canvas, x0, y0, x0 + pw, y0 + ph, 26, fill=ui.SURFACE, outline=ui.BORDER, width=2)
+            ui.draw_round_rect(self.canvas, x0 + pw // 2 - 28, y0 + 14, x0 + pw // 2 + 28, y0 + 20, 3, fill=ui.CARD)
+            cy = y0 + ph // 2 - 20
+            self.canvas.create_text(cw // 2, cy, text="📱", fill=ui.ACCENT, font=("Segoe UI", 28))
+            self.canvas.create_text(cw // 2, cy + 44, text="Ready to Connect", fill=ui.FG, font=("Segoe UI", 12, "bold"))
+            self.canvas.create_text(
+                cw // 2,
+                cy + 74,
+                text="Scan LAN, pick a saved phone,\nor launch ADB Mode above",
+                fill=ui.MUTED,
+                font=("Segoe UI", 9),
+                justify="center",
+            )
+            return
+        scale = min((cw - 16) / img.width, (ch - 16) / img.height)
         dw = max(1, int(img.width * scale))
         dh = max(1, int(img.height * scale))
         left = (cw - dw) // 2
@@ -1250,6 +1282,7 @@ class MobileViewerApp:
         resized = img.resize((dw, dh), Image.Resampling.BILINEAR)
         self.latest_photo = ImageTk.PhotoImage(resized)
         self.canvas.delete("all")
+        ui.draw_round_rect(self.canvas, left - 4, top - 4, left + dw + 4, top + dh + 4, 12, fill=ui.SURFACE, outline=ui.BORDER, width=1.5)
         self.canvas.create_image(left, top, anchor=tk.NW, image=self.latest_photo)
 
     def _poll_queue(self):
@@ -1282,7 +1315,8 @@ class MobileViewerApp:
                 self._refresh_saved_dropdown(select_first=True)
             elif kind == "auth_ok":
                 self.connected = True
-                self.connect_btn.configure(text="Disconnect", bg="#DC2626")
+                self.connect_btn._base_bg = ui.BAD_HOVER
+                self.connect_btn.configure(text="Disconnect", bg=ui.BAD_HOVER)
                 msg = ev["msg"]
                 if msg.get("relay_client_key"):
                     cur_key = msg.get("pc_id")
@@ -1321,7 +1355,8 @@ class MobileViewerApp:
                 self._show_apps_popup(ev["apps"])
             elif kind in ("error", "disconnected"):
                 self.connected = False
-                self.connect_btn.configure(text="Connect / Pair", bg="#2563EB")
+                self.connect_btn._base_bg = ui.PRIMARY
+                self.connect_btn.configure(text="Connect / Pair", bg=ui.PRIMARY)
                 self.status_var.set(ev["text"])
 
         if latest_frame_bytes is not None:

@@ -448,11 +448,62 @@ def _resolve_send_command(agent_dir: Path | None = None) -> tuple[str, str, str,
     pyw = py_exe.with_name("pythonw.exe")
     runner = pyw if pyw.is_file() else py_exe
     agent_py = base / "agent.py"
-    return f'"{runner}" "{agent_py}" --send "%1"', str(runner), f'"{agent_py}" --send', "shell32.dll,-16763"
+    ico = base / "app_logo.ico"
+    icon_spec = f'"{ico}",0' if ico.is_file() else "shell32.dll,-16763"
+    return f'"{runner}" "{agent_py}" --send "%1"', str(runner), f'"{agent_py}" --send', icon_spec
+
+
+_WIN11_CLASSIC_CLSID = r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"
+
+
+def is_win11_classic_context_menu_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN11_CLASSIC_CLSID, 0, winreg.KEY_READ):
+            return True
+    except OSError:
+        return False
+
+
+def set_win11_classic_context_menu(enabled: bool, restart_explorer: bool = True) -> bool:
+    """Enables/disables the classic Explorer right-click menu on Windows 11 so 'Send to' shows at top level."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        if enabled:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _WIN11_CLASSIC_CLSID) as k:
+                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "")
+        else:
+            parent = r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _WIN11_CLASSIC_CLSID)
+            except OSError:
+                pass
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, parent)
+            except OSError:
+                pass
+        try:
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            pass
+        if restart_explorer:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(["taskkill", "/F", "/IM", "explorer.exe"], capture_output=True, timeout=5, creationflags=flags)
+            subprocess.Popen(["explorer.exe"], creationflags=flags)
+        return True
+    except Exception as e:
+        log.debug("Failed toggling Win11 classic context menu: %s", e)
+        return False
 
 
 def ensure_shell_send_menu(agent_dir: Path | None = None) -> bool:
-    """Registers Windows File Explorer right-click & SendTo entries for sending files to connected devices."""
+    """Registers Windows File Explorer right-click (files + folders) & SendTo entries for sending items to connected devices."""
     if sys.platform != "win32":
         return False
     try:
@@ -460,23 +511,27 @@ def ensure_shell_send_menu(agent_dir: Path | None = None) -> bool:
 
         cmd_line, target_exe, base_args, icon_spec = _resolve_send_command(agent_dir)
         label = "Send to Mobile / Connected Device"
-        key_path = r"Software\Classes\*\shell\RemotePCSendToMobile"
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as k:
-            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, label)
-            winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, icon_spec)
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path + r"\command") as ck:
-            winreg.SetValueEx(ck, "", 0, winreg.REG_SZ, cmd_line)
+        for key_path in (
+            r"Software\Classes\*\shell\RemotePCSendToMobile",
+            r"Software\Classes\Directory\shell\RemotePCSendToMobile",
+        ):
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as k:
+                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, label)
+                winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, icon_spec)
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path + r"\command") as ck:
+                winreg.SetValueEx(ck, "", 0, winreg.REG_SZ, cmd_line)
 
         sendto_dir = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "SendTo"
         if sendto_dir.is_dir():
             lnk_path = sendto_dir / "Mobile or Connected Device.lnk"
+            lnk_icon = icon_spec.replace('"', "")
             ps = (
                 "$w = New-Object -ComObject WScript.Shell; "
                 f"$s = $w.CreateShortcut('{str(lnk_path).replace(chr(39), chr(39)*2)}'); "
                 f"$s.TargetPath = '{target_exe.replace(chr(39), chr(39)*2)}'; "
                 f"$s.Arguments = '{base_args.replace(chr(39), chr(39)*2)}'; "
                 f"$s.WorkingDirectory = '{str(Path(target_exe).parent).replace(chr(39), chr(39)*2)}'; "
-                "$s.IconLocation = 'shell32.dll,-16763'; "
+                f"$s.IconLocation = '{lnk_icon.replace(chr(39), chr(39)*2)}'; "
                 "$s.Save()"
             )
             subprocess.run(

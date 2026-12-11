@@ -196,6 +196,40 @@ class PairingAndPermissionsTests(unittest.TestCase):
         finally:
             relay_server.waiting_hosts.pop(pc_id, None)
 
+    def test_device_uid_replaces_existing_and_deduplicate_cleans_legacy(self):
+        pm = pairing.PairingManager()
+        # Simulate legacy UID-less same-name duplicates from older app builds
+        t1 = pm.issue_device_token(device_name="Xiaomi 2311DRN14I")
+        t2 = pm.issue_device_token(device_name="Xiaomi 2311DRN14I")
+        # Both unused/UID-less -> second call already replaces stale same-name row
+        self.assertEqual(len(pm.list_devices()), 1)
+        self.assertIsNone(pm.verify_token_device(t1))
+        self.assertIsNotNone(pm.verify_token_device(t2))
+
+        # Re-pairing with device_uid updates in place across multiple pairings
+        t3 = pm.issue_device_token(device_name="Xiaomi 2311DRN14I", device_uid="uid_xiaomi_1")
+        t4 = pm.issue_device_token(device_name="Xiaomi 2311DRN14I", device_uid="uid_xiaomi_1")
+        self.assertEqual(len(pm.list_devices()), 1)
+        self.assertIsNone(pm.verify_token_device(t3))
+        self.assertIsNotNone(pm.verify_token_device(t4))
+
+        # Different device_uid with same phone model name stays separate
+        t5 = pm.issue_device_token(device_name="Xiaomi 2311DRN14I", device_uid="uid_xiaomi_2")
+        self.assertEqual(len(pm.list_devices()), 2)
+        self.assertIsNotNone(pm.verify_token_device(t4))
+        self.assertIsNotNone(pm.verify_token_device(t5))
+
+        # Manual legacy duplicates injected into data are cleaned keeping most recent last_seen
+        pm.data["devices"] = [
+            {"id": "old1", "name": "Xiaomi 2311DRN14I", "hash": "h1", "paired_at": "2026-12-10 09:00", "last_seen": "2026-12-10 09:00"},
+            {"id": "new1", "name": "Xiaomi 2311DRN14I", "hash": "h2", "paired_at": "2026-12-10 09:05", "last_seen": "2026-12-11 10:39"},
+            {"id": "old2", "name": "Xiaomi 2311DRN14I", "hash": "h3", "paired_at": "2026-12-10 09:10", "last_seen": "2026-12-10 09:15"},
+        ]
+        removed = pm.deduplicate_devices()
+        self.assertEqual(removed, 2)
+        kept = pm.list_devices()
+        self.assertEqual([d["id"] for d in kept], ["new1"])
+
 
 if __name__ == "__main__":
     unittest.main()

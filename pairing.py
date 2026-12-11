@@ -284,6 +284,7 @@ class PairingManager:
         expires_days: int | None = None,
         preset: str | None = None,
         permissions_override: dict | None = None,
+        device_uid: str | None = None,
     ) -> str:
         now = time.time()
         token = secrets.token_hex(32)
@@ -296,25 +297,76 @@ class PairingManager:
                 if k in permissions_override:
                     perms[k] = bool(permissions_override[k])
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-        self.data.setdefault("devices", []).append({
-            "id": secrets.token_hex(4),
-            "name": self._clean_device_name(device_name),
-            "hash": _hash(token),
-            "paired_at": stamp,
-            "last_seen": stamp,
-            "expires_at": expires_at,
-            "permissions": perms,
-        })
+        clean_name = self._clean_device_name(device_name)
+        clean_uid = str(device_uid).strip()[:64] if device_uid else ""
+        devices = self.data.setdefault("devices", [])
+
+        matched = None
+        if clean_uid:
+            for d in devices:
+                if isinstance(d, dict) and d.get("uid") == clean_uid:
+                    matched = d
+                    break
+
+        kept = []
+        for d in devices:
+            if not isinstance(d, dict):
+                continue
+            if d is matched:
+                kept.append(d)
+                continue
+            same_name = clean_name != "Phone" and str(d.get("name", "")).strip().lower() == clean_name.lower()
+            exp = d.get("expires_at")
+            is_expired = exp is not None and float(exp) < now
+            other_uid = str(d.get("uid") or "").strip()
+            is_unused = d.get("last_seen", "") == d.get("paired_at", "")
+            # Drop stale/legacy same-name entries on re-pair so one phone never piles up entries,
+            # while keeping distinct phones of the same model that have different UIDs.
+            different_uid = bool(clean_uid and other_uid and other_uid != clean_uid)
+            if same_name and not different_uid and (is_expired or not other_uid or is_unused):
+                continue
+            kept.append(d)
+
+        if matched is not None:
+            matched.update({
+                "name": clean_name,
+                "uid": clean_uid,
+                "hash": _hash(token),
+                "paired_at": stamp,
+                "last_seen": stamp,
+                "expires_at": expires_at,
+                "permissions": perms,
+            })
+        else:
+            record = {
+                "id": secrets.token_hex(4),
+                "name": clean_name,
+                "hash": _hash(token),
+                "paired_at": stamp,
+                "last_seen": stamp,
+                "expires_at": expires_at,
+                "permissions": perms,
+            }
+            if clean_uid:
+                record["uid"] = clean_uid
+            kept.append(record)
+
+        self.data["devices"] = kept
         self._save()
         self.current_pin = self._new_pin()
         return token
 
-    def try_pin(self, pin, device_name=None, expires_days: int | None = None, preset: str | None = None):
+    def try_pin(self, pin, device_name=None, expires_days: int | None = None, preset: str | None = None, device_uid: str | None = None):
         """Returns (token, None) on success, or (None, 'bad_pin' | 'locked' | 'pairing_closed')."""
         err = self.verify_pin_only(pin)
         if err is not None:
             return None, err
-        token = self.issue_device_token(device_name=device_name, expires_days=expires_days, preset=preset)
+        token = self.issue_device_token(
+            device_name=device_name,
+            expires_days=expires_days,
+            preset=preset,
+            device_uid=device_uid,
+        )
         return token, None
 
     def mark_seen(self, device_id: str | None):
@@ -442,6 +494,67 @@ class PairingManager:
     def revoke_all(self):
         self.data["devices"] = []
         self._save()
+
+    def deduplicate_devices(self) -> int:
+        """Keep the newest active entry per device UID (or non-generic name for legacy UID-less rows)."""
+        devices = [d for d in self.data.get("devices", []) if isinstance(d, dict) and d.get("id")]
+        if len(devices) <= 1:
+            return 0
+        now = time.time()
+
+        def _score(idx_and_dev):
+            idx, d = idx_and_dev
+            exp = d.get("expires_at")
+            not_expired = 1 if (exp is None or float(exp) >= now) else 0
+            has_uid = 1 if d.get("uid") else 0
+            last_seen = str(d.get("last_seen") or "")
+            paired_at = str(d.get("paired_at") or "")
+            return (not_expired, has_uid, last_seen, paired_at, idx)
+
+        by_uid: dict[str, tuple[int, dict]] = {}
+        uidless_by_name: dict[str, tuple[int, dict]] = {}
+        passthrough: list[tuple[int, dict]] = []
+
+        for idx, d in enumerate(devices):
+            uid = str(d.get("uid") or "").strip()
+            name_key = str(d.get("name") or "Phone").strip().lower()
+            if uid:
+                prev = by_uid.get(uid)
+                if prev is None or _score((idx, d)) > _score(prev):
+                    by_uid[uid] = (idx, d)
+            elif name_key and name_key != "phone":
+                prev = uidless_by_name.get(name_key)
+                if prev is None or _score((idx, d)) > _score(prev):
+                    uidless_by_name[name_key] = (idx, d)
+            else:
+                passthrough.append((idx, d))
+
+        # If a device now has a UID entry sharing the same name, prefer the UID entries
+        # unless a UID-less entry was seen more recently.
+        uid_names = {
+            str(d.get("name") or "").strip().lower()
+            for _, d in by_uid.values()
+            if str(d.get("name") or "").strip().lower() not in ("", "phone")
+        }
+        final_uidless = []
+        for name_key, pair in uidless_by_name.items():
+            if name_key in uid_names:
+                # Drop older legacy UID-less duplicates once a UID entry exists for that device name
+                best_uid_score = max(
+                    _score(u) for u in by_uid.values()
+                    if str(u[1].get("name") or "").strip().lower() == name_key
+                )
+                if _score(pair) < best_uid_score:
+                    continue
+            final_uidless.append(pair)
+
+        kept_pairs = sorted(list(by_uid.values()) + final_uidless + passthrough, key=lambda p: p[0])
+        kept = [p[1] for p in kept_pairs]
+        removed = len(devices) - len(kept)
+        if removed > 0:
+            self.data["devices"] = kept
+            self._save()
+        return removed
 
     def _save(self):
         tmp = CONFIG_PATH.with_suffix(".tmp")

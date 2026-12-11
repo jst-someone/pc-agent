@@ -13,7 +13,7 @@ $RunLevel = if ($IsAdmin) { "Highest" } else { "Limited" }
 if (Test-Path $ExePath) {
     $Action = New-ScheduledTaskAction `
         -Execute $ExePath `
-        -Argument "--no-replace" `
+        -Argument "--tray --no-replace" `
         -WorkingDirectory $AgentDir
     $RunnerDesc = $ExePath
 } else {
@@ -39,7 +39,7 @@ if (Test-Path $ExePath) {
 
     $Action = New-ScheduledTaskAction `
         -Execute $PythonExe `
-        -Argument "`"$AgentPath`"" `
+        -Argument "`"$AgentPath`" --tray --no-replace" `
         -WorkingDirectory $AgentDir
     $RunnerDesc = $PythonExe
 }

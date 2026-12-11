@@ -321,7 +321,7 @@ async def _handle_client(ws, data: dict):
                             await s.close(1000, "takeover")
                         except Exception:
                             pass
-                for _ in range(25):
+                for _ in range(45):
                     if pc_id in waiting_hosts and pc_id not in active_hosts:
                         break
                     await asyncio.sleep(0.1)

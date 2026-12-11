@@ -6,15 +6,19 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import websockets
+import main_app_ui
+import phone_link_ui
 
 if sys.platform == "win32":
     try:
@@ -40,6 +44,7 @@ from files import (
 )
 from input_control import InputController
 from pairing import PairingManager
+from phone_link import hub as phone_link_hub
 from pc_audio import WasapiLoopbackStream
 from pc_monitor import ActivityRecorder, PCMonitor
 from tray import TrayIcon, _local_ips
@@ -50,10 +55,12 @@ from win_helpers import (
     get_clipboard_text,
     get_uac_or_elevated_status,
     get_volume_state,
+    is_win11_classic_context_menu_enabled,
     lock_pc,
     set_clipboard_text,
     set_volume_mute,
     set_volume_percent,
+    set_win11_classic_context_menu,
     sleep_pc,
 )
 
@@ -79,6 +86,25 @@ pc_monitor = PCMonitor(activity=activity)
 laser = LaserOverlay()
 tray = None
 connected_clients = {}  # ws -> device_id
+_main_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _phone_link_send(msg: dict) -> bool:
+    """Thread-safe: sends one Phone Link request to the connected phone (called from the UI thread)."""
+    loop = _main_loop
+    if loop is None or not connected_clients:
+        return False
+    ws = next(iter(connected_clients))
+    payload = json.dumps(msg)
+
+    async def _go():
+        try:
+            await ws.send(payload)
+        except Exception:
+            pass
+
+    asyncio.run_coroutine_threadsafe(_go(), loop)
+    return True
 _hosting_enabled = True
 _mutex_handle = None
 BOOT_SESSION_ID = uuid.uuid4().hex[:12]
@@ -197,35 +223,41 @@ def _prompt_pairing_approval(
     try:
         import tkinter as tk
         from tkinter import ttk
+        import win_ui as ui
 
+        ui.enable_dpi_awareness()
         root = tk.Tk()
         root.title("Approve Device Pairing")
-        root.configure(bg="#0F172A")
+        root.configure(bg=ui.BG)
+        ui.apply_window_icon(root)
+        ui.style_ttk(root)
         try:
             root.attributes("-topmost", True)
         except Exception:
             pass
 
         # Pack action buttons FIRST on the bottom edge so they can never be pushed off-screen
-        btn_row = tk.Frame(root, bg="#0F172A")
+        btn_row = tk.Frame(root, bg=ui.BG)
         btn_row.pack(side="bottom", fill="x", padx=18, pady=(8, 16))
 
         tk.Label(
             root,
             text="Allow Pairing Request?",
-            bg="#0F172A",
-            fg="#F8FAFC",
+            bg=ui.BG,
+            fg=ui.FG,
             font=("Segoe UI", 13, "bold"),
         ).pack(anchor="w", padx=18, pady=(16, 4))
 
+        info = tk.Frame(root, bg=ui.CARD, padx=14, pady=10, highlightbackground=ui.BORDER, highlightthickness=1)
+        info.pack(fill="x", padx=18, pady=(0, 12))
         tk.Label(
-            root,
+            info,
             text=f"Device: {device_name}\nAddress: {remote_ip}",
-            bg="#0F172A",
-            fg="#CBD5E1",
+            bg=ui.CARD,
+            fg=ui.FG,
             justify="left",
             font=("Segoe UI", 10),
-        ).pack(anchor="w", padx=18, pady=(0, 12))
+        ).pack(anchor="w")
 
         preset_map = [
             ("standard", "Standard (Screen, Input, Files, Power — No Terminal)"),
@@ -236,7 +268,7 @@ def _prompt_pairing_approval(
         idx_p = next((i for i, (k, _) in enumerate(preset_map) if k == default_preset), 0)
         preset_var = tk.StringVar(value=preset_labels[idx_p])
 
-        tk.Label(root, text="Permission preset:", bg="#0F172A", fg="#94A3B8", font=("Segoe UI", 9)).pack(anchor="w", padx=18)
+        tk.Label(root, text="Permission preset:", bg=ui.BG, fg=ui.MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=18)
         ttk.Combobox(root, textvariable=preset_var, values=preset_labels, state="readonly", width=48).pack(fill="x", padx=18, pady=(2, 10))
 
         exp_map = [(0, "Never"), (7, "7 days"), (30, "30 days"), (90, "90 days")]
@@ -244,7 +276,7 @@ def _prompt_pairing_approval(
         idx_e = next((i for i, (d, _) in enumerate(exp_map) if d == default_expiry_days), 0)
         exp_var = tk.StringVar(value=exp_labels[idx_e])
 
-        tk.Label(root, text="Token expiry:", bg="#0F172A", fg="#94A3B8", font=("Segoe UI", 9)).pack(anchor="w", padx=18)
+        tk.Label(root, text="Token expiry:", bg=ui.BG, fg=ui.MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=18)
         ttk.Combobox(root, textvariable=exp_var, values=exp_labels, state="readonly", width=24).pack(anchor="w", padx=18, pady=(2, 10))
 
         def _accept():
@@ -259,14 +291,8 @@ def _prompt_pairing_approval(
             result["ok"] = False
             root.destroy()
 
-        tk.Button(
-            btn_row, text="Approve / Allow", command=_accept, bg="#16A34A", fg="white",
-            relief="flat", padx=18, pady=7, font=("Segoe UI", 10, "bold"),
-        ).pack(side="right", padx=(8, 0))
-        tk.Button(
-            btn_row, text="Deny", command=_deny, bg="#334155", fg="#F8FAFC",
-            relief="flat", padx=16, pady=7, font=("Segoe UI", 10),
-        ).pack(side="right")
+        ui.flat_btn(btn_row, "Approve / Allow", _accept, bg=ui.GOOD, padx=18, pady=7, size=10, bold=True).pack(side="right", padx=(8, 0))
+        ui.flat_btn(btn_row, "Deny", _deny, bg=ui.CARD, padx=16, pady=7, size=10).pack(side="right")
 
         root.update_idletasks()
         w = max(460, root.winfo_reqwidth() + 12)
@@ -501,13 +527,21 @@ _WINLOGON_FORWARDED = {
 
 
 def _show_desktop_notification(title: str, body: str):
-    """Shows a non-blocking Windows notification safely passing text via env vars."""
+    """Shows a non-blocking Windows notification via the system tray icon, with PowerShell fallback."""
     if sys.platform != "win32":
         return
+    clean_title = (title or "Mobile Notification")[:80]
+    clean_body = (body or "")[:200]
+    if tray is not None:
+        try:
+            tray.notify(clean_title, clean_body)
+            return
+        except Exception:
+            pass
     try:
         env = dict(os.environ)
-        env["RPC_TITLE"] = (title or "Mobile Notification")[:80]
-        env["RPC_BODY"] = (body or "")[:200]
+        env["RPC_TITLE"] = clean_title
+        env["RPC_BODY"] = clean_body
         ps = (
             "Add-Type -AssemblyName System.Windows.Forms; "
             "$n = New-Object System.Windows.Forms.NotifyIcon; "
@@ -551,6 +585,11 @@ async def handle_command(
 
     if t in _INPUT_CMDS and not perms.get("input", True):
         await _deny("input")
+        return
+
+    # Phone Link: data the phone shares with this PC (status, texts, calls, photos).
+    if isinstance(t, str) and t.startswith("link_"):
+        phone_link_hub.handle_message(data)
         return
 
     if t == "send_sas":
@@ -1040,8 +1079,8 @@ async def handle_client(ws, is_relay: bool = False):
         try:
             while True:
                 await asyncio.sleep(5.0)
-                if authed and is_relay and (time.monotonic() - last_rx[0]) > 45.0:
-                    log.info("Relay client idle for >45s without heartbeat; releasing relay slot")
+                if authed and is_relay and (time.monotonic() - last_rx[0]) > 75.0:
+                    log.info("Relay client idle for >75s without heartbeat; releasing relay slot")
                     await ws.close(1001, "idle_timeout")
                     break
         except (asyncio.CancelledError, websockets.ConnectionClosed):
@@ -1098,11 +1137,13 @@ async def handle_client(ws, is_relay: bool = False):
                         device_name=dev_name,
                         expires_days=chosen_days,
                         preset=chosen_preset,
+                        device_uid=data.get("device_uid"),
                     )
                     log.info("New device paired from %s (preset=%s)", ws.remote_address, chosen_preset)
                     print(f"\nDevice paired. New PIN for the next device: {pairing.current_pin}\n")
                     if tray:
                         tray.update_menu()
+                    main_app_ui.notify_event("pair_ok")
                     await ws.send(json.dumps({
                         "type": "pair_ok",
                         "token": token,
@@ -1127,10 +1168,12 @@ async def handle_client(ws, is_relay: bool = False):
                         capture.refresh_monitors()
                         connected_clients[ws] = device_id
                         activity.record("session_start", f"Device connected from {ws.remote_address}", device_id)
+                        phone_link_hub.on_connect(device_id)
                         if tray:
                             tray.set_connected(True)
                             if is_relay:
                                 tray.set_relay_status("Session active")
+                        main_app_ui.notify_event("connected")
                         await ws.send(json.dumps({
                             "type": "auth_ok",
                             "screen_w": capture.width,
@@ -1239,8 +1282,11 @@ async def handle_client(ws, is_relay: bool = False):
             except Exception:
                 pass
         connected_clients.pop(ws, None)
+        if not connected_clients:
+            phone_link_hub.on_disconnect()
         if not connected_clients and tray:
             tray.set_connected(False)
+        main_app_ui.notify_event("disconnected")
 
 
 async def stream_screen(ws, stream_gate: asyncio.Event | None = None, bridge: _WinlogonBridge | None = None):
@@ -1370,18 +1416,22 @@ async def _broadcast_pc_online(via: str, ips: list[str] | None = None):
 
 
 async def _network_watcher(stop: asyncio.Event, wakeup: asyncio.Event, discovery: DiscoveryResponder):
-    """Detects LAN/Wi-Fi connect or IP changes, broadcasts LAN online beacon, and wakes Relay immediately."""
+    """Detects LAN/Wi-Fi connect, IP changes, or PC wake from sleep; broadcasts LAN beacon and wakes Relay."""
     prev_ips = tuple(sorted(_local_ips()))
     if prev_ips:
         await asyncio.to_thread(discovery.announce_online)
+    last_tick = time.monotonic()
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=4.0)
             break
         except asyncio.TimeoutError:
             pass
+        now = time.monotonic()
+        woke_from_sleep = (now - last_tick) > 12.0
+        last_tick = now
         cur_ips = tuple(sorted(_local_ips()))
-        if cur_ips != prev_ips:
+        if cur_ips != prev_ips or (woke_from_sleep and cur_ips):
             prev_ips = cur_ips
             if cur_ips:
                 log.info("Network changed/connected (%s); notifying clients and waking relay", ", ".join(cur_ips))
@@ -1457,20 +1507,24 @@ async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
                         log.info("Registered on relay %s as %s", url, pairing.pc_id)
                         if tray:
                             tray.set_relay_status("Online")
+                        main_app_ui.notify_event("relay")
                         await _broadcast_pc_online("relay")
                     elif mtype == "relay_session_start":
                         _idle_relay_ws = None
                         if tray:
                             tray.set_relay_status("Connecting client...")
+                        main_app_ui.notify_event("relay")
                         await handle_client(ws, is_relay=True)
                         backoff = 0.4
                         if tray:
                             tray.set_relay_status("Reconnecting...")
+                        main_app_ui.notify_event("relay")
                         break
                     elif mtype == "relay_error":
                         log.warning("Relay rejected registration: %s", msg.get("reason"))
                         if tray:
                             tray.set_relay_status(f"Error ({msg.get('reason')})")
+                        main_app_ui.notify_event("relay")
                         break
         except asyncio.CancelledError:
             _idle_relay_ws = None
@@ -1479,6 +1533,7 @@ async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
             log.warning("Relay connection error: %s", e)
             if tray:
                 tray.set_relay_status("Reconnecting...")
+            main_app_ui.notify_event("relay")
         finally:
             _idle_relay_ws = None
 
@@ -1494,6 +1549,7 @@ def _revoke_device(device_id: str):  # runs on the event loop
                 asyncio.ensure_future(c.close(1008, "revoked"))
         if tray:
             tray.update_menu()
+        main_app_ui.notify_event("devices")
         log.info("Revoked device %s", device_id)
 
 
@@ -1503,6 +1559,7 @@ def _revoke_all():  # runs on the event loop
         asyncio.ensure_future(c.close(1008, "revoked"))
     if tray:
         tray.update_menu()
+    main_app_ui.notify_event("devices")
     log.info("All paired devices revoked")
 
 
@@ -1515,6 +1572,7 @@ def _toggle_hosting():  # runs on the event loop
     activity.record("hosting_toggle", f"Hosting enabled = {_hosting_enabled}")
     if tray:
         tray.update_menu()
+    main_app_ui.notify_event("hosting")
 
 
 def _set_device_perms(device_id: str, perms: dict):  # runs on the event loop
@@ -1526,6 +1584,7 @@ def _set_device_perms(device_id: str, perms: dict):  # runs on the event loop
                 asyncio.ensure_future(c.send(json.dumps({"type": "permissions_info", "permissions": updated})))
         if tray:
             tray.update_menu()
+        main_app_ui.notify_event("devices")
 
 
 def _setup_logging():
@@ -1536,8 +1595,8 @@ def _setup_logging():
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
-async def main(replace_existing: bool = False):
-    global tray, CERT_FINGERPRINT, TLS_ENABLED
+async def main(replace_existing: bool = False, start_in_tray: bool = False):
+    global tray, CERT_FINGERPRINT, TLS_ENABLED, _main_loop
     _setup_logging()
     if replace_existing:
         log.info("Stopping any previous PC Agent instance before starting...")
@@ -1565,6 +1624,9 @@ async def main(replace_existing: bool = False):
             TLS_ENABLED = False
 
     loop = asyncio.get_running_loop()
+    _main_loop = loop
+    phone_link_hub.set_sender(_phone_link_send)
+    phone_link_hub.set_notifier(_show_desktop_notification)
     stop = asyncio.Event()
     relay_wakeup = asyncio.Event()
     restart_requested = False
@@ -1577,12 +1639,62 @@ async def main(replace_existing: bool = False):
     def _update_relay_url(new_url: str):
         pairing.set_relay_url(new_url)
         loop.call_soon_threadsafe(relay_wakeup.set)
+        main_app_ui.notify_event("relay")
 
     def _toggle_keep_awake():
         enabled = pc_monitor.set_keep_awake(not pc_monitor._sleep_prevented)
         if tray:
             tray.update_menu()
+        main_app_ui.notify_event("keep_awake")
         return enabled
+
+    def _tray_send_files():
+        import threading as _threading
+
+        def _pick():
+            try:
+                import tkinter as tk
+                from tkinter import filedialog
+
+                root = tk.Tk()
+                root.withdraw()
+                try:
+                    root.attributes("-topmost", True)
+                except Exception:
+                    pass
+                chosen = filedialog.askopenfilenames(parent=root, title="Send files to Connected Device")
+                root.destroy()
+            except Exception:
+                return
+            if not chosen:
+                return
+
+            async def _dispatch():
+                resp = await _push_files_to_connected_device(list(chosen))
+                if not resp.get("ok") and not resp.get("cancelled"):
+                    _show_send_error_box(str(resp.get("message") or "Could not send file."))
+
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(_dispatch()))
+
+        _threading.Thread(target=_pick, daemon=True, name="tray-send-files").start()
+
+    def _toggle_classic_menu():
+        import threading as _threading
+
+        target_state = not is_win11_classic_context_menu_enabled()
+
+        def _apply():
+            if set_win11_classic_context_menu(target_state, restart_explorer=True):
+                if tray:
+                    tray.update_menu()
+                msg = (
+                    "Enabled classic right-click menu: 'Send to Mobile / Connected Device' now appears directly on right-click."
+                    if target_state
+                    else "Restored Windows 11 default right-click menu ('Send to' stays under Show more options)."
+                )
+                _show_desktop_notification("PC Helper", msg)
+
+        _threading.Thread(target=_apply, daemon=True, name="classic-menu-toggle").start()
 
     def _open_pairing():
         secs = pairing.open_pairing_window()
@@ -1613,47 +1725,136 @@ async def main(replace_existing: bool = False):
                 pairing.set_allowed_folders(kw["allowed_folders"])
             if tray:
                 tray.update_menu()
+            main_app_ui.notify_event("devices")
         loop.call_soon_threadsafe(_do)
+
+    def _open_mobile_viewer():
+        try:
+            if getattr(sys, "frozen", False):
+                subprocess.Popen(
+                    [sys.executable, "--viewer"],
+                    cwd=str(Path(sys.executable).resolve().parent),
+                )
+            else:
+                viewer_path = Path(__file__).resolve().with_name("mobile_viewer.py")
+                subprocess.Popen([sys.executable, str(viewer_path)], cwd=str(viewer_path.parent))
+        except Exception:
+            log.exception("cannot open mobile viewer")
+
+    class _AppController:
+        def is_paired(self) -> bool:
+            return bool(pairing.list_devices())
+
+        def is_connected(self) -> bool:
+            return bool(connected_clients)
+
+        def get_connected_names(self) -> list[str]:
+            name_map = {d["id"]: d.get("name", "Phone") for d in pairing.list_devices()}
+            return [name_map.get(did, did or "Phone") for did in connected_clients.values()]
+
+        def get_pairing_info(self) -> dict:
+            return {
+                "pin": pairing.current_pin,
+                "pairing_left": pairing.pairing_seconds_left(),
+                "pc_name": socket.gethostname(),
+                "pc_id": pairing.pc_id,
+                "ips": _local_ips(),
+                "port": PORT,
+                "tls_enabled": TLS_ENABLED,
+                "cert_fp": CERT_FINGERPRINT,
+                "relay_url": pairing.relay_url,
+                "relay_state": tray._relay_state if tray else ("Disabled" if not pairing.relay_url else "Connecting..."),
+                "e2e_key": pairing.e2e_key,
+            }
+
+        def get_devices(self) -> list[dict]:
+            return pairing.list_devices()
+
+        def get_security(self) -> dict:
+            return {
+                "require_approval": pairing.require_approval,
+                "default_preset": pairing.default_preset,
+                "default_expiry_days": pairing.default_expiry_days,
+                "file_read_only": pairing.file_read_only,
+                "allowed_folders": pairing.allowed_folders,
+            }
+
+        def get_activity(self) -> list[dict]:
+            return activity.recent(40)
+
+        def get_hosting_enabled(self) -> bool:
+            return _hosting_enabled
+
+        def get_keep_awake(self) -> bool:
+            return pc_monitor._sleep_prevented
+
+        def get_classic_menu(self) -> bool:
+            return is_win11_classic_context_menu_enabled()
+
+        def get_downloads_dir(self) -> Path:
+            return DOWNLOADS_DIR
+
+        def open_pairing_window(self) -> int:
+            return _open_pairing()
+
+        def set_relay_url(self, url: str):
+            _update_relay_url(url)
+
+        def update_security(self, **kw):
+            _apply_security_update(**kw)
+
+        def set_device_perms(self, did: str, perms: dict):
+            loop.call_soon_threadsafe(_set_device_perms, did, perms)
+
+        def revoke_device(self, did: str):
+            loop.call_soon_threadsafe(_revoke_device, did)
+
+        def revoke_all(self):
+            loop.call_soon_threadsafe(_revoke_all)
+
+        def deduplicate_devices(self) -> int:
+            removed = pairing.deduplicate_devices()
+            if removed and tray:
+                tray.update_menu()
+            return removed
+
+        def toggle_hosting(self):
+            loop.call_soon_threadsafe(_toggle_hosting)
+
+        def toggle_keep_awake(self):
+            return _toggle_keep_awake()
+
+        def toggle_classic_menu(self):
+            _toggle_classic_menu()
+
+        def pick_and_send_files(self):
+            _tray_send_files()
+
+        def open_mobile_viewer(self):
+            _open_mobile_viewer()
+
+        def restart_agent(self):
+            _request_restart()
+
+        def quit_agent(self):
+            loop.call_soon_threadsafe(stop.set)
+
+    app_controller = _AppController()
+    _open_app = lambda target_view=None: main_app_ui.open_window(app_controller, target_view=target_view)
 
     tray = TrayIcon(
         on_quit=lambda: loop.call_soon_threadsafe(stop.set),
-        on_restart=_request_restart,
-        get_pin=lambda: pairing.current_pin,
-        on_revoke=lambda: loop.call_soon_threadsafe(_revoke_all),
-        folder=DOWNLOADS_DIR,
-        port=PORT,
-        get_pc_id=lambda: pairing.pc_id,
-        get_relay_url=lambda: pairing.relay_url,
-        on_set_relay_url=_update_relay_url,
-        get_devices=pairing.list_devices,
-        on_revoke_device=lambda did: loop.call_soon_threadsafe(_revoke_device, did),
-        on_toggle_hosting=lambda: loop.call_soon_threadsafe(_toggle_hosting),
-        get_hosting_enabled=lambda: _hosting_enabled,
-        on_toggle_keep_awake=_toggle_keep_awake,
-        get_keep_awake=lambda: pc_monitor._sleep_prevented,
-        get_activity=lambda: activity.recent(25),
-        on_set_device_perms=lambda did, perms: loop.call_soon_threadsafe(_set_device_perms, did, perms),
-        on_open_pairing=_open_pairing,
-        get_pairing_left=pairing.pairing_seconds_left,
-        get_cert_fp=lambda: CERT_FINGERPRINT,
-        get_e2e_key=lambda: pairing.e2e_key,
-        on_rotate_device=lambda did: loop.call_soon_threadsafe(pairing.rotate_token, did),
-        get_security_settings=lambda: {
-            "require_approval": pairing.require_approval,
-            "default_preset": pairing.default_preset,
-            "default_expiry_days": pairing.default_expiry_days,
-            "file_read_only": pairing.file_read_only,
-            "allowed_folders": pairing.allowed_folders,
-        },
-        on_update_security=lambda **kw: _apply_security_update(**kw),
+        on_open_app=_open_app,
     )
     activity.record("agent_start", f"Agent started on port {PORT} ({'wss' if TLS_ENABLED else 'ws'})")
     await asyncio.to_thread(ensure_shell_send_menu)
     ipc_key = secrets.token_hex(24)
-    ipc_server = await _start_local_ipc(ipc_key)
-    discovery = DiscoveryResponder(PORT, tls=TLS_ENABLED, cert_fp=CERT_FINGERPRINT, pc_id=pairing.pc_id)
+    ipc_server = await _start_local_ipc(ipc_key, on_open_app=_open_app)
+    discovery = DiscoveryResponder(PORT, tls=TLS_ENABLED, cert_fp=CERT_FINGERPRINT, pc_id=pairing.pc_id, mac=MAC_ADDRESS)
     discovery.start()
     tray.start_in_thread()
+    if not start_in_tray:
+        _open_app()
     relay_task = asyncio.create_task(relay_loop(stop, relay_wakeup))
     net_task = asyncio.create_task(_network_watcher(stop, relay_wakeup, discovery))
 
@@ -1682,6 +1883,7 @@ async def main(replace_existing: bool = False):
     except OSError:
         pass
     tray.stop()
+    main_app_ui.close_window()
     _release_single_instance()
     if restart_requested:
         log.info("Restarting Remote PC Agent...")
@@ -1715,40 +1917,41 @@ def _choose_target_device_dialog(candidates: list[tuple[str, str]], file_label: 
         return candidates[0][0]
     try:
         import tkinter as tk
+        import win_ui as ui
 
+        ui.enable_dpi_awareness()
         chosen = {"id": candidates[0][0]}
         root = tk.Tk()
         root.title("Send to Connected Device")
-        root.configure(bg="#0F172A")
+        root.configure(bg=ui.BG)
+        ui.apply_window_icon(root)
         root.attributes("-topmost", True)
         tk.Label(
             root,
             text=f"Send '{file_label}' to:",
-            bg="#0F172A",
-            fg="#F8FAFC",
-            font=("Segoe UI", 10, "bold"),
-        ).pack(anchor="w", padx=16, pady=(14, 8))
+            bg=ui.BG,
+            fg=ui.FG,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w", padx=16, pady=(14, 10))
         for dev_id, dev_name in candidates:
-            tk.Button(
+            ui.flat_btn(
                 root,
-                text=f"{dev_name} ({dev_id})",
-                bg="#2563EB",
-                fg="white",
-                relief="flat",
+                f"📱  {dev_name} ({dev_id})",
+                lambda did=dev_id: (chosen.__setitem__("id", did), root.destroy()),
+                bg=ui.PRIMARY,
                 padx=14,
-                pady=7,
-                font=("Segoe UI", 9, "bold"),
-                command=lambda did=dev_id: (chosen.__setitem__("id", did), root.destroy()),
+                pady=8,
+                size=10,
+                bold=True,
             ).pack(fill="x", padx=16, pady=4)
-        tk.Button(
+        ui.flat_btn(
             root,
-            text="Cancel",
-            bg="#334155",
-            fg="#F8FAFC",
-            relief="flat",
+            "Cancel",
+            lambda: (chosen.__setitem__("id", None), root.destroy()),
+            bg=ui.CARD,
             padx=14,
-            pady=6,
-            command=lambda: (chosen.__setitem__("id", None), root.destroy()),
+            pady=7,
+            size=9,
         ).pack(fill="x", padx=16, pady=(6, 14))
         root.update_idletasks()
         w = max(360, root.winfo_reqwidth() + 16)
@@ -1764,15 +1967,25 @@ def _choose_target_device_dialog(candidates: list[tuple[str, str]], file_label: 
 
 async def _push_files_to_connected_device(paths: list[str]) -> dict:
     valid_files: list[Path] = []
+    temp_dirs: list[Path] = []
     for raw in paths:
         try:
             p = Path(str(raw).strip().strip('"')).resolve()
             if p.is_file():
                 valid_files.append(p)
+            elif p.is_dir():
+                tmp_dir = Path(tempfile.mkdtemp(prefix="remotepc_send_"))
+                temp_dirs.append(tmp_dir)
+                archive_base = str(tmp_dir / p.name)
+                zipped = Path(await asyncio.to_thread(shutil.make_archive, archive_base, "zip", str(p.parent), p.name))
+                if zipped.is_file():
+                    valid_files.append(zipped)
         except OSError:
             continue
     if not valid_files:
-        return {"ok": False, "message": "Selected item is not a valid file."}
+        for td in temp_dirs:
+            shutil.rmtree(td, ignore_errors=True)
+        return {"ok": False, "message": "Selected item is not a valid file or folder."}
 
     name_map = {d["id"]: d["name"] for d in pairing.list_devices()}
     by_dev: dict[str, object] = {}
@@ -1780,6 +1993,8 @@ async def _push_files_to_connected_device(paths: list[str]) -> dict:
         key = dev_id or "connected_device"
         by_dev[key] = ws
     if not by_dev:
+        for td in temp_dirs:
+            shutil.rmtree(td, ignore_errors=True)
         return {
             "ok": False,
             "message": f"No mobile or connected device is online right now.\nOpen PC Helper on your phone to receive '{valid_files[0].name}'.",
@@ -1789,6 +2004,8 @@ async def _push_files_to_connected_device(paths: list[str]) -> dict:
     label = valid_files[0].name if len(valid_files) == 1 else f"{len(valid_files)} files"
     chosen_id = await asyncio.to_thread(_choose_target_device_dialog, candidates, label)
     if not chosen_id or chosen_id not in by_dev:
+        for td in temp_dirs:
+            shutil.rmtree(td, ignore_errors=True)
         return {"ok": False, "cancelled": True, "message": "Cancelled"}
 
     target_ws = by_dev[chosen_id]
@@ -1796,16 +2013,20 @@ async def _push_files_to_connected_device(paths: list[str]) -> dict:
     _show_desktop_notification("PC Helper", f"Sending {label} to {dev_name}...")
 
     async def _do_send():
-        for p in valid_files:
-            activity.record("file_send", f"Sent {p.name} to {dev_name}", chosen_id)
-            await _stream_file_download(target_ws, str(p), 0, check_allowed=False)
-        _show_desktop_notification("PC Helper", f"Sent {label} to {dev_name}")
+        try:
+            for p in valid_files:
+                activity.record("file_send", f"Sent {p.name} to {dev_name}", chosen_id)
+                await _stream_file_download(target_ws, str(p), 0, check_allowed=False)
+            _show_desktop_notification("PC Helper", f"Sent {label} to {dev_name}")
+        finally:
+            for td in temp_dirs:
+                shutil.rmtree(td, ignore_errors=True)
 
     asyncio.create_task(_do_send())
     return {"ok": True, "device": dev_name, "count": len(valid_files)}
 
 
-async def _start_local_ipc(ipc_key: str):
+async def _start_local_ipc(ipc_key: str, on_open_app=None):
     async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=4.0)
@@ -1817,6 +2038,11 @@ async def _start_local_ipc(ipc_key: str):
             if req.get("action") == "send_file":
                 resp = await _push_files_to_connected_device(req.get("paths") or [])
                 writer.write(json.dumps(resp).encode() + b"\n")
+                await writer.drain()
+            elif req.get("action") == "open_app":
+                if on_open_app is not None:
+                    on_open_app(req.get("view"))
+                writer.write(json.dumps({"ok": True}).encode() + b"\n")
                 await writer.drain()
             else:
                 writer.write(json.dumps({"ok": False, "message": "Unknown IPC action"}).encode() + b"\n")
@@ -1878,16 +2104,48 @@ def _cli_send_files(paths: list[str]):
         _show_send_error_box(f"Send failed: {e}")
 
 
+def _try_signal_existing_app(view: str | None = None) -> bool:
+    """If PC Helper is already running, asks it to open/raise its main window instead of restarting."""
+    try:
+        info = json.loads(IPC_INFO_PATH.read_text(encoding="utf-8"))
+        port = int(info["port"])
+        key = str(info["key"])
+    except Exception:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.5) as sock:
+            sock.settimeout(2.5)
+            payload = {"key": key, "action": "open_app"}
+            if view:
+                payload["view"] = view
+            sock.sendall(json.dumps(payload).encode("utf-8") + b"\n")
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = sock.recv(1024)
+                if not chunk:
+                    break
+                buf += chunk
+        resp = json.loads(buf.decode("utf-8", errors="replace")) if buf else {}
+        return bool(resp.get("ok"))
+    except Exception:
+        return False
+
+
 if __name__ == "__main__":
-    if "--viewer" in sys.argv[1:]:
+    args = sys.argv[1:]
+    if "--viewer" in args:
         from mobile_viewer import main as viewer_main
         viewer_main()
-    elif "--send" in sys.argv[1:]:
-        idx = sys.argv.index("--send")
-        send_paths = [a for a in sys.argv[idx + 1 :] if not a.startswith("--")]
+    elif "--send" in args:
+        idx = args.index("--send")
+        send_paths = [a for a in args[idx + 1 :] if not a.startswith("--")]
         _cli_send_files(send_paths)
     else:
-        should_replace = ("--restart" in sys.argv[1:]) or (
-            getattr(sys, "frozen", False) and "--no-replace" not in sys.argv[1:]
+        restart_flag = "--restart" in args
+        tray_flag = ("--tray" in args) or ("--minimized" in args)
+        if not restart_flag and not tray_flag and _try_signal_existing_app():
+            sys.exit(0)
+        should_replace = restart_flag or (
+            getattr(sys, "frozen", False) and "--no-replace" not in args and not tray_flag
         )
-        asyncio.run(main(replace_existing=should_replace))
+        asyncio.run(main(replace_existing=should_replace, start_in_tray=tray_flag))

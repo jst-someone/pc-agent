@@ -24,20 +24,26 @@ python -m PyInstaller `
     --noconfirm `
     --clean `
     --name RemotePCAgent `
+    --icon app_logo.ico `
     --add-data "app_logo.png;." `
+    --add-data "app_logo.ico;." `
     --hidden-import adb_bridge `
     --hidden-import capture `
     --hidden-import crypto_utils `
     --hidden-import discovery `
     --hidden-import files `
     --hidden-import input_control `
+    --hidden-import main_app_ui `
     --hidden-import mobile_viewer `
     --hidden-import pairing `
     --hidden-import pc_audio `
+    --hidden-import phone_link `
+    --hidden-import phone_link_ui `
     --hidden-import pc_monitor `
     --hidden-import system_broker `
     --hidden-import tray `
     --hidden-import win_helpers `
+    --hidden-import win_ui `
     --hidden-import winlogon_worker `
     --hidden-import pystray._win32 `
     --hidden-import PIL._tkinter_finder `
