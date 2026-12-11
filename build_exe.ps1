@@ -45,6 +45,7 @@ python -m PyInstaller `
     --hidden-import win_helpers `
     --hidden-import win_ui `
     --hidden-import winlogon_worker `
+    --collect-submodules ui `
     --hidden-import pystray._win32 `
     --hidden-import PIL._tkinter_finder `
     --hidden-import cryptography `

@@ -27,6 +27,27 @@ DEFAULT_PERMISSIONS = {
     "terminal": False,
 }
 
+DEFAULT_UI_PREFS = {
+    "theme": "dark",            # "dark" | "light"
+    "accent": "blue",           # "blue" | "indigo" | "cyan" | "emerald" | "violet"
+    "density": "comfortable",   # "comfortable" | "compact"
+    "language": "en",
+    "default_page": "smart",    # "smart" | "dashboard" | "phone" | "messages" | "calls" | "photos"
+    "minimize_to_tray": False,
+    "close_to_tray": True,
+    "remember_geometry": True,
+    "window_bounds": {"w": 1140, "h": 740, "x": None, "y": None, "maximized": False},
+    "downloads_dir": "",
+    "notifications": {
+        "disconnected": True,
+        "file_received": True,
+        "file_sent": True,
+        "sms": True,
+        "calls": True,
+        "errors": True,
+    },
+}
+
 PERMISSION_PRESETS = {
     "view_only": {
         "view_screen": True,
@@ -145,11 +166,46 @@ class PairingManager:
         if "relay_url" not in self.data:
             self.data["relay_url"] = ""
             changed = True
+        if not isinstance(self.data.get("ui_prefs"), dict):
+            self.data["ui_prefs"] = json.loads(json.dumps(DEFAULT_UI_PREFS))
+            changed = True
         if changed:
             try:
                 self._save()
             except OSError:
                 pass
+
+    def get_ui_prefs(self) -> dict:
+        raw = self.data.get("ui_prefs") if isinstance(self.data.get("ui_prefs"), dict) else {}
+        out = json.loads(json.dumps(DEFAULT_UI_PREFS))
+        for k, v in raw.items():
+            if k == "notifications" and isinstance(v, dict):
+                out["notifications"].update({nk: bool(nv) for nk, nv in v.items() if nk in out["notifications"]})
+            elif k == "window_bounds" and isinstance(v, dict):
+                out["window_bounds"].update(v)
+            elif k in out:
+                out[k] = v
+        return out
+
+    def update_ui_prefs(self, patch: dict | None = None, **kwargs) -> dict:
+        cur = self.get_ui_prefs()
+        merged = dict(patch or {})
+        merged.update(kwargs)
+        for k, v in merged.items():
+            if k == "notifications" and isinstance(v, dict):
+                cur["notifications"].update({nk: bool(nv) for nk, nv in v.items() if nk in cur["notifications"]})
+            elif k == "window_bounds" and isinstance(v, dict):
+                cur["window_bounds"].update(v)
+            elif k in cur:
+                cur[k] = v
+        self.data["ui_prefs"] = cur
+        self._save()
+        return cur
+
+    def reset_ui_prefs(self) -> dict:
+        self.data["ui_prefs"] = json.loads(json.dumps(DEFAULT_UI_PREFS))
+        self._save()
+        return self.get_ui_prefs()
 
     @property
     def pc_id(self) -> str:

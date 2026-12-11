@@ -1,0 +1,764 @@
+"""
+Reusable Windows 11 Fluent UI components built on ui.theme.
+All widgets support Light/Dark palettes, 8px spacing tokens, and keyboard navigation.
+"""
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk
+from typing import Callable
+
+from ui.theme import SPACE_MD, SPACE_SM, SPACE_XS, theme_mgr
+
+
+def _pal():
+    return theme_mgr.palette
+
+
+class Tooltip:
+    """Lightweight delayed hover tooltip (used heavily in Compact Icon-Only sidebar mode)."""
+
+    def __init__(self, widget, text: str | Callable[[], str], delay_ms: int = 420):
+        self.widget = widget
+        self._text = text
+        self._delay = delay_ms
+        self._tip_win = None
+        self._after_id = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress-1>", self._hide, add="+")
+        widget.bind("<Destroy>", self._on_destroy, add="+")
+
+    def set_text(self, text: str | Callable[[], str]):
+        self._text = text
+
+    def _schedule(self, _e=None):
+        self._cancel()
+        try:
+            self._after_id = self.widget.after(self._delay, self._show)
+        except Exception:
+            pass
+
+    def _cancel(self):
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self):
+        self._after_id = None
+        if self._tip_win is not None:
+            return
+        try:
+            if not self.widget.winfo_ismapped():
+                return
+            txt = self._text() if callable(self._text) else self._text
+            if not txt:
+                return
+            p = _pal()
+            win = tk.Toplevel(self.widget)
+            win.wm_overrideredirect(True)
+            try:
+                win.attributes("-topmost", True)
+            except Exception:
+                pass
+            lbl = tk.Label(
+                win,
+                text=str(txt),
+                bg=p.CARD_HOVER if p.is_dark else p.FG,
+                fg=p.FG if p.is_dark else "#FFFFFF",
+                font=theme_mgr.font(9),
+                padx=10,
+                pady=5,
+                highlightbackground=p.BORDER_STRONG,
+                highlightthickness=1,
+            )
+            lbl.pack()
+            x = self.widget.winfo_rootx() + self.widget.winfo_width() + 6
+            y = self.widget.winfo_rooty() + max(0, (self.widget.winfo_height() - 26) // 2)
+            sw = self.widget.winfo_screenwidth()
+            win.update_idletasks()
+            if x + win.winfo_reqwidth() > sw - 12:
+                x = max(8, self.widget.winfo_rootx() - win.winfo_reqwidth() - 6)
+            win.wm_geometry(f"+{x}+{y}")
+            self._tip_win = win
+        except Exception:
+            self._tip_win = None
+
+    def _hide(self, _e=None):
+        self._cancel()
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except Exception:
+                pass
+            self._tip_win = None
+
+    def _on_destroy(self, e):
+        if e.widget is self.widget:
+            self._hide()
+
+
+class ScrollableFrame:
+    """Vertical scrolling container with auto-hiding scrollbar and hover wheel support."""
+
+    def __init__(self, parent, bg: str | None = None, padx: int = 0, pady: int = 0):
+        use_bg = bg or _pal().BG
+        self.outer = tk.Frame(parent, bg=use_bg)
+        self.canvas = tk.Canvas(self.outer, bg=use_bg, highlightthickness=0, bd=0)
+        self.vbar = ttk.Scrollbar(self.outer, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self._on_yscroll)
+
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=use_bg, padx=padx, pady=pady)
+        self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self._vbar_visible = False
+
+        self.inner.bind("<Configure>", self._sync_scrollregion)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<Enter>", self._bind_wheel)
+        self.canvas.bind("<Leave>", self._unbind_wheel)
+        self.inner.bind("<Enter>", self._bind_wheel)
+        self.outer.bind("<Destroy>", self._on_destroy)
+
+    def pack(self, **kw):
+        self.outer.pack(**kw)
+        return self
+
+    def grid(self, **kw):
+        self.outer.grid(**kw)
+        return self
+
+    def _on_yscroll(self, first: str, last: str):
+        self.vbar.set(first, last)
+        try:
+            f0, f1 = float(first), float(last)
+            need = (f0 > 0.001) or (f1 < 0.999)
+            if need and not self._vbar_visible:
+                self.vbar.pack(side="right", fill="y", padx=(SPACE_XS, 0))
+                self._vbar_visible = True
+            elif not need and self._vbar_visible:
+                self.vbar.pack_forget()
+                self._vbar_visible = False
+        except Exception:
+            pass
+
+    def _sync_scrollregion(self, _e=None):
+        try:
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _on_canvas_configure(self, e):
+        try:
+            self.canvas.itemconfigure(self._win_id, width=e.width)
+        except Exception:
+            pass
+
+    def _on_wheel(self, e):
+        try:
+            first, last = self.canvas.yview()
+            if float(first) <= 0.0 and float(last) >= 1.0:
+                return
+            delta = -int(e.delta / 120) if abs(e.delta) >= 120 else (-1 if e.delta > 0 else 1)
+            self.canvas.yview_scroll(delta, "units")
+        except Exception:
+            pass
+
+    def _bind_wheel(self, _e=None):
+        try:
+            self.canvas.bind_all("<MouseWheel>", self._on_wheel)
+        except Exception:
+            pass
+
+    def _unbind_wheel(self, _e=None):
+        try:
+            self.canvas.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
+
+    def _on_destroy(self, e):
+        if e.widget is self.outer:
+            self._unbind_wheel()
+
+
+class ModernCard(tk.Frame):
+    """Consistent bordered card container with optional hover border feedback."""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        bg: str | None = None,
+        hover_bg: str | None = None,
+        border: str | None = None,
+        padx: int | None = None,
+        pady: int | None = None,
+        hover: bool = False,
+        **kw,
+    ):
+        p = _pal()
+        use_bg = bg or p.CARD
+        use_border = border or p.BORDER
+        super().__init__(
+            parent,
+            bg=use_bg,
+            padx=theme_mgr.pad(SPACE_MD if padx is None else padx),
+            pady=theme_mgr.pad(SPACE_MD if pady is None else pady),
+            highlightbackground=use_border,
+            highlightthickness=1,
+            **kw,
+        )
+        self._normal_bg = use_bg
+        self._hover_bg = hover_bg or p.CARD_HOVER
+        self._normal_border = use_border
+        if hover:
+            self.bind("<Enter>", lambda _e: self._set_bg(self._hover_bg, p.ACCENT), add="+")
+            self.bind("<Leave>", lambda _e: self._set_bg(self._normal_bg, self._normal_border), add="+")
+
+    def _set_bg(self, bg: str, border: str):
+        try:
+            self.configure(bg=bg, highlightbackground=border)
+        except Exception:
+            pass
+
+
+class SectionHeader(tk.Frame):
+    """Consistent section header with title, muted subtitle, and right-aligned action slot."""
+
+    def __init__(self, parent, title: str, subtitle: str = "", bg: str | None = None, size: int = 12):
+        p = _pal()
+        use_bg = bg or p.SURFACE
+        super().__init__(parent, bg=use_bg)
+        left = tk.Frame(self, bg=use_bg)
+        left.pack(side="left", fill="x", expand=True)
+        self.title_lbl = tk.Label(
+            left, text=title, bg=use_bg, fg=p.FG, font=theme_mgr.font(size, bold=True), anchor="w"
+        )
+        self.title_lbl.pack(anchor="w")
+        self.sub_lbl = None
+        if subtitle:
+            self.sub_lbl = tk.Label(
+                left, text=subtitle, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(9), anchor="w"
+            )
+            self.sub_lbl.pack(anchor="w", pady=(2, 0))
+        self.actions = tk.Frame(self, bg=use_bg)
+        self.actions.pack(side="right")
+
+
+class StatusBadge(tk.Label):
+    """Semantic status pill (good / warn / bad / info / neutral)."""
+
+    def __init__(self, parent, text: str = "", tone: str = "neutral", size: int = 9, **kw):
+        bg, fg = self._colors(tone)
+        super().__init__(
+            parent,
+            text=text,
+            bg=bg,
+            fg=fg,
+            font=theme_mgr.font(size, bold=True),
+            padx=10,
+            pady=4,
+            **kw,
+        )
+
+    @staticmethod
+    def _colors(tone: str) -> tuple[str, str]:
+        p = _pal()
+        mapping = {
+            "good": (p.GOOD_BG, p.GOOD),
+            "warn": (p.WARN_BG, p.WARN),
+            "bad": (p.BAD_BG, p.BAD if not p.is_dark else "#FCA5A5"),
+            "info": (p.PRIMARY, p.PRIMARY_FG),
+            "neutral": (p.SURFACE_ALT, p.MUTED),
+        }
+        return mapping.get(tone, mapping["neutral"])
+
+    def set_status(self, text: str, tone: str = "neutral"):
+        bg, fg = self._colors(tone)
+        self.configure(text=text, bg=bg, fg=fg)
+
+
+def FluentButton(
+    parent,
+    text: str,
+    command,
+    *,
+    variant: str = "secondary",   # "primary" | "secondary" | "danger" | "good" | "ghost"
+    padx: int = 14,
+    pady: int = 7,
+    size: int = 9,
+    bold: bool = False,
+    tooltip: str = "",
+    **extra,
+) -> tk.Button:
+    p = _pal()
+    styles = {
+        "primary": (p.PRIMARY, p.PRIMARY_FG, p.PRIMARY_HOVER),
+        "secondary": (p.CARD_HOVER if not p.is_dark else p.CARD, p.FG, p.BORDER),
+        "danger": (p.BAD_BG, p.BAD_FG, "#B91C1C" if p.is_dark else "#FECACA"),
+        "good": (p.GOOD, "#FFFFFF", p.GOOD_HOVER),
+        "ghost": (p.SURFACE, p.MUTED, p.CARD),
+    }
+    bg, fg, hover = styles.get(variant, styles["secondary"])
+    btn = tk.Button(
+        parent,
+        text=text,
+        command=command,
+        bg=extra.pop("bg", bg),
+        fg=extra.pop("fg", fg),
+        activebackground=extra.pop("activebackground", hover),
+        activeforeground=extra.pop("activeforeground", fg),
+        disabledforeground=p.SUBTLE,
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground=p.BORDER if variant == "secondary" else bg,
+        highlightcolor=p.ACCENT,
+        padx=theme_mgr.pad(padx),
+        pady=theme_mgr.pad(pady),
+        cursor="hand2",
+        takefocus=True,
+        font=theme_mgr.font(size, bold=bold or variant == "primary"),
+        **extra,
+    )
+    btn._base_bg = btn.cget("bg")
+    btn._hover_bg = hover
+    btn.bind("<Enter>", lambda _e: btn.configure(bg=btn._hover_bg) if str(btn.cget("state")) != "disabled" else None, add="+")
+    btn.bind("<Leave>", lambda _e: btn.configure(bg=btn._base_bg), add="+")
+    btn.bind("<Return>", lambda _e: btn.invoke() if str(btn.cget("state")) != "disabled" else None, add="+")
+    if tooltip:
+        Tooltip(btn, tooltip)
+    return btn
+
+
+def PrimaryButton(parent, text: str, command, **kw) -> tk.Button:
+    return FluentButton(parent, text, command, variant="primary", bold=True, **kw)
+
+
+def SecondaryButton(parent, text: str, command, **kw) -> tk.Button:
+    return FluentButton(parent, text, command, variant="secondary", **kw)
+
+
+def DangerButton(parent, text: str, command, **kw) -> tk.Button:
+    return FluentButton(parent, text, command, variant="danger", bold=True, **kw)
+
+
+def IconButton(parent, icon: str, command, tooltip: str = "", variant: str = "ghost", size: int = 11, **kw) -> tk.Button:
+    return FluentButton(parent, icon, command, variant=variant, padx=9, pady=5, size=size, tooltip=tooltip, **kw)
+
+
+class ToggleSwitch(tk.Frame):
+    """Fluent Windows 11 pill toggle switch + label + optional subtitle."""
+
+    def __init__(
+        self,
+        parent,
+        label: str,
+        initial: bool = False,
+        command: Callable[[bool], None] | None = None,
+        subtitle: str = "",
+        bg: str | None = None,
+    ):
+        p = _pal()
+        use_bg = bg or p.SURFACE
+        super().__init__(parent, bg=use_bg)
+        self._value = bool(initial)
+        self._cmd = command
+        self._bg = use_bg
+
+        txt_col = tk.Frame(self, bg=use_bg)
+        txt_col.pack(side="left", fill="x", expand=True)
+        self.label_lbl = tk.Label(txt_col, text=label, bg=use_bg, fg=p.FG, font=theme_mgr.font(10), anchor="w", justify="left")
+        self.label_lbl.pack(anchor="w", fill="x")
+        self.sub_lbl = None
+        if subtitle:
+            self.sub_lbl = tk.Label(txt_col, text=subtitle, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(8), anchor="w", justify="left")
+            self.sub_lbl.pack(anchor="w", fill="x", pady=(1, 0))
+
+        self.canvas = tk.Canvas(
+            self, width=44, height=24, bg=use_bg, highlightthickness=0, cursor="hand2", takefocus=True
+        )
+        self.canvas.pack(side="right", padx=(SPACE_SM, 0))
+        self.canvas.bind("<Button-1>", self._toggle)
+        self.canvas.bind("<space>", self._toggle)
+        self.canvas.bind("<Return>", self._toggle)
+        self.label_lbl.bind("<Button-1>", self._toggle)
+        txt_col.bind("<Configure>", self._sync_wrap, add="+")
+        self._draw()
+
+    def _sync_wrap(self, e):
+        w = max(140, int(e.width) - 8)
+        self.label_lbl.configure(wraplength=w)
+        if self.sub_lbl is not None:
+            self.sub_lbl.configure(wraplength=w)
+
+    def get(self) -> bool:
+        return self._value
+
+    def set(self, val: bool, fire: bool = False):
+        self._value = bool(val)
+        self._draw()
+        if fire and self._cmd is not None:
+            self._cmd(self._value)
+
+    def _toggle(self, _e=None):
+        self._value = not self._value
+        self._draw()
+        if self._cmd is not None:
+            self._cmd(self._value)
+
+    def _draw(self):
+        p = _pal()
+        c = self.canvas
+        c.delete("all")
+        if self._value:
+            track = p.PRIMARY
+            outline = p.PRIMARY
+            knob = "#FFFFFF"
+            kx = 31
+        else:
+            track = p.SURFACE_ALT
+            outline = p.BORDER_STRONG
+            knob = p.MUTED
+            kx = 13
+        # Smooth pill via overlapping ovals & rect
+        c.create_oval(2, 2, 22, 22, fill=track, outline=outline, width=1.5)
+        c.create_oval(22, 2, 42, 22, fill=track, outline=outline, width=1.5)
+        c.create_rectangle(12, 2, 32, 22, fill=track, outline="")
+        c.create_line(12, 2.5, 32, 2.5, fill=outline, width=1.5)
+        c.create_line(12, 21.5, 32, 21.5, fill=outline, width=1.5)
+        c.create_oval(kx - 7, 5, kx + 7, 19, fill=knob, outline="")
+
+
+class SearchBar(tk.Frame):
+    """Fluent search bar with live callback, placeholder, and instant clear button."""
+
+    def __init__(
+        self,
+        parent,
+        placeholder: str = "Search...",
+        on_change: Callable[[str], None] | None = None,
+        bg: str | None = None,
+        width: int | None = None,
+    ):
+        p = _pal()
+        box_bg = p.CARD
+        super().__init__(
+            parent,
+            bg=box_bg,
+            highlightbackground=p.BORDER,
+            highlightthickness=1,
+            padx=8,
+            pady=3,
+        )
+        self._ph = placeholder
+        self._on_change = on_change
+        self.var = tk.StringVar()
+
+        tk.Label(self, text="🔍", bg=box_bg, fg=p.MUTED, font=theme_mgr.font(9)).pack(side="left", padx=(0, 4))
+        self.entry = tk.Entry(
+            self,
+            textvariable=self.var,
+            bg=box_bg,
+            fg=p.SUBTLE,
+            insertbackground=p.FG,
+            relief="flat",
+            font=theme_mgr.font(9),
+            width=width or 22,
+        )
+        self.entry.pack(side="left", fill="x", expand=True, ipady=3)
+        self.clear_btn = tk.Button(
+            self,
+            text="✕",
+            command=self.clear,
+            bg=box_bg,
+            fg=p.MUTED,
+            activebackground=p.CARD_HOVER,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            font=theme_mgr.font(8, bold=True),
+            padx=4,
+        )
+        self.var.set(placeholder)
+        self.entry.bind("<FocusIn>", self._on_focus_in)
+        self.entry.bind("<FocusOut>", self._on_focus_out)
+        self.var.trace_add("write", self._handle_trace)
+
+    def value(self) -> str:
+        raw = self.var.get()
+        return "" if raw == self._ph else raw.strip()
+
+    def clear(self):
+        self.var.set("")
+        if str(self.entry.focus_get()) != str(self.entry):
+            self._on_focus_out(None)
+
+    def _on_focus_in(self, _e):
+        p = _pal()
+        self.configure(highlightbackground=p.ACCENT)
+        if self.var.get() == self._ph:
+            self.var.set("")
+            self.entry.configure(fg=p.FG)
+
+    def _on_focus_out(self, _e):
+        p = _pal()
+        self.configure(highlightbackground=p.BORDER)
+        if not self.var.get().strip():
+            self.var.set(self._ph)
+            self.entry.configure(fg=p.SUBTLE)
+
+    def _handle_trace(self, *_args):
+        q = self.value()
+        if q:
+            if not self.clear_btn.winfo_ismapped():
+                self.clear_btn.pack(side="right")
+        else:
+            self.clear_btn.pack_forget()
+        if self._on_change is not None:
+            self._on_change(q)
+
+
+class EmptyState(tk.Frame):
+    """Consistent centered empty state card with icon, message, and optional CTA."""
+
+    def __init__(
+        self,
+        parent,
+        icon: str,
+        title: str,
+        subtitle: str = "",
+        action_text: str = "",
+        action_cmd=None,
+        bg: str | None = None,
+    ):
+        p = _pal()
+        use_bg = bg or p.SURFACE
+        super().__init__(parent, bg=use_bg, padx=SPACE_MD, pady=SPACE_LG)
+        tk.Label(self, text=icon, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(24)).pack()
+        tk.Label(self, text=title, bg=use_bg, fg=p.FG, font=theme_mgr.font(11, bold=True)).pack(pady=(SPACE_SM, 2))
+        if subtitle:
+            tk.Label(self, text=subtitle, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(9), wraplength=380, justify="center").pack()
+        if action_text and action_cmd is not None:
+            PrimaryButton(self, action_text, action_cmd, padx=16, pady=6).pack(pady=(SPACE_MD, 0))
+
+
+class LoadingState(tk.Frame):
+    """Lightweight animated loading indicator for photos/device refreshes."""
+
+    def __init__(self, parent, text: str = "Loading...", bg: str | None = None):
+        p = _pal()
+        use_bg = bg or p.SURFACE
+        super().__init__(parent, bg=use_bg, padx=SPACE_MD, pady=SPACE_MD)
+        self.lbl = tk.Label(self, text=f"⏳  {text}", bg=use_bg, fg=p.MUTED, font=theme_mgr.font(10))
+        self.lbl.pack()
+
+    def set_text(self, text: str):
+        self.lbl.configure(text=text)
+
+
+class ConfirmDialog:
+    """Themed modal confirmation dialog for destructive actions (Revoke, Reset, Quit)."""
+
+    @staticmethod
+    def ask(
+        parent,
+        title: str,
+        message: str,
+        confirm_text: str = "Confirm",
+        cancel_text: str = "Cancel",
+        danger: bool = True,
+    ) -> bool:
+        p = _pal()
+        res = {"ok": False}
+        dlg = tk.Toplevel(parent)
+        dlg.title(title)
+        dlg.configure(bg=p.BG)
+        dlg.transient(parent)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        box = ModernCard(dlg, bg=p.SURFACE, border=p.BORDER_STRONG, padx=20, pady=18)
+        box.pack(fill="both", expand=True, padx=14, pady=14)
+        tk.Label(box, text=title, bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(13, bold=True), anchor="w").pack(fill="x")
+        tk.Label(
+            box,
+            text=message,
+            bg=p.SURFACE,
+            fg=p.MUTED,
+            font=theme_mgr.font(10),
+            wraplength=360,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(SPACE_SM, SPACE_MD))
+
+        btns = tk.Frame(box, bg=p.SURFACE)
+        btns.pack(fill="x")
+
+        def _accept():
+            res["ok"] = True
+            dlg.destroy()
+
+        def _cancel():
+            res["ok"] = False
+            dlg.destroy()
+
+        if danger:
+            DangerButton(btns, confirm_text, _accept, padx=16, pady=7).pack(side="right", padx=(SPACE_SM, 0))
+        else:
+            PrimaryButton(btns, confirm_text, _accept, padx=16, pady=7).pack(side="right", padx=(SPACE_SM, 0))
+        SecondaryButton(btns, cancel_text, _cancel, padx=14, pady=7).pack(side="right")
+
+        dlg.bind("<Escape>", lambda _e: _cancel())
+        dlg.bind("<Return>", lambda _e: _accept())
+        dlg.update_idletasks()
+        w = max(360, dlg.winfo_reqwidth())
+        h = max(160, dlg.winfo_reqheight())
+        try:
+            px = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+            py = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        except Exception:
+            px = max(0, (dlg.winfo_screenwidth() - w) // 2)
+            py = max(0, (dlg.winfo_screenheight() - h) // 2)
+        dlg.geometry(f"{w}x{h}+{max(0, px)}+{max(0, py)}")
+        dlg.wait_window()
+        return res["ok"]
+
+
+class ToastNotification(tk.Frame):
+    """Floating bottom toast notification bar with semantic accent dot."""
+
+    def __init__(self, parent, bg: str | None = None):
+        p = _pal()
+        super().__init__(parent, bg=bg or p.BG)
+        self._after_id = None
+        self.pill = tk.Frame(
+            self,
+            bg=p.CARD,
+            highlightbackground=p.BORDER_STRONG,
+            highlightthickness=1,
+            padx=14,
+            pady=6,
+        )
+        self.dot = tk.Label(self.pill, text="●", bg=p.CARD, fg=p.ACCENT, font=theme_mgr.font(9, bold=True))
+        self.dot.pack(side="left", padx=(0, 6))
+        self.msg = tk.Label(self.pill, text="", bg=p.CARD, fg=p.FG, font=theme_mgr.font(9))
+        self.msg.pack(side="left")
+
+    def show(self, text: str, tone: str = "info", duration_ms: int = 4500):
+        p = _pal()
+        tone_map = {"good": p.GOOD, "warn": p.WARN, "bad": p.BAD, "info": p.ACCENT, "muted": p.MUTED}
+        color = tone_map.get(tone, tone if str(tone).startswith("#") else p.ACCENT)
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+        self.dot.configure(fg=color)
+        self.msg.configure(text=text)
+        if not self.pill.winfo_ismapped():
+            self.pill.pack(anchor="w", pady=2)
+        if duration_ms > 0:
+            self._after_id = self.after(duration_ms, self.clear)
+
+    def clear(self):
+        self._after_id = None
+        self.pill.pack_forget()
+        self.msg.configure(text="")
+
+
+class DeviceCard(ModernCard):
+    """Paired device management card with preset pills, expandable permissions, and Revoke."""
+
+    def __init__(
+        self,
+        parent,
+        device: dict,
+        *,
+        narrow: bool = False,
+        on_preset: Callable[[str, str], None],
+        on_perm_toggle: Callable[[str, dict], None],
+        on_revoke: Callable[[str, str], None],
+        **kw,
+    ):
+        super().__init__(parent, padx=16, pady=12, **kw)
+        p = _pal()
+        did = str(device.get("id", ""))
+        dname = str(device.get("name", "Phone"))
+        preset = str(device.get("preset", "Standard"))
+        perms = dict(device.get("permissions") or {})
+
+        top = tk.Frame(self, bg=p.CARD)
+        top.pack(fill="x")
+
+        info = tk.Frame(top, bg=p.CARD)
+        head_line = tk.Frame(info, bg=p.CARD)
+        head_line.pack(fill="x")
+        tk.Label(head_line, text=f"📱  {dname}", bg=p.CARD, fg=p.FG, font=theme_mgr.font(11, bold=True)).pack(side="left")
+        StatusBadge(head_line, preset, tone="info", size=8).pack(side="left", padx=(SPACE_SM, 0))
+
+        meta = f"ID: {did}  •  Last seen: {device.get('last_seen') or device.get('paired_at') or '-'}  •  Expiry: {device.get('expires_label', 'Never')}"
+        tk.Label(info, text=meta, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="w").pack(fill="x", pady=(3, 0))
+
+        btns = tk.Frame(top, bg=p.CARD)
+        if narrow:
+            info.pack(fill="x")
+            btns.pack(fill="x", pady=(SPACE_SM, 0))
+        else:
+            info.pack(side="left", fill="x", expand=True)
+            btns.pack(side="right", padx=(SPACE_SM, 0))
+
+        for p_key, p_lbl in (("view_only", "View-Only"), ("standard", "Standard"), ("full", "Full")):
+            active = preset.lower().replace("-", "_").startswith(p_key.split("_")[0])
+            FluentButton(
+                btns,
+                p_lbl,
+                lambda pk=p_key: on_preset(did, pk),
+                variant="primary" if active else "secondary",
+                padx=9,
+                pady=4,
+                size=8,
+            ).pack(side="left", padx=2)
+
+        DangerButton(
+            btns,
+            "Revoke",
+            lambda: on_revoke(did, dname),
+            padx=10,
+            pady=4,
+            size=8,
+        ).pack(side="right" if narrow else "left", padx=(SPACE_SM, 0))
+
+        # Per-permission pill toggles cleanly wrapped underneath
+        perm_bar = tk.Frame(self, bg=p.CARD)
+        perm_bar.pack(fill="x", pady=(SPACE_SM, 0))
+        perm_defs = [
+            ("view_screen", "Screen"),
+            ("input", "Mouse/Keys"),
+            ("files", "Files"),
+            ("clipboard", "Clipboard"),
+            ("power", "Power"),
+            ("audio", "Audio"),
+            ("terminal", "Terminal"),
+        ]
+        for idx, (pkey, plabel) in enumerate(perm_defs):
+            enabled = bool(perms.get(pkey, pkey != "terminal"))
+            btn = FluentButton(
+                perm_bar,
+                f"{'✓' if enabled else '○'} {plabel}",
+                lambda k=pkey, cur=perms: _flip(k, cur),
+                variant="good" if enabled else "secondary",
+                padx=8,
+                pady=3,
+                size=8,
+            )
+            btn.grid(row=idx // (4 if narrow else 7), column=idx % (4 if narrow else 7), padx=(0, 6), pady=2, sticky="w")
+
+        def _flip(key: str, cur_perms: dict):
+            updated = dict(cur_perms)
+            updated[key] = not bool(updated.get(key, key != "terminal"))
+            on_perm_toggle(did, updated)

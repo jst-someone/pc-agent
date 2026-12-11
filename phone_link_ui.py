@@ -124,6 +124,7 @@ class PhoneLinkViews:
         self._calls_narrow: bool | None = None
         self._calls_pane = "recent"
         self._photos_narrow: bool | None = None
+        self._last_conv_sig: tuple | None = None
 
         self._build_status()
         self._build_messages()
@@ -146,7 +147,7 @@ class PhoneLinkViews:
         key = (size, label or "?")
         img = self.avatar_cache.get(key)
         if img is None:
-            img = ui.make_avatar_image(size, label or "?")
+            img = ui.make_avatar_image(size, label or "?", master=self.root)
             if img is not None:
                 if len(self.avatar_cache) > 200:
                     self.avatar_cache.clear()
@@ -411,17 +412,20 @@ class PhoneLinkViews:
         left.pack_propagate(False)
         self._msg_left = left
 
-        l_head = tk.Frame(left, bg=ui.SURFACE, padx=12, pady=10)
+        l_head = tk.Frame(left, bg=ui.SURFACE, padx=14, pady=12)
         l_head.pack(fill="x")
-        self._label(l_head, "Messages", size=13, bold=True, bg=ui.SURFACE).pack(side="left")
+        self._label(l_head, "Chats", size=13, bold=True, bg=ui.SURFACE).pack(side="left")
         ui.flat_btn(l_head, "↻", lambda: hub.load_sms_threads(), bg=ui.CARD, padx=9, pady=4, size=9).pack(side="right")
-        ui.flat_btn(l_head, "+ New", self._new_message_compose, bg=ui.PRIMARY, padx=10, pady=4, size=9, bold=True).pack(side="right", padx=(0, 6))
+        ui.flat_btn(l_head, "+ New", self._new_message_compose, bg=ui.PRIMARY, fg="#FFFFFF", padx=11, pady=4, size=9, bold=True).pack(side="right", padx=(0, 6))
 
-        search_wrap = tk.Frame(left, bg=ui.SURFACE, padx=12)
-        search_wrap.pack(fill="x", pady=(0, 8))
+        search_outer = tk.Frame(left, bg=ui.SURFACE, padx=12)
+        search_outer.pack(fill="x", pady=(0, 8))
+        search_box = tk.Frame(search_outer, bg=ui.CARD, padx=8, pady=3, highlightbackground=ui.BORDER, highlightthickness=1)
+        search_box.pack(fill="x")
+        tk.Label(search_box, text="🔍", bg=ui.CARD, fg=ui.MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
         self.msg_search_var = tk.StringVar()
         search_entry = tk.Entry(
-            search_wrap,
+            search_box,
             textvariable=self.msg_search_var,
             bg=ui.CARD,
             fg=ui.FG,
@@ -429,7 +433,9 @@ class PhoneLinkViews:
             relief="flat",
             font=("Segoe UI", 9),
         )
-        search_entry.pack(fill="x", ipady=6, padx=2)
+        search_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        search_entry.bind("<FocusIn>", lambda _e: search_box.configure(highlightbackground=ui.ACCENT), add="+")
+        search_entry.bind("<FocusOut>", lambda _e: search_box.configure(highlightbackground=ui.BORDER), add="+")
         self._bind_placeholder(search_entry, self.msg_search_var, "Search conversations...")
 
         t_wrap = tk.Frame(left, bg=ui.SURFACE)
@@ -448,28 +454,32 @@ class PhoneLinkViews:
         right.pack(side="left", fill="both", expand=True)
         self._msg_right = right
 
-        chat_hdr = tk.Frame(right, bg=ui.CARD, padx=14, pady=10)
+        chat_hdr = tk.Frame(right, bg=ui.CARD, padx=16, pady=11)
         chat_hdr.pack(fill="x")
-        tk.Frame(right, bg=ui.BORDER, height=1).pack(fill="x")
+        self._msg_chat_hdr = chat_hdr
+        self._msg_hdr_sep = tk.Frame(right, bg=ui.BORDER, height=1)
+        self._msg_hdr_sep.pack(fill="x")
 
         self._msg_back_btn = ui.flat_btn(chat_hdr, "← Back", self._msg_go_back, bg=ui.SURFACE, padx=10, pady=4, size=9, bold=True)
         self.chat_avatar_lbl = tk.Label(chat_hdr, bg=ui.CARD)
         self.chat_avatar_lbl.pack(side="left", padx=(0, 10))
         hdr_text = tk.Frame(chat_hdr, bg=ui.CARD)
         hdr_text.pack(side="left", fill="x", expand=True)
-        self.msg_title = self._label(hdr_text, "Select a conversation", size=12, bold=True, bg=ui.CARD)
+        self.msg_title = self._label(hdr_text, "Messages", size=12, bold=True, bg=ui.CARD)
         self.msg_title.pack(fill="x")
-        self.msg_subtitle = self._label(hdr_text, "Choose a chat on the left or tap + New", size=9, fg=ui.MUTED, bg=ui.CARD)
+        self.msg_subtitle = self._label(hdr_text, "Choose a conversation or tap + New", size=8, fg=ui.MUTED, bg=ui.CARD)
         self.msg_subtitle.pack(fill="x")
 
-        ui.flat_btn(chat_hdr, "📞 Call", self._call_current_chat, bg=ui.GOOD, padx=12, pady=5, size=9, bold=True).pack(side="right")
+        ui.flat_btn(chat_hdr, "📞 Call", self._call_current_chat, bg=ui.GOOD, fg="#FFFFFF", padx=12, pady=5, size=9, bold=True).pack(side="right")
 
-        self.to_row = tk.Frame(right, bg=ui.SURFACE, padx=14, pady=6)
-        self.to_row.pack(fill="x")
+        # Shown ONLY when composing a new message (+ New)
+        self.to_row = tk.Frame(right, bg=ui.SURFACE, padx=16, pady=8)
         self._label(self.to_row, "To:", size=9, bold=True, fg=ui.MUTED, bg=ui.SURFACE).pack(side="left", padx=(0, 8))
+        to_box = tk.Frame(self.to_row, bg=ui.CARD, padx=10, pady=3, highlightbackground=ui.BORDER, highlightthickness=1)
+        to_box.pack(side="left", fill="x", expand=True)
         self.to_var = tk.StringVar()
         self.to_entry = tk.Entry(
-            self.to_row,
+            to_box,
             textvariable=self.to_var,
             bg=ui.CARD,
             fg=ui.FG,
@@ -477,10 +487,13 @@ class PhoneLinkViews:
             relief="flat",
             font=("Segoe UI", 10),
         )
-        self.to_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.to_entry.pack(fill="x", ipady=3)
+        self.to_entry.bind("<FocusIn>", lambda _e: to_box.configure(highlightbackground=ui.ACCENT), add="+")
+        self.to_entry.bind("<FocusOut>", lambda _e: to_box.configure(highlightbackground=ui.BORDER), add="+")
 
         c_wrap = tk.Frame(right, bg=ui.BG)
         c_wrap.pack(fill="both", expand=True)
+        self._msg_c_wrap = c_wrap
         self.msg_canvas = tk.Canvas(c_wrap, bg=ui.BG, highlightthickness=0)
         m_sb = ttk.Scrollbar(c_wrap, orient="vertical", command=self.msg_canvas.yview)
         self.msg_canvas.configure(yscrollcommand=m_sb.set)
@@ -490,21 +503,26 @@ class PhoneLinkViews:
         self.msg_canvas.bind("<MouseWheel>", lambda e: self.msg_canvas.yview_scroll(int(-e.delta / 120), "units"))
 
         tk.Frame(right, bg=ui.BORDER, height=1).pack(fill="x")
-        comp = tk.Frame(right, bg=ui.CARD, padx=12, pady=10)
+        comp = tk.Frame(right, bg=ui.SURFACE, padx=14, pady=10)
         comp.pack(fill="x")
+        input_pill = tk.Frame(comp, bg=ui.CARD, padx=12, pady=3, highlightbackground=ui.BORDER, highlightthickness=1)
+        input_pill.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self.body_var = tk.StringVar()
         self.msg_entry = tk.Entry(
-            comp,
+            input_pill,
             textvariable=self.body_var,
-            bg=ui.SURFACE,
+            bg=ui.CARD,
             fg=ui.FG,
             insertbackground=ui.FG,
             relief="flat",
             font=("Segoe UI", 10),
         )
-        self.msg_entry.pack(side="left", fill="x", expand=True, ipady=7, padx=(0, 10))
+        self.msg_entry.pack(fill="x", ipady=6)
+        self.msg_entry.bind("<FocusIn>", lambda _e: input_pill.configure(highlightbackground=ui.ACCENT), add="+")
+        self.msg_entry.bind("<FocusOut>", lambda _e: input_pill.configure(highlightbackground=ui.BORDER), add="+")
         self.msg_entry.bind("<Return>", lambda _e: self._send_sms())
-        ui.flat_btn(comp, "Send  ➤", self._send_sms, bg=ui.PRIMARY, padx=16, pady=7, size=10, bold=True).pack(side="right")
+        self._bind_placeholder(self.msg_entry, self.body_var, "Type a message...")
+        ui.flat_btn(comp, "Send  ➤", self._send_sms, bg=ui.PRIMARY, fg="#FFFFFF", padx=16, pady=8, size=10, bold=True).pack(side="right")
         f.bind("<Configure>", lambda e: self._relayout_messages(e.width), add="+")
 
     def _msg_go_back(self):
@@ -559,8 +577,10 @@ class PhoneLinkViews:
         self._msg_show_chat = True
         self.selected_address = None
         self.to_var.set("")
+        if not self.to_row.winfo_ismapped():
+            self.to_row.pack(fill="x", before=self._msg_c_wrap)
         self.msg_title.configure(text="New Message")
-        self.msg_subtitle.configure(text="Enter phone number below")
+        self.msg_subtitle.configure(text="Enter recipient phone number below")
         self.chat_avatar_lbl.configure(image="")
         if self._msg_narrow:
             self._relayout_messages(self.page_msgs.winfo_width(), force=True)
@@ -609,8 +629,9 @@ class PhoneLinkViews:
                 hub.load_sms_threads()
             return
 
-        y = 6
-        row_h = 68
+        y = 8
+        row_h = 74
+        max_chars = max(18, (w - 110) // 6)
         for t in threads:
             addr = t["address"]
             name = t.get("name") or addr
@@ -621,29 +642,31 @@ class PhoneLinkViews:
 
             fill = ui.CARD_HOVER if is_sel else ui.SURFACE
             outline = ui.ACCENT if is_sel else ""
-            ui.draw_round_rect(c, 8, y, w - 10, y + row_h - 4, 12, fill=fill, outline=outline, width=1.5 if is_sel else 0)
+            ui.draw_round_rect(c, 8, y, w - 10, y + row_h - 6, 12, fill=fill, outline=outline, width=1.5 if is_sel else 0)
+            if is_sel:
+                c.create_rectangle(8, y + 14, 12, y + row_h - 20, fill=ui.ACCENT, outline="")
 
-            av = self._get_avatar(40, name)
+            av = self._get_avatar(42, name)
             if av is not None:
-                c.create_image(34, y + (row_h - 4) // 2, image=av)
+                c.create_image(36, y + (row_h - 6) // 2, image=av)
 
-            text_x = 64
+            text_x = 66
             max_name_w = max(80, w - text_x - 74)
-            disp_name = name if len(name) <= 20 else name[:19] + "…"
-            c.create_text(text_x, y + 20, anchor="w", text=disp_name, fill=ui.FG, font=("Segoe UI", 10, "bold"), width=max_name_w)
+            disp_name = name if len(name) <= 22 else name[:21] + "…"
+            c.create_text(text_x, y + 22, anchor="w", text=disp_name, fill=ui.FG, font=("Segoe UI", 10, "bold"), width=max_name_w)
             if ts:
-                c.create_text(w - 18, y + 20, anchor="e", text=ts, fill=ui.ACCENT if unread else ui.MUTED, font=("Segoe UI", 8, "bold" if unread else "normal"))
+                c.create_text(w - 18, y + 22, anchor="e", text=ts, fill=ui.ACCENT if unread else ui.MUTED, font=("Segoe UI", 8, "bold" if unread else "normal"))
 
-            disp_snip = snippet[:32] + ("…" if len(snippet) > 32 else "")
-            c.create_text(text_x, y + 44, anchor="w", text=disp_snip or "(No text)", fill=ui.FG if unread else ui.MUTED, font=("Segoe UI", 9, "bold" if unread else "normal"))
+            disp_snip = snippet[:max_chars] + ("…" if len(snippet) > max_chars else "")
+            c.create_text(text_x, y + 46, anchor="w", text=disp_snip or "(No text)", fill=ui.FG if unread else ui.MUTED, font=("Segoe UI", 9, "bold" if unread else "normal"))
 
             if unread > 0:
-                bx = w - 26
-                by = y + 44
+                bx = w - 28
+                by = y + 46
                 c.create_oval(bx - 10, by - 9, bx + 10, by + 9, fill=ui.PRIMARY, outline="")
-                c.create_text(bx, by, text=str(min(99, unread)), fill=ui.FG, font=("Segoe UI", 8, "bold"))
+                c.create_text(bx, by, text=str(min(99, unread)), fill="#FFFFFF", font=("Segoe UI", 8, "bold"))
 
-            self._thread_hitboxes.append((y, y + row_h - 4, addr))
+            self._thread_hitboxes.append((y, y + row_h - 6, addr))
             y += row_h
 
         c.configure(scrollregion=(0, 0, w, y + 8))
@@ -657,6 +680,8 @@ class PhoneLinkViews:
             if y0 <= y <= y1:
                 self.compose_new = False
                 self._msg_show_chat = True
+                if self.to_row.winfo_ismapped():
+                    self.to_row.pack_forget()
                 self.selected_address = addr
                 self.to_var.set(addr)
                 for t in hub.threads:
@@ -671,12 +696,35 @@ class PhoneLinkViews:
                     self._on_status_changed_cb()
                 return
 
+    def search_threads(self, query: str):
+        q = (query or "").strip()
+        if q:
+            self.msg_search_var.set(q)
+            self.refresh_threads()
+
     def refresh_conversation(self, keep_scroll: bool = False):
         c = self.msg_canvas
+        w = max(180, c.winfo_width())
+        addr = self.selected_address
+        msgs = hub.messages.get(addr, []) if addr else []
+        last_m = msgs[-1] if msgs else {}
+        sig = (
+            addr,
+            self.compose_new,
+            w,
+            len(msgs),
+            last_m.get("id"),
+            last_m.get("pending"),
+            last_m.get("failed"),
+            ui.BG,
+            ui.BUBBLE_OUT,
+        )
+        if sig == self._last_conv_sig:
+            return
+        self._last_conv_sig = sig
+
         prev_y = c.yview()[0] if keep_scroll else 1.0
         c.delete("all")
-        w = max(320, c.winfo_width())
-        addr = self.selected_address
 
         if not addr:
             av = self._get_avatar(36, self.to_var.get().strip() or "+")
@@ -684,31 +732,31 @@ class PhoneLinkViews:
                 self.chat_avatar_lbl.configure(image=av)
             else:
                 self.chat_avatar_lbl.configure(image="")
-            msg = "Type a number in To: and send a message below" if self.compose_new else "Pick a conversation on the left\nto view messages like on your phone"
-            c.create_text(w // 2, 160, text=msg, fill=ui.MUTED, font=("Segoe UI", 11), justify="center")
-            c.configure(scrollregion=(0, 0, w, 320))
+            msg = "Enter a phone number above and write your message below" if self.compose_new else "Select a conversation to start messaging"
+            c.create_text(w // 2, 140, text=msg, fill=ui.MUTED, font=("Segoe UI", 10), width=max(140, w - 40), justify="center")
+            c.configure(scrollregion=(0, 0, w, 280))
             return
 
         name = next((t.get("name") for t in hub.threads if t.get("address") == addr), "") or addr
         self.msg_title.configure(text=name)
-        self.msg_subtitle.configure(text=addr if name != addr else "SMS Conversation")
-        av = self._get_avatar(36, name)
+        self.msg_subtitle.configure(text=f"{addr}  •  SMS" if name != addr else "SMS Conversation")
+        av = self._get_avatar(38, name)
         if av is not None:
             self.chat_avatar_lbl.configure(image=av)
 
-        msgs = hub.messages.get(addr, [])
         if not msgs:
-            c.create_text(w // 2, 160, text="Loading messages...", fill=ui.MUTED, font=("Segoe UI", 10))
-            c.configure(scrollregion=(0, 0, w, 320))
+            c.create_text(w // 2, 140, text="Loading messages...", fill=ui.MUTED, font=("Segoe UI", 10))
+            c.configure(scrollregion=(0, 0, w, 280))
             return
 
         y = 14
         last_day = ""
-        max_bubble_w = min(460, int(w * 0.68))
+        max_bubble_w = max(140, min(460, int(w * 0.68)))
         pad_x = 14
         pad_y = 9
+        mini_av = self._get_avatar(24, name)
 
-        for m in msgs:
+        for idx, m in enumerate(msgs):
             day = _fmt_day(m.get("date"))
             if day and day != last_day:
                 last_day = day
@@ -720,6 +768,10 @@ class PhoneLinkViews:
             out = bool(m.get("out"))
             failed = bool(m.get("failed"))
             pending = bool(m.get("pending"))
+            prev_out = bool(msgs[idx - 1].get("out")) if idx > 0 else None
+            next_out = bool(msgs[idx + 1].get("out")) if idx + 1 < len(msgs) else None
+            same_as_next = next_out is not None and next_out == out and _fmt_day(msgs[idx + 1].get("date")) == day
+
             body = str(m.get("body", "") or "").strip() or " "
             meta = _fmt_time(m.get("date"))
             if pending:
@@ -744,24 +796,26 @@ class PhoneLinkViews:
             bh = th + pad_y * 2 + 16
 
             if out:
-                x1 = w - 18
+                x1 = w - 16
                 x0 = x1 - bw
                 fill = ui.BAD_BG if failed else ui.BUBBLE_OUT
                 outline = ui.BAD if failed else ""
-                text_fg = "#FECACA" if failed else ui.FG
+                text_fg = "#FECACA" if failed else "#FFFFFF"
                 meta_fg = "#FCA5A5" if failed else "#DBEAFE"
             else:
-                x0 = 18
+                x0 = 46 if mini_av is not None else 16
                 x1 = x0 + bw
                 fill = ui.BUBBLE_IN
                 outline = ui.BORDER
                 text_fg = ui.FG
                 meta_fg = ui.MUTED
 
-            ui.draw_round_rect(c, x0, y, x1, y + bh, 16, fill=fill, outline=outline, width=1 if outline else 0)
+            ui.draw_round_rect(c, x0, y, x1, y + bh, 15, fill=fill, outline=outline, width=1 if outline else 0)
+            if not out and mini_av is not None and not same_as_next:
+                c.create_image(24, y + bh - 12, image=mini_av)
             c.create_text(x0 + pad_x, y + pad_y, anchor="nw", text=body, fill=text_fg, font=("Segoe UI", 10), width=max_bubble_w - pad_x * 2)
-            c.create_text(x1 - pad_x, y + bh - 12, anchor="e", text=meta, fill=meta_fg, font=("Segoe UI", 8))
-            y += bh + 10
+            c.create_text(x1 - pad_x, y + bh - 11, anchor="e", text=meta, fill=meta_fg, font=("Segoe UI", 8))
+            y += bh + (4 if same_as_next else 12)
 
         c.configure(scrollregion=(0, 0, w, y + 10))
         if keep_scroll and prev_y < 0.95:
@@ -771,12 +825,15 @@ class PhoneLinkViews:
 
     def _send_sms(self):
         to = self.to_var.get().strip()
-        body = self.body_var.get().strip()
+        raw_body = self.body_var.get().strip()
+        body = "" if raw_body == "Type a message..." else raw_body
         if not to or not body:
             return
         if hub.send_sms(to, body):
             self.body_var.set("")
             self.compose_new = False
+            if self.to_row.winfo_ismapped():
+                self.to_row.pack_forget()
             self.selected_address = to
             self.refresh_conversation()
             self.refresh_threads()
@@ -1210,7 +1267,7 @@ class PhoneLinkViews:
             if raw is not None:
                 img = self.photo_images.get(pid)
                 if img is None:
-                    img = ui.make_rounded_thumb(raw, THUMB, radius=14)
+                    img = ui.make_rounded_thumb(raw, THUMB, radius=14, master=self.root)
                     if img is not None:
                         self.photo_images[pid] = img
                 if img is not None:
@@ -1253,8 +1310,10 @@ class PhoneLinkViews:
         if raw is not None:
             prev_img = self.preview_images.get(pid)
             if prev_img is None:
-                prev_img = ui.make_rounded_preview(raw, 240, 240, radius=14)
+                prev_img = ui.make_rounded_preview(raw, 240, 240, radius=14, master=self.root)
                 if prev_img is not None:
+                    if len(self.preview_images) > 80:
+                        self.preview_images.clear()
                     self.preview_images[pid] = prev_img
             if prev_img is not None:
                 self.preview_box.configure(image=prev_img, text="", width=0, height=0)
@@ -1365,7 +1424,8 @@ class _PhoneLinkWindow:
         init_w = min(1040, max(620, int(sw * 0.78)))
         init_h = min(720, max(480, int(sh * 0.80)))
         self.root.geometry(f"{init_w}x{init_h}")
-        self.root.minsize(600, 460)
+        self.root.minsize(480, 380)
+        self.root.resizable(True, True)
         self.root.configure(bg=ui.BG)
         ui.apply_window_icon(self.root)
         ui.style_ttk(self.root)

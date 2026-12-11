@@ -86,7 +86,29 @@ pc_monitor = PCMonitor(activity=activity)
 laser = LaserOverlay()
 tray = None
 connected_clients = {}  # ws -> device_id
+_client_meta: dict[object, dict] = {}
+_active_transfers = 0
+_total_transfers = 0
+_last_notify_at: dict[tuple[str, str], float] = {}
 _main_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_downloads_dir() -> Path:
+    try:
+        custom = str((pairing.get_ui_prefs().get("downloads_dir") or "")).strip()
+        if custom:
+            return Path(custom).expanduser()
+    except Exception:
+        pass
+    return DOWNLOADS_DIR
+
+
+def _notify_category_enabled(category: str) -> bool:
+    try:
+        notif = pairing.get_ui_prefs().get("notifications", {})
+        return bool(notif.get(category, True))
+    except Exception:
+        return True
 
 
 def _phone_link_send(msg: dict) -> bool:
@@ -526,12 +548,23 @@ _WINLOGON_FORWARDED = {
 }
 
 
-def _show_desktop_notification(title: str, body: str):
-    """Shows a non-blocking Windows notification via the system tray icon, with PowerShell fallback."""
+def _show_desktop_notification(title: str, body: str, category: str | None = None):
+    """Shows a non-blocking Windows notification respecting user notification prefs & cooldown."""
+    if category and not _notify_category_enabled(category):
+        return
+    clean_title = (title or "PC Agent")[:80]
+    clean_body = (body or "")[:200]
+    key = (category or "general", f"{clean_title}|{clean_body}")
+    now = time.monotonic()
+    prev = _last_notify_at.get(key, 0.0)
+    if now - prev < 2.5:
+        return
+    _last_notify_at[key] = now
+    if len(_last_notify_at) > 64:
+        _last_notify_at.clear()
+    main_app_ui.notify_event(f"toast:{category or 'info'}:{clean_title}:{clean_body}")
     if sys.platform != "win32":
         return
-    clean_title = (title or "Mobile Notification")[:80]
-    clean_body = (body or "")[:200]
     if tray is not None:
         try:
             tray.notify(clean_title, clean_body)
@@ -707,10 +740,18 @@ async def handle_command(
         if pairing.file_read_only:
             await ws.send(json.dumps({"type": "file_error", "reason": "Read-only file access is enabled on PC"}))
             return
-        receiver.directory = resolve_upload_directory(DOWNLOADS_DIR, pairing.allowed_folders)
+        receiver.directory = resolve_upload_directory(_get_downloads_dir(), pairing.allowed_folders)
         meta_res = receiver.start(data)
         if meta_res.get("type") in ("file_ready", "file_done"):
+            global _active_transfers, _total_transfers
             activity.record("file_upload", f"Receiving file {data.get('name', '')}", device_id or "")
+            if meta_res.get("type") == "file_ready":
+                _active_transfers += 1
+                main_app_ui.notify_event("transfers")
+            else:
+                _total_transfers += 1
+                _show_desktop_notification("File Received", f"Saved {data.get('name', 'file')} to {_get_downloads_dir()}", category="file_received")
+                main_app_ui.notify_event("transfers")
         await ws.send(json.dumps(meta_res))
     elif t == "file_delete":
         if not perms.get("files", True):
@@ -966,6 +1007,9 @@ async def _stream_shell_command(ws, command: str, shell: str = "powershell", dev
 
 async def _stream_file_download(ws, raw_path: str, offset: int = 0, check_allowed: bool = True):
     """Streams a local PC file to the phone in 64 KB DOWNLOAD_MAGIC-prefixed binary frames (supports offset resume)."""
+    global _active_transfers, _total_transfers
+    _active_transfers += 1
+    main_app_ui.notify_event("transfers")
     try:
         p = Path(str(raw_path)).resolve()
         if check_allowed and not is_path_allowed(p, pairing.allowed_folders):
@@ -990,13 +1034,19 @@ async def _stream_file_download(ws, raw_path: str, offset: int = 0, check_allowe
                 await ws.send(DOWNLOAD_MAGIC + chunk)
                 await asyncio.sleep(0)  # yield to keep input/screen responsive
         await ws.send(json.dumps({"type": "file_get_end", "name": p.name}))
+        _total_transfers += 1
+        _show_desktop_notification("Transfer Completed", f"Sent {p.name}", category="file_sent")
     except (asyncio.CancelledError, websockets.ConnectionClosed):
         pass
     except OSError as e:
+        _show_desktop_notification("Transfer Error", str(e), category="errors")
         try:
             await ws.send(json.dumps({"type": "file_get_error", "reason": str(e)}))
         except Exception:
             pass
+    finally:
+        _active_transfers = max(0, _active_transfers - 1)
+        main_app_ui.notify_event("transfers")
 
 
 async def handle_client(ws, is_relay: bool = False):
@@ -1096,6 +1146,20 @@ async def handle_client(ws, is_relay: bool = False):
                 if authed and pairing.get_device_permissions(device_id).get("files", True):
                     reply = receiver.write(bytes(message))
                     if reply:
+                        if reply.get("type") in ("file_done", "file_error"):
+                            global _active_transfers, _total_transfers
+                            _active_transfers = max(0, _active_transfers - 1)
+                            if reply.get("type") == "file_done":
+                                _total_transfers += 1
+                                fname = reply.get("name") or "file"
+                                _show_desktop_notification(
+                                    "File Received",
+                                    f"Saved {fname} to {receiver.directory}",
+                                    category="file_received",
+                                )
+                            else:
+                                _show_desktop_notification("File Transfer Error", str(reply.get("reason") or "Failed"), category="errors")
+                            main_app_ui.notify_event("transfers")
                         await ws.send(json.dumps(reply))
                 continue
 
@@ -1167,10 +1231,19 @@ async def handle_client(ws, is_relay: bool = False):
                         capture.set_crop(0.0, 0.0, 1.0, 1.0)
                         capture.refresh_monitors()
                         connected_clients[ws] = device_id
-                        activity.record("session_start", f"Device connected from {ws.remote_address}", device_id)
+                        remote_ip = str(ws.remote_address[0]) if getattr(ws, "remote_address", None) else ("Relay" if is_relay else "-")
+                        dev_name = next((d.get("name", "Phone") for d in pairing.list_devices() if d.get("id") == device_id), "Phone")
+                        _client_meta[ws] = {
+                            "device_id": device_id,
+                            "name": dev_name,
+                            "ip": remote_ip,
+                            "via": "Internet Relay" if is_relay else "LAN",
+                            "connected_at": time.strftime("%H:%M:%S"),
+                        }
+                        activity.record("session_start", f"Device connected from {remote_ip} ({'Relay' if is_relay else 'LAN'})", device_id)
                         phone_link_hub.on_connect(device_id)
                         if tray:
-                            tray.set_connected(True)
+                            tray.set_connected(True, dev_name)
                             if is_relay:
                                 tray.set_relay_status("Session active")
                         main_app_ui.notify_event("connected")
@@ -1281,11 +1354,15 @@ async def handle_client(ws, is_relay: bool = False):
                 await run_input(input_ctrl.key_up, k)
             except Exception:
                 pass
+        prev_meta = _client_meta.pop(ws, None)
         connected_clients.pop(ws, None)
         if not connected_clients:
             phone_link_hub.on_disconnect()
         if not connected_clients and tray:
             tray.set_connected(False)
+        if authed and not connected_clients:
+            dev_label = (prev_meta or {}).get("name") or "Device"
+            _show_desktop_notification("Device Disconnected", f"{dev_label} disconnected", category="disconnected")
         main_app_ui.notify_event("disconnected")
 
 
@@ -1524,6 +1601,7 @@ async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
                         log.warning("Relay rejected registration: %s", msg.get("reason"))
                         if tray:
                             tray.set_relay_status(f"Error ({msg.get('reason')})")
+                        _show_desktop_notification("Relay Error", str(msg.get("reason") or "Registration rejected"), category="errors")
                         main_app_ui.notify_event("relay")
                         break
         except asyncio.CancelledError:
@@ -1551,6 +1629,12 @@ def _revoke_device(device_id: str):  # runs on the event loop
             tray.update_menu()
         main_app_ui.notify_event("devices")
         log.info("Revoked device %s", device_id)
+
+
+def _disconnect_all():  # runs on the event loop
+    for c in list(connected_clients):
+        asyncio.ensure_future(c.close(1000, "user_disconnect"))
+    main_app_ui.notify_event("disconnected")
 
 
 def _revoke_all():  # runs on the event loop
@@ -1625,8 +1709,13 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
 
     loop = asyncio.get_running_loop()
     _main_loop = loop
+    def _phone_link_notify(title: str, body: str):
+        low = (title or "").lower()
+        cat = "calls" if "call" in low else "sms"
+        _show_desktop_notification(title, body, category=cat)
+
     phone_link_hub.set_sender(_phone_link_send)
-    phone_link_hub.set_notifier(_show_desktop_notification)
+    phone_link_hub.set_notifier(_phone_link_notify)
     stop = asyncio.Event()
     relay_wakeup = asyncio.Event()
     restart_requested = False
@@ -1779,8 +1868,41 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                 "allowed_folders": pairing.allowed_folders,
             }
 
-        def get_activity(self) -> list[dict]:
-            return activity.recent(40)
+        def get_activity(self, limit: int = 80) -> list[dict]:
+            return activity.recent(limit)
+
+        def get_connection_details(self) -> dict:
+            if not _client_meta:
+                return {"connected": False, "ip": "-", "via": "-", "connected_at": "-", "name": ""}
+            first = next(iter(_client_meta.values()))
+            return {
+                "connected": True,
+                "ip": first.get("ip", "-"),
+                "via": first.get("via", "LAN"),
+                "connected_at": first.get("connected_at", "-"),
+                "name": first.get("name", "Phone"),
+            }
+
+        def get_transfer_stats(self) -> dict:
+            return {"active": _active_transfers, "total": _total_transfers}
+
+        def get_ui_prefs(self) -> dict:
+            return pairing.get_ui_prefs()
+
+        def update_ui_prefs(self, patch: dict | None = None, **kw) -> dict:
+            return pairing.update_ui_prefs(patch, **kw)
+
+        def reset_ui_prefs(self) -> dict:
+            return pairing.reset_ui_prefs()
+
+        def get_log_path(self) -> Path:
+            return LOG_PATH
+
+        def disconnect_clients(self):
+            loop.call_soon_threadsafe(_disconnect_all)
+
+        def test_notification(self, title: str = "PC Agent", body: str = "Desktop notifications are active!"):
+            _show_desktop_notification(title, body)
 
         def get_hosting_enabled(self) -> bool:
             return _hosting_enabled
@@ -1792,7 +1914,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
             return is_win11_classic_context_menu_enabled()
 
         def get_downloads_dir(self) -> Path:
-            return DOWNLOADS_DIR
+            return _get_downloads_dir()
 
         def open_pairing_window(self) -> int:
             return _open_pairing()
@@ -1842,9 +1964,15 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
     app_controller = _AppController()
     _open_app = lambda target_view=None: main_app_ui.open_window(app_controller, target_view=target_view)
 
+    def _show_pin_from_tray():
+        _show_desktop_notification("PC Agent Pairing PIN", f"Current PIN: {pairing.current_pin}")
+        _open_app("pairing")
+
     tray = TrayIcon(
         on_quit=lambda: loop.call_soon_threadsafe(stop.set),
         on_open_app=_open_app,
+        get_pin=lambda: pairing.current_pin,
+        on_show_pin=_show_pin_from_tray,
     )
     activity.record("agent_start", f"Agent started on port {PORT} ({'wss' if TLS_ENABLED else 'ws'})")
     await asyncio.to_thread(ensure_shell_send_menu)
@@ -2010,14 +2138,13 @@ async def _push_files_to_connected_device(paths: list[str]) -> dict:
 
     target_ws = by_dev[chosen_id]
     dev_name = name_map.get(chosen_id, chosen_id)
-    _show_desktop_notification("PC Helper", f"Sending {label} to {dev_name}...")
+    _show_desktop_notification("File Transfer", f"Sending {label} to {dev_name}...", category="file_sent")
 
     async def _do_send():
         try:
             for p in valid_files:
                 activity.record("file_send", f"Sent {p.name} to {dev_name}", chosen_id)
                 await _stream_file_download(target_ws, str(p), 0, check_allowed=False)
-            _show_desktop_notification("PC Helper", f"Sent {label} to {dev_name}")
         finally:
             for td in temp_dirs:
                 shutil.rmtree(td, ignore_errors=True)

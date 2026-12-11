@@ -20,12 +20,15 @@ import tray
 from phone_link import hub
 import phone_link_ui
 import main_app_ui
+from pairing import DEFAULT_UI_PREFS
+from ui.theme import theme_mgr
 
 
 class _FakeController:
     def __init__(self, paired: bool, connected: bool = False):
         self._paired = paired
         self._connected = connected
+        self._ui_prefs = dict(DEFAULT_UI_PREFS)
 
     def is_paired(self):
         return self._paired
@@ -35,6 +38,27 @@ class _FakeController:
 
     def get_connected_names(self):
         return ["Pixel 8"] if self._connected else []
+
+    def get_connection_details(self):
+        if not self._connected:
+            return {"connected": False, "ip": "-", "via": "-", "connected_at": "-", "name": ""}
+        return {"connected": True, "ip": "192.168.1.44", "via": "LAN", "connected_at": "11:20:00", "name": "Pixel 8"}
+
+    def get_transfer_stats(self):
+        return {"active": 0, "total": 2}
+
+    def get_ui_prefs(self):
+        return dict(self._ui_prefs)
+
+    def update_ui_prefs(self, patch=None, **kw):
+        if patch:
+            self._ui_prefs.update(patch)
+        self._ui_prefs.update(kw)
+        return dict(self._ui_prefs)
+
+    def reset_ui_prefs(self):
+        self._ui_prefs = dict(DEFAULT_UI_PREFS)
+        return dict(self._ui_prefs)
 
     def get_pairing_info(self):
         return {
@@ -57,7 +81,7 @@ class _FakeController:
     def get_security(self):
         return {"require_approval": True, "default_preset": "standard", "default_expiry_days": 0, "file_read_only": False, "allowed_folders": []}
 
-    def get_activity(self):
+    def get_activity(self, limit=80):
         return [{"ts": "10:00", "kind": "agent_start", "detail": "Started"}]
 
     def get_hosting_enabled(self):
@@ -93,6 +117,9 @@ class _FakeController:
     def deduplicate_devices(self):
         return 2
 
+    def disconnect_clients(self):
+        pass
+
     def toggle_hosting(self):
         pass
 
@@ -106,6 +133,9 @@ class _FakeController:
         pass
 
     def open_mobile_viewer(self):
+        pass
+
+    def test_notification(self):
         pass
 
     def restart_agent(self):
@@ -132,13 +162,13 @@ class WinUiTests(unittest.TestCase):
         self.assertEqual(green.size, (64, 64))
         self.assertEqual(gray.size, (64, 64))
         opened = []
-        t = tray.TrayIcon(on_quit=lambda: None, on_open_app=lambda: opened.append(True))
+        t = tray.TrayIcon(on_quit=lambda: None, on_open_app=lambda v=None: opened.append(v or "dashboard"))
         self.assertFalse(t._connected)
         t._open_app()
-        self.assertEqual(opened, [True])
+        self.assertEqual(opened, ["dashboard"])
 
     @unittest.skipUnless(_TK_AVAILABLE, "Tkinter/Pillow required")
-    def test_main_app_smart_routing_unpaired_vs_paired(self):
+    def test_main_app_smart_routing_responsive_and_theme_switch(self):
         try:
             probe = tk.Tk()
             probe.destroy()
@@ -158,16 +188,29 @@ class WinUiTests(unittest.TestCase):
         for view in ("pairing", "phone", "messages", "calls", "photos", "devices", "activity", "settings"):
             w2._switch_view(view)
             w2.root.update()
-        # Verify responsive layout transitions across compact vs wide screen sizes
-        w2._apply_responsive_shell(680, 500)
-        w2._relayout_dashboard(520)
-        w2._relayout_pairing(520)
-        w2._relayout_devices(520)
-        w2._relayout_settings(460)
+
+        # Verify responsive breakpoints across compact & wide windows
+        w2._apply_responsive_shell(520, 420)
+        w2.dashboard_page._relayout(420)
+        w2.pairing_page._relayout(420)
+        w2.devices_page._on_resize(420)
+        w2.activity_page._relayout(420)
+        w2.settings_page._relayout(420)
         self.assertTrue(w2._sidebar_compact)
-        self.assertEqual(w2._dash_cols_mode, 2)
-        self.assertTrue(w2._pair_stacked)
+        self.assertEqual(w2._hdr_compact, 2)
+        self.assertEqual(w2.dashboard_page._cols_mode, 1)
+        self.assertTrue(w2.pairing_page._stacked)
+        self.assertTrue(w2.settings_page._narrow)
         w2._on_deduplicate_devices()
+
+        # Verify live Light -> Dark theme toggle rebuilds cleanly while preserving active view
+        w2._switch_view("settings")
+        w2._quick_toggle_theme()
+        self.assertEqual(theme_mgr.theme_name, "light")
+        self.assertEqual(w2.active_view, "settings")
+        w2._quick_toggle_theme()
+        self.assertEqual(theme_mgr.theme_name, "dark")
+
         w2._apply_responsive_shell(1140, 740)
         self.assertFalse(w2._sidebar_compact)
         w2.destroy()

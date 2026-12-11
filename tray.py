@@ -42,32 +42,64 @@ def _local_ips() -> list[str]:
 
 class TrayIcon:
     """
-    Minimal status tray indicator (Idle vs Session on).
-    Pressing/clicking the tray icon opens the PC Helper Windows app.
+    Windows system tray controller with live status, quick navigation, pairing PIN popup, and notifications.
     """
 
-    def __init__(self, on_quit, on_open_app=None, **_legacy):
+    def __init__(
+        self,
+        on_quit,
+        on_open_app=None,
+        get_pin=None,
+        on_show_pin=None,
+        **_legacy,
+    ):
         self._idle_icon = _make_icon("gray")
         self._active_icon = _make_icon("green")
         self._on_quit = on_quit
         self._on_open_app = on_open_app
+        self._get_pin = get_pin
+        self._on_show_pin = on_show_pin
         self._connected = False
+        self._device_name = ""
         self._relay_state = "Disabled"
         self.icon = pystray.Icon(
             "RemotePCAgent",
             self._idle_icon,
-            "PC Helper (Idle)",
+            "PC Agent — Disconnected (Idle)",
             menu=pystray.Menu(
-                pystray.MenuItem(
-                    lambda item: "Status: Session on" if self._connected else "Status: Idle",
-                    None,
-                    enabled=False,
-                ),
-                pystray.MenuItem("Open PC Helper", self._open_app, default=True),
+                pystray.MenuItem("PC Agent", None, enabled=False),
                 pystray.Menu.SEPARATOR,
+                pystray.MenuItem(self._status_line, None, enabled=False),
+                pystray.MenuItem(self._device_line, None, enabled=False),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Open Dashboard", lambda i, it: self._open_app("dashboard"), default=True),
+                pystray.MenuItem("Open Phone Link", lambda i, it: self._open_app("phone")),
+                pystray.MenuItem("Open Messages", lambda i, it: self._open_app("messages")),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Connection Details", lambda i, it: self._open_app("pairing")),
+                pystray.MenuItem(self._pin_line, self._show_pin),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Settings", lambda i, it: self._open_app("settings")),
                 pystray.MenuItem("Quit", self._quit),
             ),
         )
+
+    def _status_line(self, _item=None) -> str:
+        return "● Connected" if self._connected else "○ Disconnected"
+
+    def _device_line(self, _item=None) -> str:
+        if self._connected and self._device_name:
+            return f"Device: {self._device_name}"
+        return f"Relay: {self._relay_state}" if self._relay_state and self._relay_state != "Disabled" else "Device: None"
+
+    def _pin_line(self, _item=None) -> str:
+        pin = ""
+        if self._get_pin is not None:
+            try:
+                pin = str(self._get_pin() or "").strip()
+            except Exception:
+                pin = ""
+        return f"Show Pairing PIN ({pin})" if pin else "Show Pairing PIN"
 
     def update_menu(self):
         try:
@@ -75,21 +107,26 @@ class TrayIcon:
         except Exception:
             pass
 
-    def set_connected(self, connected: bool):
+    def set_connected(self, connected: bool, device_name: str = ""):
         self._connected = bool(connected)
+        self._device_name = str(device_name or "") if connected else ""
         try:
             self.icon.icon = self._active_icon if connected else self._idle_icon
-            self.icon.title = "PC Helper (Session on)" if connected else "PC Helper (Idle)"
+            if connected and self._device_name:
+                self.icon.title = f"PC Agent — Connected ({self._device_name[:32]})"
+            else:
+                self.icon.title = "PC Agent — Connected" if connected else "PC Agent — Disconnected (Idle)"
             self.icon.update_menu()
         except Exception:
             log.exception("tray update failed")
 
     def set_relay_status(self, state: str):
         self._relay_state = state
+        self.update_menu()
 
     def notify(self, title: str, message: str):
         try:
-            self.icon.notify((message or "")[:200], (title or "Mobile Notification")[:80])
+            self.icon.notify((message or "")[:200], (title or "PC Agent")[:80])
         except Exception:
             log.debug("tray notify failed", exc_info=True)
 
@@ -107,12 +144,27 @@ class TrayIcon:
         except Exception:
             pass
 
-    def _open_app(self, icon=None, item=None):
+    def _open_app(self, view: str | None = None, *_args):
         if self._on_open_app is not None:
             try:
-                self._on_open_app()
+                if view is None:
+                    self._on_open_app()
+                else:
+                    try:
+                        self._on_open_app(view)
+                    except TypeError:
+                        self._on_open_app()
             except Exception:
-                log.exception("cannot open PC Helper app")
+                log.exception("cannot open PC Agent window")
+
+    def _show_pin(self, icon=None, item=None):
+        if self._on_show_pin is not None:
+            try:
+                self._on_show_pin()
+                return
+            except Exception:
+                log.exception("show pin failed")
+        self._open_app("pairing")
 
     def _quit(self, icon=None, item=None):
         self._on_quit()

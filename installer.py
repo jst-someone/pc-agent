@@ -13,7 +13,7 @@ import winreg
 from pathlib import Path
 
 APP_NAME = "PC Helper"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 PUBLISHER = "PC Helper"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PCHelper"
 DEFAULT_INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "Programs" / APP_NAME
@@ -158,8 +158,9 @@ def _run_gui():
     ui.enable_dpi_awareness()
     root = tk.Tk()
     root.title(f"{APP_NAME} Setup")
-    root.geometry("540x430")
-    root.resizable(False, False)
+    root.geometry("540x440")
+    root.minsize(440, 380)
+    root.resizable(True, True)
     root.configure(bg=ui.BG)
     ui.apply_window_icon(root)
     ui.style_ttk(root)

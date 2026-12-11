@@ -27,6 +27,8 @@ python -m PyInstaller `
     --add-data "app_logo.ico;." `
     --add-data "app_logo.png;." `
     --hidden-import win_ui `
+    --hidden-import ui.theme `
+    --hidden-import ui.components `
     installer.py
 
 if ($LASTEXITCODE -ne 0) {

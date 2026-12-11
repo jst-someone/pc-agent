@@ -1,0 +1,815 @@
+"""
+Main 4-Area Windows 11 Fluent Application Shell for PC Agent.
+
+Areas:
+1. Collapsible Sidebar (brand, live device profile, active nav indicators, badges, tooltips, bottom pinned footer)
+2. Header (page title, contextual search, notification bell popover, theme toggle, quick actions)
+3. Main Content Host (Dashboard, Phone, Messages, Calls, Photos, Devices, Activity, Pairing, Settings)
+4. Bottom Status Strip (connection state, LAN/Relay info, background transfers, service status)
+"""
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+import sys
+import tkinter as tk
+from typing import Callable
+
+from phone_link import hub
+from phone_link_ui import PhoneLinkViews
+from ui.components import (
+    FluentButton,
+    IconButton,
+    ModernCard,
+    PrimaryButton,
+    SearchBar,
+    SecondaryButton,
+    StatusBadge,
+    ToastNotification,
+    Tooltip,
+)
+from ui.pages.activity import ActivityPage
+from ui.pages.dashboard import DashboardPage
+from ui.pages.devices import DevicesPage
+from ui.pages.pairing import PairingPage
+from ui.pages.settings import SettingsPage
+from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
+from ui.window_manager import WindowManager, apply_dwm_chrome
+import win_ui as ui
+
+log = logging.getLogger("app_shell")
+
+
+class AppShell:
+    """Orchestrates WindowManager, 4-area Fluent shell, pages, theme switching, and tray restore."""
+
+    def __init__(
+        self,
+        controller,
+        *,
+        initial_view: str | None = None,
+        poll_events_cb: Callable[[], tuple[bool, str | None, list[str], bool]] | None = None,
+    ):
+        ui.enable_dpi_awareness()
+        self.ctrl = controller
+        self._poll_events_cb = poll_events_cb
+
+        prefs = self._safe_ui_prefs()
+        theme_mgr.set_theme(
+            theme=prefs.get("theme", "dark"),
+            accent=prefs.get("accent", "blue"),
+            density=prefs.get("density", "comfortable"),
+        )
+
+        self.root = tk.Tk()
+        self.root.title("PC Agent — Windows Phone Companion")
+        ui.apply_window_icon(self.root)
+        ui.style_ttk(self.root)
+
+        self.active_view = initial_view or self._resolve_default_view(prefs)
+        self._manual_sidebar_compact: bool | None = None
+        self._sidebar_compact: bool | None = None
+        self._hdr_compact: bool | None = None
+        self._poll_id = None
+        self._pin_timer_sec = 0
+        self._logo_tk = None
+        self._notifications_log: list[tuple[str, str, str]] = []  # (cat, title, body)
+        self._notif_popover = None
+        self._pending_dirty_while_hidden = False
+
+        self.wm = WindowManager(
+            self.root,
+            remember_geometry=bool(prefs.get("remember_geometry", True)),
+            close_to_tray=bool(prefs.get("close_to_tray", True)),
+            minimize_to_tray=bool(prefs.get("minimize_to_tray", False)),
+            initial_bounds=prefs.get("window_bounds"),
+            on_save_bounds=self._persist_window_bounds,
+            on_state_changed=lambda _st: self._refresh_status_bar(),
+            on_close_exit=self.ctrl.quit_agent,
+        )
+
+        self._shell_frame = None
+        self._build_shell()
+        apply_dwm_chrome(self.root, dark=theme_mgr.palette.is_dark)
+
+        hub.add_listener(self._on_hub_event)
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
+
+        self.switch_view(self.active_view)
+        self.refresh_all()
+        if hub.connected:
+            hub.refresh_status()
+        self._apply_responsive_shell(self.root.winfo_width() or 1140, self.root.winfo_height() or 740)
+        self._poll_id = self.root.after(250, self._poll)
+
+    def _safe_ui_prefs(self) -> dict:
+        if hasattr(self.ctrl, "get_ui_prefs"):
+            try:
+                return self.ctrl.get_ui_prefs()
+            except Exception:
+                pass
+        return {}
+
+    def _persist_window_bounds(self, bounds: dict):
+        if hasattr(self.ctrl, "update_ui_prefs"):
+            try:
+                self.ctrl.update_ui_prefs(window_bounds=bounds)
+            except Exception:
+                pass
+
+    def _resolve_default_view(self, prefs: dict) -> str:
+        paired = bool(self.ctrl.is_paired())
+        if not paired:
+            return "pairing"
+        pref_page = str(prefs.get("default_page", "smart") or "smart")
+        if pref_page != "smart" and pref_page in (
+            "dashboard", "phone", "messages", "calls", "photos", "devices", "activity", "pairing", "settings"
+        ):
+            return pref_page
+        return "dashboard"
+
+    def run(self):
+        self.root.mainloop()
+
+    def _on_hub_event(self, event: str):
+        # Forwarded via controller poll queue from main_app_ui
+        pass
+
+    def destroy(self):
+        hub.remove_listener(self._on_hub_event)
+        if self._poll_id is not None:
+            try:
+                self.root.after_cancel(self._poll_id)
+            except Exception:
+                pass
+            self._poll_id = None
+        self.wm.cleanup()
+        self.root.destroy()
+
+    # ------------------------------------------------------------------ Shell Construction
+
+    def _build_shell(self):
+        if self._shell_frame is not None:
+            self._shell_frame.destroy()
+            self._shell_frame = None
+
+        p = theme_mgr.palette
+        self.root.configure(bg=p.BG)
+        ui.style_ttk(self.root)
+
+        self._shell_frame = tk.Frame(self.root, bg=p.BG)
+        self._shell_frame.pack(fill="both", expand=True)
+
+        body_split = tk.Frame(self._shell_frame, bg=p.BG)
+        body_split.pack(fill="both", expand=True)
+
+        # 1. Left NavigationView Sidebar
+        self.sidebar = tk.Frame(body_split, bg=p.SURFACE, width=236)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+        tk.Frame(body_split, bg=p.BORDER, width=1).pack(side="left", fill="y")
+
+        # Brand + Collapse Hamburger
+        brand = tk.Frame(self.sidebar, bg=p.SURFACE, padx=12, pady=12)
+        brand.pack(fill="x")
+        self._brand_logo_lbl = tk.Label(brand, bg=p.SURFACE)
+        self._brand_logo_lbl.pack(side="left", padx=(0, 8))
+        self._load_brand_logo(self._brand_logo_lbl)
+
+        self._brand_txt = tk.Frame(brand, bg=p.SURFACE)
+        self._brand_txt.pack(side="left", fill="x", expand=True)
+        tk.Label(self._brand_txt, text="PC Agent", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(13, bold=True), anchor="w").pack(anchor="w")
+        tk.Label(self._brand_txt, text="Windows 11", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(8), anchor="w").pack(anchor="w")
+
+        self.collapse_btn = IconButton(brand, "☰", self._toggle_sidebar_collapse, tooltip="Toggle compact sidebar", size=11)
+        self.collapse_btn.pack(side="right")
+
+        # Sidebar Device Profile / Connection Card
+        self.side_status_card = ModernCard(self.sidebar, bg=p.CARD, padx=10, pady=8)
+        self.side_status_card.pack(fill="x", padx=10, pady=(0, 10))
+        self.side_status_dot = tk.Label(
+            self.side_status_card, text="○  Idle", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(9, bold=True), anchor="w"
+        )
+        self.side_status_dot.pack(fill="x")
+        self.side_status_sub = tk.Label(
+            self.side_status_card, text="Waiting for phone", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="w"
+        )
+        self.side_status_sub.pack(fill="x", pady=(2, 0))
+        self._side_status_tip = Tooltip(self.side_status_card, "Connection status")
+
+        # Nav items (uniform fixed icon column + aligned title + badge)
+        self._nav_items: dict[str, dict] = {}
+        nav_top = tk.Frame(self.sidebar, bg=p.SURFACE)
+        nav_top.pack(fill="both", expand=True, padx=8)
+
+        self._nav_defs = [
+            ("dashboard", "🏠", "Dashboard"),
+            ("phone", "📱", "Phone"),
+            ("messages", "💬", "Messages"),
+            ("calls", "📞", "Calls"),
+            ("photos", "🖼", "Photos"),
+            ("devices", "🛡", "Devices & Security"),
+            ("activity", "📜", "Activity Log"),
+        ]
+        for key, icon, title in self._nav_defs:
+            self._add_nav_item(nav_top, key, icon, title)
+
+        # Persistent Bottom Footer Nav
+        tk.Frame(self.sidebar, bg=p.BORDER, height=1).pack(fill="x", padx=12, pady=(6, 6))
+        nav_foot = tk.Frame(self.sidebar, bg=p.SURFACE)
+        nav_foot.pack(fill="x", padx=8, pady=(0, 10))
+        self._add_nav_item(nav_foot, "pairing", "🔗", "Pairing & Connection")
+        self._add_nav_item(nav_foot, "settings", "⚙", "Settings")
+
+        # Right Workspace
+        right = tk.Frame(body_split, bg=p.BG)
+        right.pack(side="left", fill="both", expand=True)
+
+        # 2. Header Area (responsive 1-row when wide, 2-row when narrow / app-over-app)
+        hdr = tk.Frame(right, bg=p.SURFACE, padx=16, pady=10)
+        hdr.pack(fill="x")
+        self._hdr_frame = hdr
+        tk.Frame(right, bg=p.BORDER, height=1).pack(fill="x")
+
+        self._hdr_top = tk.Frame(hdr, bg=p.SURFACE)
+        self._hdr_top.pack(fill="x")
+
+        hdr_l = tk.Frame(self._hdr_top, bg=p.SURFACE)
+        hdr_l.pack(side="left", fill="x", expand=True)
+        self.page_title = tk.Label(hdr_l, text="Dashboard", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(15, bold=True), anchor="w")
+        self.page_title.pack(anchor="w")
+        self.page_sub = tk.Label(hdr_l, text="", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(8), anchor="w")
+        self.page_sub.pack(anchor="w")
+
+        self._hdr_r = tk.Frame(self._hdr_top, bg=p.SURFACE)
+        self._hdr_r.pack(side="right")
+
+        self.global_search = SearchBar(self._hdr_r, "Search...", on_change=self._on_global_search, width=15)
+        self.global_search.pack(side="left", padx=(0, 8))
+
+        self.notif_btn = SecondaryButton(
+            self._hdr_r, "🔔", self._toggle_notif_popover, padx=9, pady=5, size=9, tooltip="Recent Notifications"
+        )
+        self.notif_btn.pack(side="left", padx=(0, 6))
+
+        self.theme_btn = IconButton(
+            self._hdr_r,
+            "☀" if p.is_dark else "🌙",
+            self._quick_toggle_theme,
+            tooltip="Switch Light / Dark theme",
+            variant="secondary",
+            size=9,
+        )
+        self.theme_btn.pack(side="left", padx=(0, 6))
+
+        # Parent = _hdr_frame so it can pack inside _hdr_r OR below _hdr_top cleanly
+        self._hdr_actions = tk.Frame(self._hdr_frame, bg=p.SURFACE)
+        self._hdr_actions.pack(side="left", in_=self._hdr_r)
+
+        self.hdr_pair_btn = SecondaryButton(
+            self._hdr_actions, "🔗 Pair Info", lambda: self.switch_view("pairing"), padx=10, pady=5, size=9
+        )
+        self.hdr_pair_btn.pack(side="left", padx=(0, 6))
+
+        self.hdr_send_btn = SecondaryButton(
+            self._hdr_actions, "📤 Send File", self.ctrl.pick_and_send_files, padx=10, pady=5, size=9
+        )
+        self.hdr_send_btn.pack(side="left", padx=(0, 6))
+
+        self.hdr_screen_btn = PrimaryButton(
+            self._hdr_actions, "📺 Screen", self.ctrl.open_mobile_viewer, padx=12, pady=5, size=9
+        )
+        self.hdr_screen_btn.pack(side="left")
+
+        # 3. Main Content Host
+        self.view_host = tk.Frame(right, bg=p.BG)
+        self.view_host.pack(fill="both", expand=True, padx=14, pady=(10, 4))
+
+        self.views: dict[str, tk.Frame] = {}
+        for k in ("dashboard", "pairing", "phone", "messages", "calls", "photos", "devices", "activity", "settings"):
+            self.views[k] = tk.Frame(self.view_host, bg=p.BG)
+
+        self.dashboard_page = DashboardPage(
+            self.views["dashboard"],
+            self.ctrl,
+            on_navigate=self.switch_view,
+            on_send_files=self.ctrl.pick_and_send_files,
+            on_open_folder=self._open_downloads_dir,
+            on_open_viewer=self.ctrl.open_mobile_viewer,
+            on_toast=self.show_toast,
+        )
+        self.pairing_page = PairingPage(
+            self.views["pairing"],
+            self.ctrl,
+            on_navigate=self.switch_view,
+            on_toast=self.show_toast,
+        )
+        self.phone_views = PhoneLinkViews(
+            self.root,
+            self.views["phone"],
+            self.views["messages"],
+            self.views["calls"],
+            self.views["photos"],
+            received_folder=self.ctrl.get_downloads_dir(),
+            on_toast=self.show_toast,
+            on_select_tab=self.switch_view,
+            on_status_changed=self._refresh_sidebar_badges,
+        )
+        self.devices_page = DevicesPage(
+            self.views["devices"],
+            self.ctrl,
+            on_navigate=self.switch_view,
+            on_toast=self.show_toast,
+            on_changed=self.refresh_all,
+        )
+        self.activity_page = ActivityPage(
+            self.views["activity"],
+            self.ctrl,
+            on_toast=self.show_toast,
+        )
+        self.settings_page = SettingsPage(
+            self.views["settings"],
+            self.ctrl,
+            on_toast=self.show_toast,
+            on_navigate=self.switch_view,
+            on_theme_changed=self._rebuild_for_theme,
+            on_window_prefs_changed=self._apply_window_prefs,
+        )
+
+        # In-app Toast overlay strip
+        self.toast_bar = ToastNotification(right, bg=p.BG)
+        self.toast_bar.pack(fill="x", padx=14, pady=(0, 2))
+
+        # 4. Persistent Bottom Status Bar
+        tk.Frame(self._shell_frame, bg=p.BORDER, height=1).pack(fill="x")
+        sbar = tk.Frame(self._shell_frame, bg=p.SURFACE, padx=14, pady=5)
+        sbar.pack(fill="x")
+        self.bot_conn_lbl = tk.Label(sbar, text="○ Idle", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(8, bold=True))
+        self.bot_conn_lbl.pack(side="left")
+        self.bot_xfer_lbl = tk.Label(sbar, text="Transfers: Idle", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(8))
+        self.bot_xfer_lbl.pack(side="left", padx=(16, 0))
+        self.bot_svc_lbl = tk.Label(sbar, text="Background Service Active", bg=p.SURFACE, fg=p.GOOD, font=theme_mgr.font(8))
+        self.bot_svc_lbl.pack(side="right")
+
+        self._sidebar_compact = None
+        self._hdr_compact = None
+
+    def _load_brand_logo(self, target_lbl):
+        p = theme_mgr.palette
+        try:
+            from PIL import Image, ImageTk
+
+            base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+            logo_p = base / "app_logo.png"
+            if logo_p.exists():
+                im = Image.open(logo_p).convert("RGBA").resize((30, 30), Image.Resampling.LANCZOS)
+                self._logo_tk = ImageTk.PhotoImage(im)
+                target_lbl.configure(image=self._logo_tk)
+                return
+        except Exception:
+            pass
+        target_lbl.configure(text="📱", bg=p.PRIMARY, fg="#FFFFFF", font=theme_mgr.font(11, bold=True), padx=6, pady=2)
+
+    def _add_nav_item(self, parent, key: str, icon: str, title: str):
+        p = theme_mgr.palette
+        row = tk.Frame(parent, bg=p.SURFACE, cursor="hand2")
+        row.pack(fill="x", pady=1)
+        bar = tk.Frame(row, bg=p.SURFACE, width=4)
+        bar.pack(side="left", fill="y", pady=5)
+
+        content = tk.Frame(row, bg=p.SURFACE, padx=6, pady=theme_mgr.pad(7), cursor="hand2")
+        content.pack(side="left", fill="x", expand=True)
+
+        # Fixed-width icon cell guarantees identical gap across Photos, Devices & Security, etc.
+        icon_lbl = tk.Label(
+            content,
+            text=icon,
+            bg=p.SURFACE,
+            fg=p.MUTED,
+            font=theme_mgr.font(11),
+            width=2,
+            anchor="center",
+            cursor="hand2",
+        )
+        icon_lbl.pack(side="left")
+
+        text_lbl = tk.Label(
+            content,
+            text=title,
+            bg=p.SURFACE,
+            fg=p.MUTED,
+            font=theme_mgr.font(10, bold=True),
+            anchor="w",
+            cursor="hand2",
+        )
+        text_lbl.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        badge_lbl = tk.Label(
+            content,
+            text="",
+            bg=p.PRIMARY,
+            fg=p.PRIMARY_FG,
+            font=theme_mgr.font(8, bold=True),
+            padx=5,
+            pady=1,
+            cursor="hand2",
+        )
+
+        click_widgets = (row, bar, content, icon_lbl, text_lbl, badge_lbl)
+        for w in click_widgets:
+            w.bind("<Button-1>", lambda _e, k=key: self.switch_view(k), add="+")
+            w.bind("<Enter>", lambda _e, k=key: self._on_nav_hover(k, True), add="+")
+            w.bind("<Leave>", lambda _e, k=key: self._on_nav_hover(k, False), add="+")
+
+        tip = Tooltip(row, title)
+        self._nav_items[key] = {
+            "row": row,
+            "bar": bar,
+            "content": content,
+            "icon": icon_lbl,
+            "text": text_lbl,
+            "badge": badge_lbl,
+            "tip": tip,
+            "title": title,
+            "base_icon": icon,
+        }
+
+    def _on_nav_hover(self, key: str, entering: bool):
+        if key == self.active_view or key not in self._nav_items:
+            return
+        p = theme_mgr.palette
+        item = self._nav_items[key]
+        bg = p.CARD_HOVER if entering else p.SURFACE
+        fg = p.FG if entering else p.MUTED
+        for k in ("row", "content", "icon", "text"):
+            item[k].configure(bg=bg)
+        item["icon"].configure(fg=fg)
+        item["text"].configure(fg=fg)
+
+    # ------------------------------------------------------------------ Responsive & Theme
+
+    def _toggle_sidebar_collapse(self):
+        cur = bool(self._sidebar_compact)
+        self._manual_sidebar_compact = not cur
+        self._apply_responsive_shell(self.root.winfo_width() or 1140, self.root.winfo_height() or 740)
+
+    def _on_root_configure(self, event):
+        if event.widget is self.root:
+            self._apply_responsive_shell(event.width, event.height)
+
+    def _apply_responsive_shell(self, width: int, height: int):
+        if width < 100 or height < 100:
+            return
+        compact_side = (width < 880) if self._manual_sidebar_compact is None else self._manual_sidebar_compact
+        if compact_side != self._sidebar_compact:
+            self._sidebar_compact = compact_side
+            self.sidebar.configure(width=66 if compact_side else 232)
+            if compact_side:
+                self._brand_txt.pack_forget()
+                self._brand_logo_lbl.pack_forget()
+                self.collapse_btn.pack_configure(side="top", pady=2)
+                self.side_status_sub.pack_forget()
+                self.side_status_dot.configure(anchor="center")
+                self.side_status_card.configure(padx=4, pady=6)
+            else:
+                self.collapse_btn.pack_configure(side="right", pady=0)
+                self._brand_logo_lbl.pack(side="left", padx=(0, 8), before=self.collapse_btn)
+                self._brand_txt.pack(side="left", fill="x", expand=True, before=self.collapse_btn)
+                self.side_status_card.configure(padx=10, pady=8)
+                self.side_status_dot.configure(anchor="w")
+                self.side_status_sub.pack(fill="x", pady=(2, 0))
+            self._refresh_sidebar_badges()
+            self._refresh_status_bar()
+
+        # Header mode: 0 = full 1 row | 1 = no search, compact buttons | 2 = stacked 2 rows (< 700px / app-over-app)
+        hdr_mode = 2 if width < 700 else (1 if width < 960 else 0)
+        if hdr_mode != self._hdr_compact:
+            self._hdr_compact = hdr_mode
+            self._hdr_actions.pack_forget()
+            self.global_search.pack_forget()
+            if hdr_mode == 0:
+                self.global_search.pack(side="left", padx=(0, 8), before=self.notif_btn)
+                self._hdr_actions.pack(side="left", in_=self._hdr_r)
+                self.hdr_pair_btn.configure(text="🔗 Pair Info", padx=10)
+                self.hdr_send_btn.configure(text="📤 Send File", padx=10)
+                self.hdr_screen_btn.configure(text="📺 Screen", padx=12)
+                self._hdr_frame.configure(padx=16, pady=10)
+                self.view_host.pack_configure(padx=14, pady=(10, 4))
+            elif hdr_mode == 1:
+                self._hdr_actions.pack(side="left", in_=self._hdr_r)
+                self.hdr_pair_btn.configure(text="🔗 Pair", padx=9)
+                self.hdr_send_btn.configure(text="📤 Send", padx=9)
+                self.hdr_screen_btn.configure(text="📺 Screen", padx=10)
+                self._hdr_frame.configure(padx=12, pady=8)
+                self.view_host.pack_configure(padx=10, pady=(8, 2))
+            else:
+                # 2nd row under title so nothing ever squeezes offscreen in half-screen / overlay size
+                self._hdr_actions.pack(fill="x", pady=(6, 0), in_=self._hdr_frame)
+                self.hdr_pair_btn.configure(text="🔗 Pair", padx=8)
+                self.hdr_send_btn.configure(text="📤 Send", padx=8)
+                self.hdr_screen_btn.configure(text="📺 Screen", padx=9)
+                self._hdr_frame.configure(padx=10, pady=8)
+                self.view_host.pack_configure(padx=8, pady=(6, 2))
+
+        if height < 560:
+            self.page_sub.pack_forget()
+        elif not self.page_sub.winfo_ismapped():
+            self.page_sub.pack(anchor="w")
+
+        # Hide secondary bottom bar items on narrow windows so nothing clips
+        if width < 600:
+            self.bot_xfer_lbl.pack_forget()
+            self.bot_svc_lbl.pack_forget()
+        else:
+            if not self.bot_xfer_lbl.winfo_ismapped():
+                self.bot_xfer_lbl.pack(side="left", padx=(16, 0))
+            if not self.bot_svc_lbl.winfo_ismapped():
+                self.bot_svc_lbl.pack(side="right")
+
+    def _quick_toggle_theme(self):
+        new_theme = "light" if theme_mgr.theme_name == "dark" else "dark"
+        if hasattr(self.ctrl, "update_ui_prefs"):
+            self.ctrl.update_ui_prefs(theme=new_theme)
+        theme_mgr.set_theme(theme=new_theme)
+        self._rebuild_for_theme()
+
+    def _rebuild_for_theme(self):
+        cur_view = self.active_view
+        apply_dwm_chrome(self.root, dark=theme_mgr.palette.is_dark)
+        self._build_shell()
+        self.switch_view(cur_view)
+        self.refresh_all()
+        self._apply_responsive_shell(self.root.winfo_width() or 1140, self.root.winfo_height() or 740)
+
+    def _apply_window_prefs(self, prefs: dict):
+        self.wm.update_preferences(
+            remember_geometry=bool(prefs.get("remember_geometry", True)),
+            close_to_tray=bool(prefs.get("close_to_tray", True)),
+            minimize_to_tray=bool(prefs.get("minimize_to_tray", False)),
+        )
+
+    # ------------------------------------------------------------------ Navigation & Header Search
+
+    def switch_view(self, key: str):
+        if key not in self.views:
+            key = "dashboard"
+        self.active_view = key
+        for k, frame in self.views.items():
+            if k == key:
+                frame.pack(fill="both", expand=True)
+            else:
+                frame.pack_forget()
+
+        titles = {
+            "dashboard": ("Dashboard", "Device overview, quick actions, and live recent activity"),
+            "pairing": ("Pairing & Connection Details", "PIN countdown, QR code, LAN IP & Internet Relay details"),
+            "phone": ("Phone Status", "Battery, connectivity, Ring My Phone & Do Not Disturb"),
+            "messages": ("Messages", "Read and reply to SMS conversations"),
+            "calls": ("Calls", "Recent calls, incoming call alerts & keypad"),
+            "photos": ("Photos", "Browse phone gallery and save full originals"),
+            "devices": ("Devices & Security", "Paired phones, granular permissions & folder limits"),
+            "activity": ("Activity Log", "Searchable history of sessions, transfers & events"),
+            "settings": ("Settings", "Appearance, Window behaviour, Notifications & Service controls"),
+        }
+        t, sub = titles.get(key, ("PC Agent", ""))
+        self.page_title.configure(text=t)
+        self.page_sub.configure(text=sub)
+        self._refresh_sidebar_badges()
+
+        if key == "dashboard":
+            self.dashboard_page.refresh()
+        elif key in ("phone", "messages", "calls", "photos"):
+            self.phone_views.ensure_tab_loaded(key)
+        elif key == "pairing":
+            self.pairing_page.refresh()
+        elif key == "devices":
+            self.devices_page.refresh()
+        elif key == "activity":
+            self.activity_page.refresh()
+        elif key == "settings":
+            self.settings_page.refresh()
+
+    def _on_global_search(self, query: str):
+        if not query:
+            return
+        if self.active_view == "messages":
+            self.phone_views.search_threads(query)
+        elif self.active_view == "activity":
+            self.activity_page.search_bar.var.set(query)
+        elif self.active_view == "settings":
+            self.settings_page.search_bar.var.set(query)
+        elif self.active_view == "dashboard":
+            self.switch_view("activity")
+            self.activity_page.search_bar.var.set(query)
+
+    # ------------------------------------------------------------------ Notifications Popover & Toasts
+
+    def show_toast(self, text: str, tone: str = "info"):
+        self.toast_bar.show(text, tone=tone)
+
+    def _record_notification(self, cat: str, title: str, body: str):
+        self._notifications_log.insert(0, (cat, title, body))
+        del self._notifications_log[25:]
+        count = len(self._notifications_log)
+        if hasattr(self, "notif_btn"):
+            self.notif_btn.configure(text=f"🔔 {count}" if count else "🔔")
+
+    def _toggle_notif_popover(self):
+        if self._notif_popover is not None and self._notif_popover.winfo_exists():
+            self._notif_popover.destroy()
+            self._notif_popover = None
+            return
+        p = theme_mgr.palette
+        pop = tk.Toplevel(self.root)
+        pop.title("Notifications")
+        pop.configure(bg=p.SURFACE)
+        pop.transient(self.root)
+        pop.resizable(False, False)
+        self._notif_popover = pop
+
+        hdr = tk.Frame(pop, bg=p.SURFACE, padx=14, pady=10)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Recent Notifications", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(11, bold=True)).pack(side="left")
+
+        def _clr():
+            self._notifications_log.clear()
+            self.notif_btn.configure(text="🔔")
+            pop.destroy()
+
+        SecondaryButton(hdr, "Clear", _clr, padx=8, pady=3, size=8).pack(side="right")
+        tk.Frame(pop, bg=p.BORDER, height=1).pack(fill="x")
+
+        body = tk.Frame(pop, bg=p.BG, padx=10, pady=10)
+        body.pack(fill="both", expand=True)
+        if not self._notifications_log:
+            tk.Label(body, text="No new notifications yet.", bg=p.BG, fg=p.MUTED, font=theme_mgr.font(9), pady=18).pack()
+        else:
+            for _cat, title, msg in self._notifications_log[:8]:
+                row = tk.Frame(body, bg=p.CARD, padx=10, pady=6, highlightbackground=p.BORDER, highlightthickness=1)
+                row.pack(fill="x", pady=3)
+                tk.Label(row, text=title, bg=p.CARD, fg=p.FG, font=theme_mgr.font(9, bold=True), anchor="w").pack(fill="x")
+                if msg:
+                    tk.Label(row, text=msg, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="w", wraplength=280, justify="left").pack(fill="x")
+
+        pop.update_idletasks()
+        w, h = 330, min(380, max(160, pop.winfo_reqheight()))
+        try:
+            rx = max(12, self.notif_btn.winfo_rootx() - 240)
+            ry = self.notif_btn.winfo_rooty() + self.notif_btn.winfo_height() + 6
+        except Exception:
+            rx, ry = 100, 100
+        pop.geometry(f"{w}x{h}+{rx}+{ry}")
+
+    # ------------------------------------------------------------------ Refresh & Polling
+
+    def _refresh_sidebar_badges(self):
+        p = theme_mgr.palette
+        unread = sum(int(t.get("unread", 0) or 0) for t in hub.threads)
+        call_st = (hub.call_state or {}).get("state", "idle")
+        compact = bool(self._sidebar_compact)
+        for key, item in self._nav_items.items():
+            icon = "📲" if (key == "calls" and call_st == "ringing") else item["base_icon"]
+            title = item["title"]
+            badge_txt = ""
+            if key == "messages" and unread > 0:
+                badge_txt = str(min(99, unread))
+            elif key == "calls" and call_st == "ringing":
+                badge_txt = "!"
+            elif key == "calls" and call_st == "offhook":
+                badge_txt = "ON"
+
+            item["tip"].set_text(f"{title} ({badge_txt})" if (compact and badge_txt) else (title if compact else ""))
+            active = key == self.active_view
+            ringing = key == "calls" and call_st == "ringing" and not active
+
+            bg = p.GOOD_BG if ringing else (p.CARD if active else p.SURFACE)
+            bar_bg = p.GOOD if ringing else (p.ACCENT if active else p.SURFACE)
+            fg = p.GOOD if ringing else (p.FG if active else p.MUTED)
+
+            item["row"].configure(bg=bg)
+            item["bar"].configure(bg=bar_bg)
+            item["content"].configure(bg=bg)
+            item["icon"].configure(text=icon, bg=bg, fg=fg, width=3 if compact else 2)
+            item["text"].configure(bg=bg, fg=fg)
+
+            if compact:
+                item["text"].pack_forget()
+                if badge_txt:
+                    item["badge"].configure(text=badge_txt)
+                    item["badge"].pack(side="right", padx=(0, 2))
+                else:
+                    item["badge"].pack_forget()
+            else:
+                if not item["text"].winfo_ismapped():
+                    item["text"].pack(side="left", fill="x", expand=True, padx=(6, 0))
+                if badge_txt:
+                    item["badge"].configure(text=badge_txt, bg=p.GOOD if ringing else p.PRIMARY)
+                    item["badge"].pack(side="right", padx=(4, 0))
+                else:
+                    item["badge"].pack_forget()
+
+    def _refresh_status_bar(self):
+        p = theme_mgr.palette
+        connected = bool(self.ctrl.is_connected())
+        names = self.ctrl.get_connected_names()
+        info = self.ctrl.get_pairing_info()
+        conn = self.ctrl.get_connection_details() if hasattr(self.ctrl, "get_connection_details") else {}
+        t_stats = self.ctrl.get_transfer_stats() if hasattr(self.ctrl, "get_transfer_stats") else {"active": 0, "total": 0}
+        compact = bool(self._sidebar_compact)
+
+        if connected:
+            who = ", ".join(names) if names else conn.get("name") or "Phone"
+            via = conn.get("via") or "LAN"
+            self.side_status_dot.configure(text="●" if compact else "●  Connected", fg=p.GOOD)
+            self.side_status_sub.configure(text=f"{who} ({via})")
+            self._side_status_tip.set_text(f"Connected: {who} via {via}")
+            self.bot_conn_lbl.configure(text=f"● Connected — {who} ({via})", fg=p.GOOD)
+        else:
+            self.side_status_dot.configure(text="○" if compact else "○  Idle", fg=p.MUTED)
+            self.side_status_sub.configure(text=f"Relay: {info.get('relay_state', 'Disabled')}")
+            self._side_status_tip.set_text(f"Idle • Relay: {info.get('relay_state', 'Disabled')}")
+            self.bot_conn_lbl.configure(text=f"○ Disconnected • Relay: {info.get('relay_state', 'Disabled')}", fg=p.MUTED)
+
+        active_t = int(t_stats.get("active", 0) or 0)
+        total_t = int(t_stats.get("total", 0) or 0)
+        self.bot_xfer_lbl.configure(
+            text=f"Transfers: {active_t} active" if active_t else f"Transfers: Idle ({total_t} completed)",
+            fg=p.ACCENT if active_t else p.MUTED,
+        )
+
+    def refresh_all(self):
+        self._refresh_status_bar()
+        self._refresh_sidebar_badges()
+        self.phone_views.received_folder = self.ctrl.get_downloads_dir()
+        self.phone_views.refresh_all()
+        if self.active_view == "dashboard":
+            self.dashboard_page.refresh()
+        elif self.active_view == "pairing":
+            self.pairing_page.refresh()
+        elif self.active_view == "devices":
+            self.devices_page.refresh()
+        elif self.active_view == "activity":
+            self.activity_page.refresh()
+        elif self.active_view == "settings":
+            self.settings_page.refresh()
+
+    def _open_downloads_dir(self):
+        folder = Path(self.ctrl.get_downloads_dir())
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+        except Exception:
+            self.show_toast("Could not open folder", "bad")
+
+    def _poll(self):
+        if self._poll_events_cb is None:
+            self._poll_id = self.root.after(250, self._poll)
+            return
+
+        quit_now, pending_view, events, open_req = self._poll_events_cb()
+        if quit_now:
+            self.destroy()
+            return
+
+        for ev in events:
+            if ev.startswith("toast:"):
+                parts = ev.split(":", 3)
+                if len(parts) == 4:
+                    self._record_notification(parts[1], parts[2], parts[3])
+
+        if open_req:
+            if pending_view:
+                self.switch_view(pending_view)
+            self.wm.restore(bring_to_front=True)
+            self.refresh_all()
+            self._pending_dirty_while_hidden = False
+
+        if not self.wm.is_ui_active():
+            if events:
+                self._pending_dirty_while_hidden = True
+            self._poll_id = self.root.after(400, self._poll)
+            return
+
+        if self._pending_dirty_while_hidden:
+            self._pending_dirty_while_hidden = False
+            self.refresh_all()
+
+        hub_evs = [e[4:] for e in events if e.startswith("hub:")]
+        agent_evs = [e for e in events if not e.startswith("hub:") and not e.startswith("toast:")]
+
+        for he in hub_evs:
+            self.phone_views.apply_event(he)
+
+        if agent_evs or hub_evs:
+            if "pair_ok" in agent_evs and self.active_view == "pairing":
+                self.switch_view("dashboard")
+                self.show_toast("Phone paired and connected!", "good")
+            self.refresh_all()
+        elif self.active_view == "pairing":
+            self._pin_timer_sec = (self._pin_timer_sec + 1) % 4
+            if self._pin_timer_sec == 0:
+                self.pairing_page.refresh_countdown()
+
+        self._poll_id = self.root.after(250, self._poll)

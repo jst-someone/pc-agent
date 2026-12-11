@@ -1,0 +1,49 @@
+import sys
+import unittest
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import tray
+
+
+class TrayTests(unittest.TestCase):
+    def test_tray_icons_and_status_lines(self):
+        green = tray._make_icon("green")
+        gray = tray._make_icon("gray")
+        self.assertEqual(green.size, (64, 64))
+        self.assertEqual(gray.size, (64, 64))
+
+        opened_views = []
+        shown_pins = []
+        quit_calls = []
+
+        t = tray.TrayIcon(
+            on_quit=lambda: quit_calls.append(True),
+            on_open_app=lambda view=None: opened_views.append(view),
+            get_pin=lambda: "482910",
+            on_show_pin=lambda: shown_pins.append(True),
+        )
+        self.assertFalse(t._connected)
+        self.assertIn("Disconnected", t._status_line())
+        self.assertIn("482910", t._pin_line())
+
+        t.set_connected(True, "Pixel 8")
+        self.assertTrue(t._connected)
+        self.assertIn("Connected", t._status_line())
+        self.assertIn("Pixel 8", t._device_line())
+
+        t._open_app("messages")
+        t._open_app("settings")
+        t._show_pin()
+        t._quit()
+
+        self.assertEqual(opened_views, ["messages", "settings"])
+        self.assertEqual(shown_pins, [True])
+        self.assertEqual(quit_calls, [True])
+
+
+if __name__ == "__main__":
+    unittest.main()

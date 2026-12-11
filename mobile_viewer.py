@@ -402,7 +402,8 @@ class MobileViewerApp:
         self.root = root
         self.root.title("Remote Mobile / Device Controller")
         self.root.geometry("980x780")
-        self.root.minsize(680, 540)
+        self.root.minsize(480, 380)
+        self.root.resizable(True, True)
         self.root.configure(bg=ui.BG)
         ui.apply_window_icon(self.root)
 
