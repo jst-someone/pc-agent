@@ -195,9 +195,9 @@ async def run_doctor(
     opt_deps = [
         ("keyring", "Windows Credential Manager API key storage", "pip install -r requirements-assistant.txt"),
         ("sounddevice", "PC microphone capture (Phase 2)", "pip install -r requirements-assistant.txt"),
-        ("openwakeword", "On-device 'Hey Agent' wake phrase (Phase 2)", "pip install -r requirements-assistant.txt"),
+        ("openwakeword", "Optional ONNX wake engine (built-in SAPI 'Hey Onyx' always available)", "pip install -r requirements-assistant.txt"),
         ("webrtcvad", "Hardware VAD (Phase 2)", "pip install -r requirements-assistant.txt"),
-        ("pyttsx3", "Offline PC speech synthesis (Phase 2)", "pip install -r requirements-assistant.txt"),
+        ("pyttsx3", "Offline SAPI PC speech synthesis fallback (Phase 2)", "pip install -r requirements-assistant.txt"),
         ("uiautomation", "Windows UI Automation element control (Phase 3)", "pip install -r requirements-assistant.txt"),
     ]
     for mod_name, purpose, cmd in opt_deps:
@@ -211,12 +211,18 @@ async def run_doctor(
             )
         )
 
-    adb_found = bool(shutil.which("adb"))
+    try:
+        from adb_bridge import find_adb
+
+        adb_path = find_adb()
+    except Exception:
+        adb_path = shutil.which("adb")
+    adb_found = bool(adb_path)
     report.checks.append(
         DoctorCheck(
             "dep_adb",
             adb_found,
-            "adb available in PATH" if adb_found else "adb not in PATH (adb_bridge checks SDK platform-tools)",
+            f"adb available ({adb_path})" if adb_found else "adb not found in PATH or Android SDK",
             "" if adb_found else "Install Android SDK platform-tools if using ADB fallback node.",
         )
     )

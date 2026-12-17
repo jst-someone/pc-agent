@@ -7,13 +7,14 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable
 import uuid
 
 from assistant.audit import AuditLogger
 from assistant.brain import AssistantBrain, DailyBudgetTracker, TaskOutcome
-from assistant.config import AssistantConfig, load_api_key, load_config
+from assistant.config import AssistantConfig, load_api_key, load_config, save_config
 from assistant.gate import SafetyGate
 from assistant.instant import extract_target_override, is_stop_phrase, strip_wake_prefix
 from assistant.metrics import LatencyRecorder, LatencySample
@@ -103,8 +104,10 @@ class AssistantHub:
         clock: Callable[[], float] | None = None,
         risky_voice_delay_s: float = 1.5,
         voice_out_synthesizer: Callable[[str, str], bytes | None] | None = None,
+        config_path: Path | None = None,
     ) -> None:
         self.config = config or load_config()
+        self.config_path = config_path
         self.nodes = nodes or NodeRegistry(aliases=self.config.devices)
         self.tools = tools or build_default_tool_registry()
         self.pairing = pairing
@@ -208,7 +211,13 @@ class AssistantHub:
             "remaining_s": rem,
         }
 
-    def set_master_switch(self, enabled: bool, duration_minutes: int | None = None) -> dict[str, Any]:
+    def set_master_switch(
+        self,
+        enabled: bool,
+        duration_minutes: int | None = None,
+        *,
+        persist: bool = False,
+    ) -> dict[str, Any]:
         if self._switch_timer is not None:
             self._switch_timer.cancel()
             self._switch_timer = None
@@ -234,6 +243,16 @@ class AssistantHub:
                     self._switch_timer = None
             else:
                 self._switch_expires_epoch = None
+
+        if persist and self.config_path is not None:
+            # Persist ON only when user explicitly selected "until turned off" (no timer).
+            desired_persist = bool(self._master_enabled and not (duration_minutes and int(duration_minutes) > 0))
+            if bool(self.config.assistant.enabled) != desired_persist:
+                self.config.assistant.enabled = desired_persist
+                try:
+                    save_config(self.config, self.config_path)
+                except Exception:
+                    pass
 
         st = self.master_switch_state()
         self.audit.log(

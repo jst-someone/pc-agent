@@ -250,7 +250,11 @@ class TrayIcon:
                 st = self._get_ai_state() or {}
                 if st.get("enabled"):
                     rem = st.get("remaining_s")
-                    return f"AI Control: ON ({max(1, (int(rem) + 59) // 60)}m)" if rem is not None else "AI Control: ON"
+                    return (
+                        f"AI Control: ON ({max(1, (int(rem) + 59) // 60)}m left)"
+                        if rem is not None
+                        else "AI Control: ON (Until turned off)"
+                    )
             except Exception:
                 pass
         return "AI Control: OFF"

@@ -186,6 +186,13 @@ class QuickCommandBar:
                 threading.Thread(target=_start_ptt, daemon=True, name="quick-bar-ptt").start()
 
     def close(self) -> None:
+        if hasattr(self.ctrl, "cancel_voice_capture"):
+            vst = self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}
+            if str((vst or {}).get("state") or "") == "capturing":
+                try:
+                    self.ctrl.cancel_voice_capture()
+                except Exception:
+                    pass
         if self.win is not None and self.win.winfo_exists():
             try:
                 self.win.withdraw()
@@ -205,10 +212,17 @@ class QuickCommandBar:
     def _toggle_mic(self) -> None:
         if not hasattr(self.ctrl, "trigger_push_to_talk"):
             return
-        res = self.ctrl.trigger_push_to_talk()
-        if isinstance(res, dict) and res.get("error") and self.on_toast:
-            self.on_toast(str(res["error"]), "warn")
-        self.root.after(100, self.refresh)
+
+        def _work() -> None:
+            try:
+                res = self.ctrl.trigger_push_to_talk()
+                if isinstance(res, dict) and res.get("error") and self.on_toast:
+                    self.root.after(0, lambda e=str(res["error"]): self.on_toast(e, "warn"))
+                self.root.after(0, self.refresh)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True, name="quick-bar-mic").start()
 
     def _stop_all(self) -> None:
         if hasattr(self.ctrl, "cancel_voice_capture"):
@@ -222,8 +236,7 @@ class QuickCommandBar:
         if not txt:
             vst = self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}
             if str((vst or {}).get("state") or "") == "capturing" and hasattr(self.ctrl, "trigger_push_to_talk"):
-                self.ctrl.trigger_push_to_talk()
-                self.root.after(100, self.refresh)
+                self._toggle_mic()
             return
         if hasattr(self.ctrl, "cancel_voice_capture"):
             self.ctrl.cancel_voice_capture()
@@ -258,13 +271,13 @@ class QuickCommandBar:
         enabled = bool(sw.get("enabled", False))
         rem = sw.get("remaining_s")
         if enabled:
-            lbl = f"ON · {max(1, (int(rem) + 59) // 60)}m" if rem is not None else "ON"
+            lbl = f"ON · {max(1, (int(rem) + 59) // 60)}m" if rem is not None else "ON · Until turned off"
             self.switch_badge.set_status(lbl, "good")
             self.enable_btn.pack_forget()
         else:
             self.switch_badge.set_status("Switch: OFF", "warn")
             if not self.enable_btn.winfo_ismapped():
-                self.enable_btn.pack(side="left", padx=(0, 6))
+                self.enable_btn.pack(side="left", padx=(0, 6), after=self.switch_badge)
 
         vst = snap.get("voice") or (self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}) or {}
         v_state = str(vst.get("state") or "idle")

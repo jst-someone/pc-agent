@@ -657,6 +657,7 @@ class ToastNotification(tk.Frame):
         p = _pal()
         super().__init__(parent, bg=bg or p.BG)
         self._after_id = None
+        self.bind("<Destroy>", self._on_destroy, add="+")
         self.pill = tk.Frame(
             self,
             bg=p.CARD,
@@ -670,7 +671,22 @@ class ToastNotification(tk.Frame):
         self.msg = tk.Label(self.pill, text="", bg=p.CARD, fg=p.FG, font=theme_mgr.font(9))
         self.msg.pack(side="left")
 
+    def _on_destroy(self, event=None):
+        if event is not None and event.widget is not self:
+            return
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
     def show(self, text: str, tone: str = "info", duration_ms: int = 4500):
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
         p = _pal()
         tone_map = {"good": p.GOOD, "warn": p.WARN, "bad": p.BAD, "info": p.ACCENT, "muted": p.MUTED}
         color = tone_map.get(tone, tone if str(tone).startswith("#") else p.ACCENT)
@@ -689,8 +705,13 @@ class ToastNotification(tk.Frame):
 
     def clear(self):
         self._after_id = None
-        self.pill.pack_forget()
-        self.msg.configure(text="")
+        try:
+            if not self.winfo_exists():
+                return
+            self.pill.pack_forget()
+            self.msg.configure(text="")
+        except Exception:
+            pass
 
 
 def friendly_device_name(raw_name: str, alias: str = "") -> tuple[str, str]:

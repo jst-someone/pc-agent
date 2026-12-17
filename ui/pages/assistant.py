@@ -40,7 +40,9 @@ class AssistantPage:
         self._active_confirm_id: str | None = None
         self._confirm_deadline_sec: int = 0
         self._confirm_timer_id: str | None = None
+        self._sw_countdown_id: str | None = None
         self._output_tab: str = "timeline"
+        parent.bind("<Destroy>", self._on_destroy, add="+")
 
         p = theme_mgr.palette
         self.scroll = ScrollableFrame(parent, bg=p.BG)
@@ -74,7 +76,7 @@ class AssistantPage:
             (False, None, "Off"),
             (True, 15, "On · 15m"),
             (True, 60, "On · 1h"),
-            (True, None, "On · Manual"),
+            (True, None, "On · Until turned off"),
         ):
             btn = SecondaryButton(sw_btns, label, lambda e=en, m=mins: self._set_switch(e, m), padx=11, pady=4, size=8)
             btn.pack(side="left", padx=(0, 6))
@@ -408,13 +410,13 @@ class AssistantPage:
             f"AI Control {'enabled' if enabled else 'disabled'}" + (f" ({minutes}m)" if enabled and minutes else ""),
             "good" if enabled else "muted",
         )
-        self.parent.after(120, self.refresh)
+        self._safe_after_refresh(120)
 
     def _stop_all(self) -> None:
         if hasattr(self.ctrl, "stop_assistant"):
             self.ctrl.stop_assistant()
         self.on_toast("Stop signal sent to assistant", "warn")
-        self.parent.after(120, self.refresh)
+        self._safe_after_refresh(120)
 
     def _toggle_voice(self) -> None:
         if not hasattr(self.ctrl, "set_voice_listening"):
@@ -422,12 +424,26 @@ class AssistantPage:
             return
         cur = self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}
         target = not bool((cur or {}).get("listening", False))
-        res = self.ctrl.set_voice_listening(target)
-        if isinstance(res, dict) and res.get("error"):
-            self.on_toast(str(res["error"]), "warn")
-        else:
-            self.on_toast(f"Voice wake {'listening' if target else 'stopped'}", "good" if target else "muted")
-        self.parent.after(120, self.refresh)
+
+        def _work() -> None:
+            res = self.ctrl.set_voice_listening(target)
+
+            def _done() -> None:
+                if not self.parent.winfo_exists():
+                    return
+                if isinstance(res, dict) and res.get("error"):
+                    self.on_toast(str(res["error"]), "warn")
+                else:
+                    self.on_toast(f"Voice wake {'listening' if target else 'stopped'}", "good" if target else "muted")
+                self.refresh()
+
+            try:
+                if self.parent.winfo_exists():
+                    self.parent.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True, name="ui-voice-toggle").start()
 
     def _toggle_mute(self) -> None:
         if not hasattr(self.ctrl, "set_voice_muted"):
@@ -436,16 +452,30 @@ class AssistantPage:
         target = not bool((cur or {}).get("muted", False))
         self.ctrl.set_voice_muted(target)
         self.on_toast("Microphone muted" if target else "Microphone unmuted", "muted" if target else "good")
-        self.parent.after(100, self.refresh)
+        self._safe_after_refresh(100)
 
     def _trigger_ptt(self) -> None:
         if not hasattr(self.ctrl, "trigger_push_to_talk"):
             self.on_toast("Push-to-talk unavailable in preview mode", "warn")
             return
-        res = self.ctrl.trigger_push_to_talk()
-        if isinstance(res, dict) and res.get("error"):
-            self.on_toast(str(res["error"]), "warn")
-        self.parent.after(120, self.refresh)
+
+        def _work() -> None:
+            res = self.ctrl.trigger_push_to_talk()
+
+            def _done() -> None:
+                if not self.parent.winfo_exists():
+                    return
+                if isinstance(res, dict) and res.get("error"):
+                    self.on_toast(str(res["error"]), "warn")
+                self.refresh()
+
+            try:
+                if self.parent.winfo_exists():
+                    self.parent.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True, name="ui-ptt-trigger").start()
 
     def _submit_prompt(self) -> None:
         txt = self._get_prompt_text()
@@ -466,14 +496,14 @@ class AssistantPage:
         else:
             self.prompt_var.set("")
             self.prompt_entry._ph_active = False  # type: ignore[attr-defined]
-        self.parent.after(120, self.refresh)
+        self._safe_after_refresh(120)
 
     def _answer_confirm(self, approve: bool) -> None:
         cid = self._active_confirm_id
         if cid and hasattr(self.ctrl, "reply_assistant_confirm"):
             self.ctrl.reply_assistant_confirm(cid, approve)
         self._close_confirm_popup()
-        self.parent.after(120, self.refresh)
+        self._safe_after_refresh(120)
 
     def _close_confirm_popup(self) -> None:
         if self._confirm_timer_id:
@@ -579,7 +609,45 @@ class AssistantPage:
         ]
         self._set_text(self.diag_box, "\n".join(lines))
 
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self.parent:
+            return
+        for aid_attr in ("_sw_countdown_id", "_confirm_timer_id"):
+            aid = getattr(self, aid_attr, None)
+            if aid:
+                try:
+                    self.parent.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, aid_attr, None)
+
+    def _safe_after_refresh(self, delay_ms: int = 120) -> None:
+        try:
+            if self.parent.winfo_exists():
+                self.parent.after(delay_ms, lambda: self.parent.winfo_exists() and self.refresh())
+        except Exception:
+            pass
+
+    def _schedule_switch_countdown(self, active: bool) -> None:
+        if self._sw_countdown_id:
+            try:
+                self.parent.after_cancel(self._sw_countdown_id)
+            except Exception:
+                pass
+            self._sw_countdown_id = None
+        if active:
+            try:
+                if self.parent.winfo_exists():
+                    self._sw_countdown_id = self.parent.after(1000, lambda: self.parent.winfo_exists() and self.refresh())
+            except Exception:
+                pass
+
     def refresh(self) -> None:
+        try:
+            if not self.parent.winfo_exists():
+                return
+        except Exception:
+            return
         if not hasattr(self.ctrl, "get_assistant_snapshot"):
             return
         try:
@@ -591,9 +659,22 @@ class AssistantPage:
         enabled = bool(sw.get("enabled", False))
         rem = sw.get("remaining_s")
         if enabled:
-            label = f"ON · {max(1, (int(rem) + 59) // 60)}m left" if rem is not None else "ON · Manual"
+            if rem is not None:
+                rem_i = max(0, int(rem))
+                if rem_i >= 3600:
+                    rem_txt = f"{rem_i // 3600}h {(rem_i % 3600) // 60:02d}m left"
+                elif rem_i >= 60:
+                    rem_txt = f"{rem_i // 60}m {rem_i % 60:02d}s left"
+                else:
+                    rem_txt = f"{rem_i}s left"
+                label = f"ON · {rem_txt}"
+                self._schedule_switch_countdown(True)
+            else:
+                label = "ON · Until turned off"
+                self._schedule_switch_countdown(False)
             self.switch_pill.set_status(label, "good")
         else:
+            self._schedule_switch_countdown(False)
             self.switch_pill.set_status("OFF", "neutral")
 
         for en, mins, btn in self._sw_preset_btns:

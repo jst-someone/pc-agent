@@ -1571,6 +1571,11 @@ class _PhoneLinkWindow:
             self.dirty.add(event)
 
     def _poll(self):
+        try:
+            if not self.root.winfo_exists():
+                return
+        except Exception:
+            return
         if _raise_request.is_set():
             _raise_request.clear()
             self.root.deiconify()
@@ -1582,9 +1587,18 @@ class _PhoneLinkWindow:
             self.views.apply_event(ev)
         if events:
             self._refresh_chrome()
-        self._poll_after_id = self.root.after(250, self._poll)
+        try:
+            if self.root.winfo_exists():
+                self._poll_after_id = self.root.after(250, self._poll)
+        except Exception:
+            self._poll_after_id = None
 
     def _show_toast(self, text: str, color: str = ui.MUTED):
+        try:
+            if not self.root.winfo_exists():
+                return
+        except Exception:
+            return
         self.toast.configure(text=text, fg=color)
         if self._toast_clear_id is not None:
             try:
@@ -1592,7 +1606,10 @@ class _PhoneLinkWindow:
             except Exception:
                 pass
         if text:
-            self._toast_clear_id = self.root.after(5000, lambda: self.toast.configure(text=""))
+            self._toast_clear_id = self.root.after(
+                5000,
+                lambda: self.root.winfo_exists() and self.toast.configure(text=""),
+            )
 
     def _build(self, received_folder: Path | None):
         tk = self.tk

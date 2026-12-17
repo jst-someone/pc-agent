@@ -37,7 +37,7 @@ from files import (
     FileReceiver,
     is_path_allowed,
 )
-from assistant.config import load_config as load_assistant_config
+from assistant.config import DEFAULT_CONFIG_PATH, load_config as load_assistant_config
 from assistant.doctor import run_doctor as run_assistant_doctor_async
 from assistant.android_adb import AdbPhoneNode
 from assistant.hub import AssistantHub, ClientSession
@@ -776,14 +776,27 @@ _assistant_ui_cache: dict = {
 def _on_assistant_hub_event(kind: str, payload: dict) -> None:
     if kind == "task_updated":
         _assistant_ui_cache["latest_task"] = dict(payload)
+        st = str(payload.get("state") or "")
+        tid = str(payload.get("task_id") or "")
+        rec = assistant_hub._tasks.get(tid) if assistant_hub is not None else None
         if _kill_switch is not None:
-            st = str(payload.get("state") or "")
             active = st in ("planning", "running", "waiting_confirm")
-            if active and assistant_hub is not None:
-                tid = str(payload.get("task_id") or "")
-                rec = assistant_hub._tasks.get(tid)
-                active = bool(rec is not None and rec.mode in ("drive", "dry-run"))
+            if active and rec is not None:
+                active = rec.mode in ("drive", "dry-run")
             _kill_switch.set_task_active(active)
+        if st in ("done", "stopped", "error") and assistant_hub is not None:
+            try:
+                pc_node = assistant_hub.nodes.get(pairing.pc_id or "pc-local")
+                ov = getattr(pc_node, "overlay", None) if pc_node is not None else None
+                if ov is not None:
+                    if st in ("stopped", "error") or (rec is not None and rec.mode not in ("guide", "dry-run")):
+                        ov.clear()
+                    elif hasattr(ov, "clear_after"):
+                        ov.clear_after(3.0)
+                    else:
+                        ov.clear()
+            except Exception:
+                pass
     elif kind == "say":
         _assistant_ui_cache["latest_say"] = str(payload.get("text") or "")
         if _voice_pipeline is not None:
@@ -842,6 +855,7 @@ def get_or_create_assistant_hub(provider_override=None) -> AssistantHub:
         phone_link=phone_link_hub,
         android_dispatcher=_dispatch_android_tool,
         voice_out_synthesizer=_synthesize_voice_out,
+        config_path=DEFAULT_CONFIG_PATH,
     )
     pc_id = pairing.pc_id or "pc-local"
     hub.register_node(_LocalPCNode(pc_id), aliases=("pc", "laptop", pc_id))
@@ -2173,7 +2187,9 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
 
         def set_assistant_enabled(self, enabled: bool, duration_minutes: int | None = None):
             hub = get_or_create_assistant_hub()
-            loop.call_soon_threadsafe(hub.set_master_switch, bool(enabled), duration_minutes)
+            loop.call_soon_threadsafe(
+                lambda: hub.set_master_switch(bool(enabled), duration_minutes, persist=True)
+            )
 
         def run_assistant_task(self, text: str, target: str = "pc", mode: str = "dry-run", scope: str = "private") -> dict:
             hub = get_or_create_assistant_hub()
@@ -2236,13 +2252,14 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         def toggle_assistant_from_tray(self, minutes: int | None = None):
             hub = get_or_create_assistant_hub()
             if minutes == -1:
-                loop.call_soon_threadsafe(hub.set_master_switch, False, None)
+                loop.call_soon_threadsafe(lambda: hub.set_master_switch(False, None, persist=True))
             elif minutes is not None:
-                loop.call_soon_threadsafe(hub.set_master_switch, True, None if minutes == 0 else int(minutes))
+                dur = None if minutes == 0 else int(minutes)
+                loop.call_soon_threadsafe(lambda: hub.set_master_switch(True, dur, persist=True))
             else:
                 new_state = not hub.is_master_enabled()
                 dur = hub.config.assistant.master_switch_default_minutes if new_state else None
-                loop.call_soon_threadsafe(hub.set_master_switch, new_state, dur)
+                loop.call_soon_threadsafe(lambda: hub.set_master_switch(new_state, dur, persist=True))
 
         def get_voice_state(self) -> dict:
             if _voice_pipeline is not None:

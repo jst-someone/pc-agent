@@ -271,15 +271,22 @@ class DevicesPage:
                 on_revoke=self._on_revoke_one,
             ).pack(fill="x", pady=4)
 
+    def _safe_after(self, delay_ms: int, cb: Callable[[], None]):
+        try:
+            if self.parent.winfo_exists():
+                self.parent.after(delay_ms, lambda: self.parent.winfo_exists() and cb())
+        except Exception:
+            pass
+
     def _on_preset(self, did: str, preset_key: str):
         self.ctrl.set_device_perms(did, dict(PERMISSION_PRESETS[preset_key]))
         self.on_toast(f"Applied '{preset_key}' preset", "good")
-        self.parent.after(150, self.refresh)
+        self._safe_after(150, self.refresh)
 
     def _on_perm_toggle(self, did: str, perms: dict):
         self.ctrl.set_device_perms(did, perms)
         self.on_toast("Updated device permissions", "good")
-        self.parent.after(150, self.refresh)
+        self._safe_after(150, self.refresh)
 
     def _on_revoke_one(self, did: str, name: str):
         if ConfirmDialog.ask(
@@ -291,7 +298,7 @@ class DevicesPage:
         ):
             self.ctrl.revoke_device(did)
             self.on_toast(f"Revoked {name}", "warn")
-            self.parent.after(150, self.on_changed)
+            self._safe_after(150, self.on_changed)
 
     def _on_revoke_all(self):
         if ConfirmDialog.ask(
@@ -303,7 +310,7 @@ class DevicesPage:
         ):
             self.ctrl.revoke_all()
             self.on_toast("All paired devices revoked", "warn")
-            self.parent.after(150, self.on_changed)
+            self._safe_after(150, self.on_changed)
 
     def _on_deduplicate(self):
         removed = int(self.ctrl.deduplicate_devices() or 0) if hasattr(self.ctrl, "deduplicate_devices") else 0
@@ -356,7 +363,7 @@ class DevicesPage:
             self.ctrl.update_security(allowed_folders=list(lb.get(0, "end")))
             dlg.destroy()
             self.on_toast("Updated allowed folders", "good")
-            self.parent.after(150, self.refresh)
+            self._safe_after(150, self.refresh)
 
         SecondaryButton(bar, "+ Add Folder", _add, padx=10, pady=5).pack(side="left", padx=(0, 6))
         SecondaryButton(bar, "Remove Selected", _rem, padx=10, pady=5).pack(side="left", padx=(0, 6))
