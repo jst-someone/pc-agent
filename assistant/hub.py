@@ -276,9 +276,11 @@ class AssistantHub:
         }
 
     def _is_drive_allowed(self, device_id: str, *, is_remote: bool) -> bool:
+        if not is_remote and self.config.assistant.default_mode == "drive":
+            return True
         if self.pairing is not None and hasattr(self.pairing, "get_device_drive_allowed"):
             return bool(self.pairing.get_device_drive_allowed(device_id))
-        return not is_remote and self.config.assistant.default_mode == "drive"
+        return False
 
     def resolve_target_node(self, requested_target: str, text: str, origin_device_id: str) -> BaseNode | None:
         """Resolves target node (explicit phrase override -> target field -> domain clue -> default)."""

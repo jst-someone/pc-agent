@@ -501,6 +501,8 @@ class AssistantBrain:
         denials_ref: list[int],
         repeat_tracker: dict[str, Any],
         redact_otp_codes: bool,
+        last_elements: dict[int, dict[str, Any]] | None = None,
+        expect_frame_seq: int | None = None,
     ) -> tuple[dict[str, Any], bool, str]:
         if cmd.verb == "tool":
             return await self._run_registry_tool(
@@ -591,7 +593,14 @@ class AssistantBrain:
         if not tool_ctx.permissions.get("input", True):
             return {"ok": False, "error": "permission_denied", "message": "Permission 'input' denied"}, False, ""
 
-        res = await node.act(cmd_id=f"{task_id}-{cmd.verb}", line=cmd.raw, mode=mode)
+        elem_meta = (last_elements or {}).get(cmd.element) if cmd.element is not None else None
+        res = await node.act(
+            cmd_id=f"{task_id}-{cmd.verb}",
+            line=cmd.raw,
+            mode=mode,
+            element=elem_meta,
+            expect_frame_seq=expect_frame_seq,
+        )
         if not res.ok:
             sig = f"cmd:{cmd.raw}:{res.error}"
             if repeat_tracker.get("sig") == sig:
@@ -754,6 +763,8 @@ class AssistantBrain:
         repeat_tracker: dict[str, Any] = {"sig": "", "count": 0}
         frames_used = 0
         pending_frames: list[bytes] = []
+        last_obs_seq: int | None = None
+        last_elements: dict[int, dict[str, Any]] = {}
 
         async def _emit_update(state: str, step_line: str = "", summary: str = "") -> None:
             if step_line:
@@ -948,6 +959,8 @@ class AssistantBrain:
                                         denials_ref=denials_ref,
                                         repeat_tracker=repeat_tracker,
                                         redact_otp_codes=self.config.privacy.redact_otp,
+                                        last_elements=last_elements,
+                                        expect_frame_seq=last_obs_seq,
                                     )
                                     line_results.append(lp)
                                     if abort:
@@ -965,6 +978,8 @@ class AssistantBrain:
                                 frames_used += 1
                                 pending_frames.append(obs.frame_jpeg)
                             elem_dicts = [e.to_dict() if hasattr(e, "to_dict") else dict(e) for e in obs.elements]
+                            last_obs_seq = obs.seq
+                            last_elements = {int(e["n"]): e for e in elem_dicts if "n" in e}
                             elem_lines = [
                                 f"#{e.get('n')} {e.get('role')} {('[SECURE]' if e.get('secure') else e.get('name', ''))}"
                                 for e in elem_dicts[:80]
@@ -997,6 +1012,8 @@ class AssistantBrain:
                         obs = await target_node.observe(want="elements", scope=scope)
                         needle = str(tc.args.get("target", "")).lower()
                         elem_dicts = [e.to_dict() if hasattr(e, "to_dict") else dict(e) for e in obs.elements]
+                        last_obs_seq = obs.seq
+                        last_elements = {int(e["n"]): e for e in elem_dicts if "n" in e}
                         matches = [
                             {"n": e.get("n"), "role": e.get("role"), "name": "[SECURE]" if e.get("secure") else e.get("name", "")}
                             for e in elem_dicts

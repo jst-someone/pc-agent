@@ -157,14 +157,16 @@ class AssistantUIAndTrayTests(unittest.TestCase):
             self.assertEqual(ctrl.stops, 1)
 
             # Confirmation dialog approve/deny
-            page.show_confirmation({
+            cfm_payload = {
                 "confirm_id": "cfm-ui-1",
                 "task_id": "t-1",
                 "summary": "Lock your PC",
                 "risk": "R2",
                 "countdown_s": 10,
                 "node": "pc",
-            })
+            }
+            ctrl.pending_confirm = cfm_payload
+            page.show_confirmation(cfm_payload)
             root.update()
             page._answer_confirm(False)
             self.assertEqual(ctrl.confirm_replies, [("cfm-ui-1", False)])

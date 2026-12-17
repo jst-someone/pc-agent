@@ -41,6 +41,7 @@ from assistant.config import load_config as load_assistant_config
 from assistant.doctor import run_doctor as run_assistant_doctor_async
 from assistant.hub import AssistantHub, ClientSession
 from assistant.nodes import ActionResult, BaseNode, NodeScreen, NodeState, ObserveResult
+from assistant.pc import Win32KillSwitchMonitor, WindowsPCNode
 from assistant.protocol import KIND_AUDIO_IN, ProtocolError, is_assistant_message_type, make_envelope
 from assistant.tools import (
     LegacyContext,
@@ -709,46 +710,19 @@ legacy_registry = build_legacy_command_registry()
 tool_registry = build_default_tool_registry()
 
 
-class _LocalPCNode(BaseNode):
-    """PC node adapter backed by existing capture/UAC helpers (Phase 3 adds UIA/input)."""
+class _LocalPCNode(WindowsPCNode):
+    """Local Windows PC node wired to agent's InputController, Overlay & UAC/lock-screen checker."""
 
     def __init__(self, device_id: str) -> None:
-        self.device_id = device_id
-        self.platform = "windows"
-        self.capabilities = ("screenshot",)
-        self.screen = NodeScreen(width=max(1, capture.width), height=max(1, capture.height), scale=1.0)
-        self.secure_ok = True
-        self.online = True
+        from ui.assistant_overlay import WindowsClickThroughOverlay
 
-    async def observe(self, *, want: str = "both", scope: str = "full", app: str | None = None) -> ObserveResult:
-        state = await self.get_state()
-        return ObserveResult(seq=0, frame_jpeg=None, elements=[], state=state, secure_ok=self.secure_ok, scope=scope)
-
-    async def act(
-        self,
-        *,
-        cmd_id: str,
-        line: str,
-        mode: str = "dry-run",
-        element: dict | None = None,
-        expect_frame_seq: int | None = None,
-    ) -> ActionResult:
-        return ActionResult(
-            cmd_id=cmd_id,
-            ok=False,
-            observed_via="noop",
-            error="gui_not_enabled",
-            detail="PC GUI tier execution is implemented in Phase 3; use structured tools.",
+        super().__init__(
+            device_id=device_id,
+            overlay=WindowsClickThroughOverlay(),
+            input_ctrl=input_ctrl,
+            uac_checker=get_uac_or_elevated_status,
         )
-
-    async def get_state(self) -> NodeState:
-        active_uac, reason = await asyncio.to_thread(get_uac_or_elevated_status)
-        locked = bool(active_uac and reason in ("secure_desktop", "locked"))
-        self.secure_ok = not locked
-        return NodeState(foreground_app="", held=[], locked=locked)
-
-    async def stop(self, *, scope: str = "escape") -> list[str]:
-        return []
+        self.screen = NodeScreen(width=max(1, capture.width), height=max(1, capture.height), scale=1.0)
 
 
 class _RemotePhoneNode(BaseNode):
@@ -793,6 +767,7 @@ assistant_hub: AssistantHub | None = None
 _pc_ai_session: ClientSession | None = None
 _voice_pipeline = None
 _voice_hotkey = None
+_kill_switch: Win32KillSwitchMonitor | None = None
 _voice_ui_cache: dict = {
     "listening": False,
     "muted": False,
@@ -809,6 +784,14 @@ _assistant_ui_cache: dict = {
 def _on_assistant_hub_event(kind: str, payload: dict) -> None:
     if kind == "task_updated":
         _assistant_ui_cache["latest_task"] = dict(payload)
+        if _kill_switch is not None:
+            st = str(payload.get("state") or "")
+            active = st in ("planning", "running", "waiting_confirm")
+            if active and assistant_hub is not None:
+                tid = str(payload.get("task_id") or "")
+                rec = assistant_hub._tasks.get(tid)
+                active = bool(rec is not None and rec.mode in ("drive", "dry-run"))
+            _kill_switch.set_task_active(active)
     elif kind == "say":
         _assistant_ui_cache["latest_say"] = str(payload.get("text") or "")
         if _voice_pipeline is not None:
@@ -966,9 +949,40 @@ def _start_voice_hotkey(hotkey: str, callback) -> None:
         pass
 
 
+def _start_kill_switch(loop, hub: AssistantHub) -> None:
+    global _kill_switch
+    if _kill_switch is not None:
+        return
+    try:
+        _ks = Win32KillSwitchMonitor(window_s=1.0)
+        _started = _ks.start(
+            on_escape_twice=lambda: loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(hub.stop_all(reason="esc_twice", scope="escape"))
+            ),
+            on_user_takeover=lambda: loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(hub.stop_all(reason="user_takeover", scope="user_input"))
+            ),
+        )
+        if _started:
+            _kill_switch = _ks
+    except Exception:
+        pass
+
+
 async def _stop_voice_runtime() -> None:
-    global _voice_pipeline, _voice_hotkey
+    global _voice_pipeline, _voice_hotkey, _kill_switch
+    if _kill_switch is not None:
+        try:
+            _kill_switch.stop()
+        except Exception:
+            pass
+        _kill_switch = None
     if _voice_hotkey is not None:
+        try:
+            _voice_hotkey.stop()
+        except Exception:
+            pass
+        _voice_hotkey = None
         try:
             _voice_hotkey.stop()
         except Exception:
@@ -2234,6 +2248,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         on_push_to_talk=app_controller.trigger_push_to_talk,
     )
     _start_voice_hotkey(hub.config.assistant.hotkey, lambda: app_controller.trigger_push_to_talk())
+    _start_kill_switch(loop, hub)
     activity.record("agent_start", f"Agent started on port {PORT} ({'wss' if TLS_ENABLED else 'ws'})")
     await asyncio.to_thread(ensure_shell_send_menu)
     ipc_key = secrets.token_hex(24)
