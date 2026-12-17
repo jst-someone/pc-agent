@@ -71,6 +71,8 @@ class TaskRecord:
     target: str
     mode: str
     title: str
+    origin: str = "text"
+    voice_delay_done: bool = False
     state: str = "planning"
     steps: list[str] = field(default_factory=list)
     summary: str = ""
@@ -94,6 +96,7 @@ class AssistantHub:
         phone_link: Any = None,
         android_dispatcher: Any = None,
         clock: Callable[[], float] | None = None,
+        risky_voice_delay_s: float = 1.5,
     ) -> None:
         self.config = config or load_config()
         self.nodes = nodes or NodeRegistry(aliases=self.config.devices)
@@ -103,6 +106,7 @@ class AssistantHub:
         self.phone_link = phone_link
         self.android_dispatcher = android_dispatcher
         self._clock = clock or time.time
+        self.risky_voice_delay_s = max(0.0, float(risky_voice_delay_s))
 
         api_key = load_api_key(self.config)
         self.audit = audit or AuditLogger(
@@ -435,6 +439,26 @@ class AssistantHub:
             )
             return False
 
+        rec = self._tasks.get(task_id)
+        if rec is not None and rec.origin in ("voice", "wake") and not rec.voice_delay_done and self.risky_voice_delay_s > 0:
+            delay = self.risky_voice_delay_s
+            wait_env = make_envelope(
+                "ai.say",
+                f"sy-{uuid.uuid4().hex[:10]}",
+                {
+                    "text": f"Risky voice command ({summary[:120]}) — starting in {delay:.1f}s. Say 'stop' to cancel.",
+                    "speak": False,
+                    "lang": "auto",
+                },
+                session=origin_sess.session_id,
+                ts=float(self._clock()),
+            )
+            await self._safe_send(origin_sess, wait_env)
+            self._notify_ui_listeners("say", wait_env["data"])
+            self._notify_ui_listeners("voice_cancel_window", {"task_id": task_id, "delay_s": delay, "summary": summary})
+            await asyncio.sleep(delay)
+            rec.voice_delay_done = True
+
         cid = f"cfm-{uuid.uuid4().hex[:10]}"
         countdown_s = max(5, min(300, int(self.config.assistant.confirm_countdown_s)))
         loop = asyncio.get_running_loop()
@@ -623,6 +647,7 @@ class AssistantHub:
             ts=float(self._clock()),
         )
         await self._safe_send(sess, say_env)
+        self._notify_ui_listeners("say", say_env["data"])
 
         return await self._handle_task_start(
             sess,
@@ -856,6 +881,7 @@ class AssistantHub:
             target=target_node.device_id,
             mode=req_mode,
             title=text[:120],
+            origin=origin,
         )
         self._tasks[tid] = rec
         self.audit.log(

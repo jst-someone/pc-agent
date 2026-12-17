@@ -54,6 +54,9 @@ class TrayIcon:
         on_toggle_ai=None,
         get_ai_state=None,
         on_stop_ai=None,
+        on_toggle_voice=None,
+        get_voice_state=None,
+        on_push_to_talk=None,
         **_legacy,
     ):
         self._idle_icon = _make_icon("gray")
@@ -65,6 +68,9 @@ class TrayIcon:
         self._on_toggle_ai = on_toggle_ai
         self._get_ai_state = get_ai_state
         self._on_stop_ai = on_stop_ai
+        self._on_toggle_voice = on_toggle_voice
+        self._get_voice_state = get_voice_state
+        self._on_push_to_talk = on_push_to_talk
         self._connected = False
         self._device_name = ""
         self._relay_state = "Disabled"
@@ -93,6 +99,8 @@ class TrayIcon:
                         pystray.MenuItem("Turn Off", lambda i, it: self._toggle_ai(-1)),
                     ),
                 ),
+                pystray.MenuItem(self._voice_line, self._toggle_voice),
+                pystray.MenuItem("Talk Now (Push-to-Talk)", self._push_to_talk),
                 pystray.MenuItem("Stop Assistant", self._stop_ai),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Connection Details", lambda i, it: self._open_app("pairing")),
@@ -210,6 +218,36 @@ class TrayIcon:
                 self._on_stop_ai()
             except Exception:
                 log.exception("stop AI failed")
+
+    def _voice_line(self, _item=None) -> str:
+        if self._get_voice_state is not None:
+            try:
+                st = self._get_voice_state() or {}
+                if st.get("muted"):
+                    return "Voice Wake: Muted"
+                if st.get("listening"):
+                    st_name = str(st.get("state") or "").strip()
+                    label = "Listening" if st_name in ("", "idle") else st_name.title()
+                    return f"Voice Wake: {label}"
+            except Exception:
+                pass
+        return "Voice Wake: Off"
+
+    def _toggle_voice(self, icon=None, item=None):
+        if self._on_toggle_voice is not None:
+            try:
+                self._on_toggle_voice()
+                self.update_menu()
+            except Exception:
+                log.exception("toggle voice failed")
+
+    def _push_to_talk(self, icon=None, item=None):
+        if self._on_push_to_talk is not None:
+            try:
+                self._on_push_to_talk()
+                self.update_menu()
+            except Exception:
+                log.exception("push-to-talk failed")
 
     def _quit(self, icon=None, item=None):
         self._on_quit()

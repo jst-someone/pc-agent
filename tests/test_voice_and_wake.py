@@ -357,6 +357,44 @@ class VoicePipelineAndWakeTests(unittest.IsolatedAsyncioTestCase):
             done = acc.feed(make_pcm16_silence(80))
         self.assertTrue(done)
 
+    async def test_risky_voice_command_cancel_window_aborts_before_execution(self) -> None:
+        hub = AssistantHub(
+            config=AssistantConfig(),
+            nodes=self.hub.nodes,
+            provider=self.provider,
+            tool_env=self.env,
+            risky_voice_delay_s=0.15,
+        )
+        hub.set_master_switch(True, 15)
+        await hub.start()
+        inbox: list[dict] = []
+        cancel_windows: list[dict] = []
+        hub.add_state_listener(lambda k, p: cancel_windows.append(p) if k == "voice_cancel_window" else None)
+
+        async def _send(e: dict) -> None:
+            inbox.append(e)
+
+        sess, _ = await hub.create_session(client="pc_ui", device_id="pc-local", platform="windows", mode="background", send_fn=_send)
+        self.provider.queue_tool_call("power", {"action": "lock"}, call_id="rl1")
+        try:
+            init = await hub._handle_task_start(
+                sess,
+                {"text": "Lock my PC", "origin": "voice", "target": "pc-local", "mode": "background", "lang": "en"},
+            )
+            tid = init["data"]["task_id"]
+            await asyncio.sleep(0.05)
+            self.assertTrue(cancel_windows, "Expected voice cancel window before risky execution")
+            self.assertFalse(any(m.get("type") == "ai.confirm.request" for m in inbox))
+
+            # User says stop during the window -> cancelled before confirm/lock executes
+            await hub.stop_all(reason="voice_stop_cancel")
+            await asyncio.sleep(0.05)
+            self.assertFalse(any(m.get("type") == "ai.confirm.request" for m in inbox))
+            self.assertEqual(self.env.power_actions, [])
+            self.assertIsNotNone(tid)
+        finally:
+            await hub.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

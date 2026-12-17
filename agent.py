@@ -41,7 +41,7 @@ from assistant.config import load_config as load_assistant_config
 from assistant.doctor import run_doctor as run_assistant_doctor_async
 from assistant.hub import AssistantHub, ClientSession
 from assistant.nodes import ActionResult, BaseNode, NodeScreen, NodeState, ObserveResult
-from assistant.protocol import is_assistant_message_type, make_envelope
+from assistant.protocol import KIND_AUDIO_IN, ProtocolError, is_assistant_message_type, make_envelope
 from assistant.tools import (
     LegacyContext,
     build_default_tool_registry,
@@ -791,6 +791,14 @@ class _RemotePhoneNode(BaseNode):
 
 assistant_hub: AssistantHub | None = None
 _pc_ai_session: ClientSession | None = None
+_voice_pipeline = None
+_voice_hotkey = None
+_voice_ui_cache: dict = {
+    "listening": False,
+    "muted": False,
+    "state": "idle",
+    "detail": "",
+}
 _assistant_ui_cache: dict = {
     "latest_task": {},
     "latest_say": "",
@@ -803,6 +811,15 @@ def _on_assistant_hub_event(kind: str, payload: dict) -> None:
         _assistant_ui_cache["latest_task"] = dict(payload)
     elif kind == "say":
         _assistant_ui_cache["latest_say"] = str(payload.get("text") or "")
+        if _voice_pipeline is not None:
+            try:
+                _voice_pipeline.handle_say(
+                    _assistant_ui_cache["latest_say"],
+                    speak=bool(payload.get("speak")),
+                    lang=str(payload.get("lang") or "auto"),
+                )
+            except Exception:
+                pass
     elif kind == "confirm_request":
         _assistant_ui_cache["pending_confirm"] = dict(payload)
     elif kind == "confirm_closed":
@@ -834,6 +851,136 @@ def get_or_create_assistant_hub(provider_override=None) -> AssistantHub:
     hub.add_state_listener(_on_assistant_hub_event)
     assistant_hub = hub
     return hub
+
+
+async def _ensure_pc_ai_session(hub: AssistantHub, mode: str | None = None, scope: str | None = None) -> ClientSession:
+    global _pc_ai_session
+    if _pc_ai_session is not None and _pc_ai_session.session_id in hub._sessions:
+        return _pc_ai_session
+
+    async def _local_send(_env: dict) -> None:
+        return None
+
+    _pc_ai_session, _ = await hub.create_session(
+        client="pc_ui",
+        device_id="local_pc",
+        platform="windows",
+        capabilities=(),
+        mode=mode or hub.config.assistant.default_mode,
+        scope=scope or hub.config.privacy.scope,
+        is_remote=False,
+        send_fn=_local_send,
+    )
+    return _pc_ai_session
+
+
+def _build_pc_voice_pipeline(require_wake_model: bool = True):
+    global _voice_pipeline
+    if _voice_pipeline is not None:
+        return _voice_pipeline
+    from assistant.voice import (
+        LocalWindowsTTS,
+        OpenWakeWordEngine,
+        SoundDeviceSource,
+        VoicePipeline,
+        WakeEngine,
+    )
+
+    hub = get_or_create_assistant_hub()
+    cfg = hub.config.assistant
+
+    class _PttOnlyWake(WakeEngine):
+        def start(self, on_wake) -> None:
+            return None
+
+        def process_chunk(self, pcm16: bytes):
+            return None
+
+        def stop(self) -> None:
+            return None
+
+    wake_eng: WakeEngine
+    try:
+        wake_eng = OpenWakeWordEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
+    except Exception:
+        if require_wake_model:
+            raise
+        wake_eng = _PttOnlyWake()
+
+    async def _on_arbitrate(score: float, ts: float, phrase: str) -> bool:
+        sess = await _ensure_pc_ai_session(hub)
+        res = await hub.arbitrate_wake(sess, score, ts, phrase)
+        return bool(res.get("won"))
+
+    async def _on_transcript(text: str, origin: str, lang: str) -> None:
+        sess = await _ensure_pc_ai_session(hub)
+        _assistant_ui_cache["latest_say"] = f'Heard: "{text}"'
+        main_app_ui.notify_event("ai:say")
+        await hub._handle_task_start(
+            sess,
+            {"text": text, "origin": origin, "target": "pc", "mode": sess.mode, "lang": lang or "auto"},
+        )
+
+    async def _on_local_stop() -> None:
+        await hub.stop_all(reason="voice_stop_phrase")
+
+    def _on_voice_state(state: str, detail: str) -> None:
+        pipe = _voice_pipeline
+        _voice_ui_cache.update({
+            "listening": bool(pipe.listening) if pipe else False,
+            "muted": bool(pipe.muted) if pipe else False,
+            "state": state,
+            "detail": detail,
+        })
+        if tray is not None:
+            tray.update_menu()
+        main_app_ui.notify_event("ai:voice")
+
+    _voice_pipeline = VoicePipeline(
+        audio_source=SoundDeviceSource(),
+        wake_engine=wake_eng,
+        provider=hub.provider,
+        tts=LocalWindowsTTS(),
+        wake_phrase=cfg.wake_phrase,
+        language_hint=cfg.language,
+        speak_replies=cfg.speak_replies,
+        on_wake_arbitrate=_on_arbitrate,
+        on_transcript=_on_transcript,
+        on_local_stop=_on_local_stop,
+        on_state_change=_on_voice_state,
+    )
+    return _voice_pipeline
+
+
+def _start_voice_hotkey(hotkey: str, callback) -> None:
+    global _voice_hotkey
+    if _voice_hotkey is not None:
+        return
+    try:
+        from assistant.voice import GlobalHotkeyListener
+
+        _hk = GlobalHotkeyListener(hotkey)
+        if _hk.start(callback):
+            _voice_hotkey = _hk
+    except Exception:
+        pass
+
+
+async def _stop_voice_runtime() -> None:
+    global _voice_pipeline, _voice_hotkey
+    if _voice_hotkey is not None:
+        try:
+            _voice_hotkey.stop()
+        except Exception:
+            pass
+        _voice_hotkey = None
+    if _voice_pipeline is not None:
+        try:
+            await _voice_pipeline.stop()
+        except Exception:
+            pass
+        _voice_pipeline = None
+    _voice_ui_cache.update({"listening": False, "muted": False, "state": "idle", "detail": ""})
 
 
 async def handle_command(
@@ -1041,8 +1188,38 @@ async def handle_client(ws, is_relay: bool = False):
         async for message in ws:
             last_rx[0] = time.monotonic()
             if isinstance(message, (bytes, bytearray)):
+                raw_bytes = bytes(message)
+                if authed and not receiver.is_active and len(raw_bytes) >= 13 and raw_bytes[0] == KIND_AUDIO_IN:
+                    if not pairing.get_device_permissions(device_id).get("ai_control", False):
+                        continue
+                    hub = get_or_create_assistant_hub()
+                    if ws_ai_session is None:
+                        sids = hub._device_session_ids.get(device_id or "phone")
+                        if sids:
+                            ws_ai_session = hub._sessions.get(next(iter(sids)))
+                        else:
+                            async def _ws_send_ai_bin(env_dict: dict, sock=ws) -> None:
+                                await sock.send(json.dumps(env_dict))
+
+                            ws_ai_session, _ = await hub.create_session(
+                                client="phone_app",
+                                device_id=device_id or "phone",
+                                platform="android",
+                                is_remote=True,
+                                send_fn=_ws_send_ai_bin,
+                            )
+                    try:
+                        hub.append_audio_frame(ws_ai_session.session_id, raw_bytes)
+                    except ProtocolError as pe:
+                        await ws.send(json.dumps(make_envelope(
+                            "ai.error",
+                            f"ae-{uuid.uuid4().hex[:8]}",
+                            {"code": pe.code, "message": pe.message},
+                            session=ws_ai_session.session_id,
+                        )))
+                    continue
                 if authed and pairing.get_device_permissions(device_id).get("files", True):
-                    reply = receiver.write(bytes(message))
+                    reply = receiver.write(raw_bytes)
                     if reply:
                         if reply.get("type") in ("file_done", "file_error"):
                             global _active_transfers, _total_transfers
@@ -1900,6 +2077,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                 "latest_task": dict(_assistant_ui_cache.get("latest_task") or {}),
                 "latest_say": str(_assistant_ui_cache.get("latest_say") or ""),
                 "pending_confirm": _assistant_ui_cache.get("pending_confirm"),
+                "voice": dict(_voice_ui_cache),
             }
 
         def set_assistant_enabled(self, enabled: bool, duration_minutes: int | None = None):
@@ -1974,6 +2152,59 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                 dur = hub.config.assistant.master_switch_default_minutes if new_state else None
                 loop.call_soon_threadsafe(hub.set_master_switch, new_state, dur)
 
+        def get_voice_state(self) -> dict:
+            if _voice_pipeline is not None:
+                return _voice_pipeline.state_snapshot()
+            return dict(_voice_ui_cache)
+
+        def set_voice_listening(self, enabled: bool) -> dict:
+            async def _go():
+                try:
+                    if enabled:
+                        pipe = _build_pc_voice_pipeline(require_wake_model=True)
+                        await pipe.start()
+                        return {"ok": True}
+                    if _voice_pipeline is not None:
+                        await _voice_pipeline.stop()
+                    return {"ok": True}
+                except Exception as exc:
+                    _voice_ui_cache.update({"listening": False, "state": "error", "detail": str(exc)})
+                    main_app_ui.notify_event("ai:voice")
+                    return {"ok": False, "error": str(exc)}
+
+            fut = asyncio.run_coroutine_threadsafe(_go(), loop)
+            return fut.result(timeout=5.0)
+
+        def set_voice_muted(self, muted: bool) -> None:
+            if _voice_pipeline is not None:
+                loop.call_soon_threadsafe(_voice_pipeline.set_muted, bool(muted))
+            else:
+                _voice_ui_cache["muted"] = bool(muted)
+                main_app_ui.notify_event("ai:voice")
+
+        def trigger_push_to_talk(self) -> dict:
+            async def _go():
+                try:
+                    pipe = _build_pc_voice_pipeline(require_wake_model=False)
+                    if pipe.state == "capturing":
+                        pipe.flush_capture()
+                    else:
+                        await pipe.start_push_to_talk()
+                    return {"ok": True}
+                except Exception as exc:
+                    _voice_ui_cache.update({"state": "error", "detail": str(exc)})
+                    main_app_ui.notify_event("ai:voice")
+                    return {"ok": False, "error": str(exc)}
+
+            fut = asyncio.run_coroutine_threadsafe(_go(), loop)
+            return fut.result(timeout=5.0)
+
+        def toggle_voice_from_tray(self) -> None:
+            cur = bool(self.get_voice_state().get("listening", False))
+            res = self.set_voice_listening(not cur)
+            if isinstance(res, dict) and res.get("error"):
+                _show_desktop_notification("Assistant Voice", str(res["error"]), category="errors")
+
         def restart_agent(self):
             _request_restart()
 
@@ -1998,7 +2229,11 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         on_toggle_ai=app_controller.toggle_assistant_from_tray,
         get_ai_state=hub.master_switch_state,
         on_stop_ai=app_controller.stop_assistant,
+        on_toggle_voice=app_controller.toggle_voice_from_tray,
+        get_voice_state=app_controller.get_voice_state,
+        on_push_to_talk=app_controller.trigger_push_to_talk,
     )
+    _start_voice_hotkey(hub.config.assistant.hotkey, lambda: app_controller.trigger_push_to_talk())
     activity.record("agent_start", f"Agent started on port {PORT} ({'wss' if TLS_ENABLED else 'ws'})")
     await asyncio.to_thread(ensure_shell_send_menu)
     ipc_key = secrets.token_hex(24)
@@ -2025,6 +2260,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
 
     async with websockets.serve(handle_client, HOST, PORT, max_size=MAX_MESSAGE_BYTES, compression=None, ssl=ssl_ctx):
         await stop.wait()
+    await _stop_voice_runtime()
     await hub.stop()
     pc_monitor.set_keep_awake(False)
     relay_task.cancel()

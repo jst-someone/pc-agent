@@ -62,9 +62,21 @@ class VoicePipeline:
         self.listening: bool = False
         self.muted: bool = False
         self.state: str = "idle"
+        self.detail: str = ""
+        self._single_ptt_mode: bool = False
+
+    def state_snapshot(self) -> dict[str, Any]:
+        return {
+            "listening": self.listening,
+            "muted": self.muted,
+            "state": self.state,
+            "detail": self.detail,
+            "wake_phrase": self.wake_phrase,
+        }
 
     def _set_state(self, state: str, detail: str = "") -> None:
         self.state = state
+        self.detail = detail
         if self.on_state_change is not None:
             try:
                 self.on_state_change(state, detail)
@@ -74,12 +86,35 @@ class VoicePipeline:
     async def start(self) -> None:
         if self.listening:
             return
+        self._single_ptt_mode = False
         self._loop = asyncio.get_running_loop()
         self._worker_task = asyncio.create_task(self._process_loop())
-        self.wake.start(lambda _score: None)
-        self.audio.start(self._on_audio_chunk)
+        try:
+            self.wake.start(lambda _score: None)
+            self.audio.start(self._on_audio_chunk)
+        except Exception:
+            await self.stop()
+            raise
         self.listening = True
         self._set_state("listening", "Wake word active")
+
+    async def start_push_to_talk(self) -> None:
+        """Starts audio capture for a one-shot push-to-talk turn (stops audio after clip completes)."""
+        self.tts.stop()
+        if self.listening:
+            self.trigger_push_to_talk()
+            return
+        self._single_ptt_mode = True
+        self._loop = asyncio.get_running_loop()
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self._process_loop())
+        self.listening = True
+        try:
+            self.audio.start(self._on_audio_chunk)
+        except Exception:
+            await self.stop()
+            raise
+        self.trigger_push_to_talk()
 
     async def stop(self) -> None:
         self.listening = False
@@ -229,7 +264,10 @@ class VoicePipeline:
         if self.on_transcript is not None:
             await self.on_transcript(clean_text, origin, res.language or "en")
 
-        if self.listening and not self.muted:
+        if self._single_ptt_mode:
+            self._single_ptt_mode = False
+            await self.stop()
+        elif self.listening and not self.muted:
             self._set_state("listening", "Wake word active")
 
     def handle_say(self, text: str, *, speak: bool, lang: str = "auto") -> None:

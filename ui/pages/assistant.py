@@ -1,4 +1,4 @@
-"""Assistant page (Phase 1: text-only prompt runner, master switch + timer, confirmations, doctor, audit)."""
+"""Assistant page (prompt runner, voice wake/PTT, master switch + timer, confirmations, doctor, audit)."""
 from __future__ import annotations
 
 import threading
@@ -70,6 +70,18 @@ class AssistantPage:
 
         self.budget_lbl = tk.Label(sw_btns, text="Budget: 0 / 500", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8))
         self.budget_lbl.pack(side="right")
+
+        voice_row = tk.Frame(sw_card, bg=p.CARD)
+        voice_row.pack(fill="x", pady=(8, 0))
+        tk.Label(voice_row, text="Voice:", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
+        self.voice_pill = StatusBadge(voice_row, "Voice: Off", tone="neutral")
+        self.voice_pill.pack(side="left", padx=(6, 10))
+        self.wake_btn = SecondaryButton(voice_row, "Wake: Off", self._toggle_voice, padx=10, pady=4, size=8)
+        self.wake_btn.pack(side="left", padx=(0, 6))
+        self.mute_btn = SecondaryButton(voice_row, "Mute", self._toggle_mute, padx=10, pady=4, size=8)
+        self.mute_btn.pack(side="left", padx=(0, 6))
+        self.ptt_btn = PrimaryButton(voice_row, "Mic · Talk Now", self._trigger_ptt, padx=12, pady=4, size=8)
+        self.ptt_btn.pack(side="right")
 
         # 2. Text Prompt Runner
         run_card = ModernCard(self.body, bg=p.CARD, padx=14, pady=12)
@@ -214,6 +226,37 @@ class AssistantPage:
         if hasattr(self.ctrl, "stop_assistant"):
             self.ctrl.stop_assistant()
         self.on_toast("Stop signal sent to assistant", "warn")
+        self.parent.after(120, self.refresh)
+
+    def _toggle_voice(self) -> None:
+        if not hasattr(self.ctrl, "set_voice_listening"):
+            self.on_toast("Voice control unavailable in preview mode", "warn")
+            return
+        cur = self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}
+        target = not bool((cur or {}).get("listening", False))
+        res = self.ctrl.set_voice_listening(target)
+        if isinstance(res, dict) and res.get("error"):
+            self.on_toast(str(res["error"]), "warn")
+        else:
+            self.on_toast(f"Voice wake {'listening' if target else 'stopped'}", "good" if target else "muted")
+        self.parent.after(120, self.refresh)
+
+    def _toggle_mute(self) -> None:
+        if not hasattr(self.ctrl, "set_voice_muted"):
+            return
+        cur = self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}
+        target = not bool((cur or {}).get("muted", False))
+        self.ctrl.set_voice_muted(target)
+        self.on_toast("Microphone muted" if target else "Microphone unmuted", "muted" if target else "good")
+        self.parent.after(100, self.refresh)
+
+    def _trigger_ptt(self) -> None:
+        if not hasattr(self.ctrl, "trigger_push_to_talk"):
+            self.on_toast("Push-to-talk unavailable in preview mode", "warn")
+            return
+        res = self.ctrl.trigger_push_to_talk()
+        if isinstance(res, dict) and res.get("error"):
+            self.on_toast(str(res["error"]), "warn")
         self.parent.after(120, self.refresh)
 
     def _submit_prompt(self) -> None:
@@ -366,6 +409,26 @@ class AssistantPage:
         cap = int(budget.get("daily_request_budget", 500) or 500)
         toks = int(budget.get("total_tokens", 0) or 0)
         self.budget_lbl.configure(text=f"Budget: {reqs} / {cap} reqs · {toks} tok")
+
+        vst = snap.get("voice") or (self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}) or {}
+        v_listening = bool(vst.get("listening", False))
+        v_muted = bool(vst.get("muted", False))
+        v_state = str(vst.get("state") or "idle")
+        if v_muted:
+            self.voice_pill.set_status("Muted", "warn")
+        elif v_state in ("listening", "capturing", "thinking", "speaking"):
+            tone = "info" if v_state in ("capturing", "thinking", "speaking") else "good"
+            self.voice_pill.set_status(v_state.title(), tone)
+        elif v_state == "error":
+            self.voice_pill.set_status("Mic Error", "bad")
+        else:
+            self.voice_pill.set_status("Voice: Off", "neutral")
+        try:
+            self.wake_btn.set_text("Wake: On" if v_listening else "Wake: Off")
+            self.mute_btn.set_text("Unmute" if v_muted else "Mute")
+            self.ptt_btn.set_text("Send Clip" if v_state == "capturing" else "Mic · Talk Now")
+        except Exception:
+            pass
 
         targets = list(snap.get("targets") or ["pc"])
         self.target_combo.configure(values=tuple(targets))

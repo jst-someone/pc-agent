@@ -168,6 +168,10 @@ class FileReceiver:
         self._final = None
         self._remaining = 0
 
+    @property
+    def is_active(self) -> bool:
+        return self._handle is not None
+
     def start(self, meta: dict) -> dict:
         self.abort()
         try:
