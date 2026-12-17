@@ -39,10 +39,12 @@ from files import (
 )
 from assistant.config import load_config as load_assistant_config
 from assistant.doctor import run_doctor as run_assistant_doctor_async
+from assistant.android_adb import AdbPhoneNode
 from assistant.hub import AssistantHub, ClientSession
 from assistant.nodes import ActionResult, BaseNode, NodeScreen, NodeState, ObserveResult
 from assistant.pc import Win32KillSwitchMonitor, WindowsPCNode
-from assistant.protocol import KIND_AUDIO_IN, ProtocolError, is_assistant_message_type, make_envelope
+from assistant.phone_node import RemotePhoneNode
+from assistant.protocol import KIND_AUDIO_IN, KIND_SCREEN_FRAME, ProtocolError, is_assistant_message_type, make_envelope
 from assistant.tools import (
     LegacyContext,
     build_default_tool_registry,
@@ -725,42 +727,25 @@ class _LocalPCNode(WindowsPCNode):
         self.screen = NodeScreen(width=max(1, capture.width), height=max(1, capture.height), scale=1.0)
 
 
-class _RemotePhoneNode(BaseNode):
-    """Connected Android phone node placeholder (Phase 4 adds Accessibility/ADB gestures)."""
+class _RemotePhoneNode(RemotePhoneNode):
+    """Connected Android phone proxy node with optional ADB pixel fallback."""
 
-    def __init__(self, device_id: str) -> None:
-        self.device_id = device_id
-        self.platform = "android"
-        self.capabilities = ()
-        self.screen = NodeScreen(width=1080, height=2400, scale=1.0)
-        self.secure_ok = True
-        self.online = True
+    def __init__(self, device_id: str, send_json_fn=None, adb_fallback_node=None) -> None:
+        super().__init__(device_id, send_json_fn=send_json_fn, adb_fallback_node=adb_fallback_node)
 
-    async def observe(self, *, want: str = "both", scope: str = "full", app: str | None = None) -> ObserveResult:
-        return ObserveResult(seq=0, frame_jpeg=None, elements=[], state=NodeState(), secure_ok=True, scope=scope)
 
-    async def act(
-        self,
-        *,
-        cmd_id: str,
-        line: str,
-        mode: str = "dry-run",
-        element: dict | None = None,
-        expect_frame_seq: int | None = None,
-    ) -> ActionResult:
-        return ActionResult(
-            cmd_id=cmd_id,
-            ok=False,
-            observed_via="noop",
-            error="phone_gui_not_enabled",
-            detail="Phone GUI tier execution is implemented in Phase 4; use phone tools.",
-        )
-
-    async def get_state(self) -> NodeState:
-        return NodeState(foreground_app="", held=[], locked=False)
-
-    async def stop(self, *, scope: str = "escape") -> list[str]:
-        return []
+async def _dispatch_android_tool(tool_name: str, args: dict) -> dict:
+    hub = assistant_hub
+    if hub is None:
+        return {"ok": False, "error": "phone_disconnected", "message": "Assistant hub unavailable"}
+    phone_node = None
+    for n in hub.nodes.list_nodes():
+        if n.platform == "android" and hasattr(n, "dispatch_tool"):
+            phone_node = n
+            break
+    if phone_node is None:
+        return {"ok": False, "error": "phone_disconnected", "message": "Phone is not connected."}
+    return await phone_node.dispatch_tool(tool_name, args)
 
 
 assistant_hub: AssistantHub | None = None
@@ -828,6 +813,7 @@ def get_or_create_assistant_hub(provider_override=None) -> AssistantHub:
         pairing=pairing,
         tool_env=_agent_cmd_env,
         phone_link=phone_link_hub,
+        android_dispatcher=_dispatch_android_tool,
     )
     pc_id = pairing.pc_id or "pc-local"
     hub.register_node(_LocalPCNode(pc_id), aliases=("pc", "laptop", pc_id))
@@ -1203,7 +1189,13 @@ async def handle_client(ws, is_relay: bool = False):
             last_rx[0] = time.monotonic()
             if isinstance(message, (bytes, bytearray)):
                 raw_bytes = bytes(message)
-                if authed and not receiver.is_active and len(raw_bytes) >= 13 and raw_bytes[0] == KIND_AUDIO_IN:
+                if authed and not receiver.is_active and len(raw_bytes) >= 13 and raw_bytes[0] in (KIND_AUDIO_IN, KIND_SCREEN_FRAME):
+                    if raw_bytes[0] == KIND_SCREEN_FRAME:
+                        try:
+                            get_or_create_assistant_hub().append_screen_frame(device_id or "phone", raw_bytes)
+                        except ProtocolError:
+                            pass
+                        continue
                     if not pairing.get_device_permissions(device_id).get("ai_control", False):
                         continue
                     hub = get_or_create_assistant_hub()
@@ -1332,7 +1324,25 @@ async def handle_client(ws, is_relay: bool = False):
                         activity.record("session_start", f"Device connected from {remote_ip} ({'Relay' if is_relay else 'LAN'})", device_id)
                         phone_link_hub.on_connect(device_id)
                         hub = get_or_create_assistant_hub()
-                        hub.register_node(_RemotePhoneNode(device_id), aliases=("phone",))
+
+                        async def _ws_send_node(env_dict: dict, sock=ws) -> None:
+                            await sock.send(json.dumps(env_dict))
+
+                        adb_fb = None
+                        try:
+                            from adb_bridge import AdbMobileBridge
+
+                            _ab = AdbMobileBridge()
+                            if _ab.available() and _ab.list_devices():
+                                adb_fb = AdbPhoneNode(f"adb-{device_id}", bridge=_ab)
+                        except Exception:
+                            adb_fb = None
+
+                        hub.register_node(
+                            _RemotePhoneNode(device_id, send_json_fn=_ws_send_node, adb_fallback_node=adb_fb),
+                            aliases=("phone",),
+                        )
+
                         if tray:
                             tray.set_connected(True, dev_name)
                             if is_relay:
@@ -1393,6 +1403,13 @@ async def handle_client(ws, is_relay: bool = False):
                     download_task.cancel()
                 activity.record("file_download", f"Download {data.get('path', '')}", device_id or "")
                 download_task = asyncio.create_task(_stream_file_download(ws, data.get("path", ""), int(data.get("offset", 0) or 0)))
+                continue
+
+            if msg_type == "ai_android_tool_result":
+                hub = get_or_create_assistant_hub()
+                pnode = hub.nodes.get(device_id or "phone")
+                if pnode is not None and hasattr(pnode, "on_tool_result"):
+                    pnode.on_tool_result(data)
                 continue
 
             if is_assistant_message_type(msg_type):

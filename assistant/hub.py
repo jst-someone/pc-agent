@@ -19,6 +19,7 @@ from assistant.instant import extract_target_override, is_stop_phrase, strip_wak
 from assistant.nodes import BaseNode, NodeRegistry
 from assistant.protocol import (
     KIND_AUDIO_IN,
+    KIND_SCREEN_FRAME,
     MAX_AUDIO_IN_BYTES,
     ProtocolError,
     ReplayGuard,
@@ -535,6 +536,17 @@ class AssistantHub:
         buf.extend(frame.payload)
         return True
 
+    def append_screen_frame(self, device_id: str, raw_frame: bytes) -> bool:
+        """Routes incoming binary KIND_SCREEN_FRAME JPEG frames to the connected Phone Node."""
+        frame = decode_binary_frame(raw_frame)
+        if frame.kind != KIND_SCREEN_FRAME:
+            return False
+        node = self.nodes.get(device_id)
+        if node is not None and hasattr(node, "on_screen_frame"):
+            node.on_screen_frame(frame.ts, frame.seq, frame.payload)
+            return True
+        return False
+
     @staticmethod
     def _wake_rank(score: float, is_remote: bool) -> tuple[float, int]:
         # Higher score wins; exact tie breaks in favor of local PC (not is_remote -> 1 > 0)
@@ -764,6 +776,28 @@ class AssistantHub:
 
         if msg_type == "ai.task.start":
             return await self._handle_task_start(active_sess, data)
+
+        # Phone -> Hub node protocol events (Phase 4)
+        node = self.nodes.get(active_sess.device_id) or self._first_node_of_platform("android")
+        if node is not None:
+            if msg_type == "node.hello" and hasattr(node, "on_node_hello"):
+                node.on_node_hello(data)
+                return None
+            if msg_type == "node.elements" and hasattr(node, "on_node_elements"):
+                node.on_node_elements(data)
+                return None
+            if msg_type == "node.frame.meta" and hasattr(node, "on_node_frame_meta"):
+                node.on_node_frame_meta(data)
+                return None
+            if msg_type == "node.result" and hasattr(node, "on_node_result"):
+                node.on_node_result(data)
+                return None
+            if msg_type == "node.state" and hasattr(node, "on_node_state"):
+                node.on_node_state(data)
+                return None
+            if msg_type == "node.nack" and hasattr(node, "on_node_nack"):
+                node.on_node_nack(data)
+                return None
 
         return None
 

@@ -1045,16 +1045,61 @@ async def _tool_sms_thread(ctx: ToolContext, args: dict[str, Any]) -> ToolResult
     )
 
 
+def resolve_phone_contact(link: Any, raw_target: str) -> tuple[str, str]:
+    """Resolves a friendly contact name like 'Mom' against cached SMS threads/calls/contacts.
+
+    Returns `(resolved_number, display_label)`. If `raw_target` already looks like a phone
+    number, returns `(raw_target, raw_target)`.
+    """
+    raw = (raw_target or "").strip()
+    if not raw:
+        return "", ""
+    # Phone number or short code
+    if any(ch.isdigit() for ch in raw) and all(ch.isdigit() or ch in "+- ()*#" for ch in raw):
+        return raw, raw
+    q = raw.lower()
+    candidates: list[tuple[str, str]] = []
+    for t in getattr(link, "threads", ()) or ():
+        if isinstance(t, dict) and t.get("address"):
+            candidates.append((str(t["address"]), str(t.get("name") or "")))
+    for c in getattr(link, "calls", ()) or ():
+        if isinstance(c, dict) and c.get("number"):
+            candidates.append((str(c["number"]), str(c.get("name") or "")))
+    for ct in getattr(link, "contacts", ()) or ():
+        if isinstance(ct, dict) and ct.get("number"):
+            candidates.append((str(ct["number"]), str(ct.get("name") or "")))
+
+    for addr, name in candidates:
+        if name.strip().lower() == q:
+            return addr, f"{name.strip()} ({addr})"
+    for addr, name in candidates:
+        if q and q in name.strip().lower():
+            return addr, f"{name.strip()} ({addr})"
+    return raw, raw
+
+
 async def _tool_sms_send(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     link = _require_link(ctx)
-    ok = link.send_sms(args["to"], args["body"])
-    return ToolResult(ok=ok, data={"to": args["to"]}, message="SMS queued to phone" if ok else "Could not send SMS", error="" if ok else "sms_send_failed")
+    resolved_to, label = resolve_phone_contact(link, args["to"])
+    ok = link.send_sms(resolved_to, args["body"])
+    return ToolResult(
+        ok=ok,
+        data={"to": resolved_to, "recipient_label": label},
+        message=f"SMS queued to {label}" if ok else "Could not send SMS",
+        error="" if ok else "sms_send_failed",
+    )
 
 
 async def _tool_call_dial(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     link = _require_link(ctx)
-    ok = link.call_action("dial", args["number"])
-    return ToolResult(ok=ok, data={"number": args["number"]}, message="Dial sent to phone" if ok else "Could not dial", error="" if ok else "call_dial_failed")
+    resolved_num, label = resolve_phone_contact(link, args["number"])
+    ok = link.call_action("dial", resolved_num)
+    return ToolResult(
+        ok=ok,
+        data={"number": resolved_num, "recipient_label": label},
+        message=f"Dial sent for {label}" if ok else "Could not dial",
+        error="" if ok else "call_dial_failed",
+    )
 
 
 async def _tool_call_action(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:

@@ -121,6 +121,9 @@ class BaseNode(ABC):
         if self.adb_fallback:
             summary["adb_fallback"] = True
         return summary
+        if self.adb_fallback:
+            summary["adb_fallback"] = True
+        return summary
 
 
 class FakeNode(BaseNode):

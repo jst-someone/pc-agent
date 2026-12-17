@@ -366,6 +366,18 @@ class AssistantBrain:
                 "message": f"Tool '{name}' is not allowed on {tool_ctx.node_type} or permission '{spec.permission}' is off.",
             }, abort_now, ("gate_denied_limit" if abort_now else "")
 
+        # Resolve friendly phone contact names (Scenario 8: 'Text Mom ...') before confirmation & tool call
+        args = dict(args)
+        if name in ("sms_send", "call_dial") and tool_ctx.phone_link is not None:
+            from assistant.tools import resolve_phone_contact
+
+            key = "to" if name == "sms_send" else "number"
+            raw_val = str(args.get(key) or "")
+            resolved, label = resolve_phone_contact(tool_ctx.phone_link, raw_val)
+            if resolved and resolved != raw_val:
+                args[key] = resolved
+                args["_display_recipient"] = label
+
         # Gate evaluation before execution
         node_state = await node.get_state()
         verdict = await self.gate.evaluate_tool(
@@ -431,6 +443,7 @@ class AssistantBrain:
                     "message": f"User denied confirmation: {summary}",
                 }, True, "confirm_denied"
 
+        args.pop("_display_recipient", None)
         res: ToolResult = await self.tools.invoke(name, args, tool_ctx)
         self.audit.log(
             "tool_call",

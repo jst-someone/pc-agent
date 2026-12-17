@@ -586,7 +586,7 @@ class SafetyGate:
             )
 
         if spec.name == "sms_send":
-            to = str(args.get("to", ""))
+            to = str(args.get("_display_recipient") or args.get("to", ""))
             body = str(args.get("body", ""))
             return GateVerdict(
                 "confirm",
