@@ -806,6 +806,25 @@ def get_or_create_assistant_hub(provider_override=None) -> AssistantHub:
     if assistant_hub is not None:
         return assistant_hub
     cfg = load_assistant_config()
+    def _synthesize_voice_out(text: str, lang: str = "auto") -> bytes | None:
+        pipe = _voice_pipeline
+        tts_obj = pipe.tts if pipe is not None else None
+        if tts_obj is None:
+            try:
+                from assistant.voice import create_default_tts
+                tts_obj = create_default_tts(cfg.assistant)
+                if not hasattr(hub, "_shared_tts"):
+                    hub._shared_tts = tts_obj
+                else:
+                    tts_obj = hub._shared_tts
+            except Exception:
+                return None
+        synth = getattr(tts_obj, "synthesize_pcm16", None)
+        if synth is None:
+            return None
+        res = synth(text, lang=lang)
+        return res[1] if res else None
+
     hub = AssistantHub(
         config=cfg,
         provider=provider_override,
@@ -814,6 +833,7 @@ def get_or_create_assistant_hub(provider_override=None) -> AssistantHub:
         tool_env=_agent_cmd_env,
         phone_link=phone_link_hub,
         android_dispatcher=_dispatch_android_tool,
+        voice_out_synthesizer=_synthesize_voice_out,
     )
     pc_id = pairing.pc_id or "pc-local"
     hub.register_node(_LocalPCNode(pc_id), aliases=("pc", "laptop", pc_id))
@@ -848,11 +868,11 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
     if _voice_pipeline is not None:
         return _voice_pipeline
     from assistant.voice import (
-        LocalWindowsTTS,
         OpenWakeWordEngine,
         SoundDeviceSource,
         VoicePipeline,
         WakeEngine,
+        create_default_tts,
     )
 
     hub = get_or_create_assistant_hub()
@@ -905,11 +925,16 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
             tray.update_menu()
         main_app_ui.notify_event("ai:voice")
 
+    tts_eng = getattr(hub, "_shared_tts", None) or create_default_tts(cfg)
+    hub._shared_tts = tts_eng
+    if hasattr(tts_eng, "warmup"):
+        tts_eng.warmup()
+
     _voice_pipeline = VoicePipeline(
         audio_source=SoundDeviceSource(),
         wake_engine=wake_eng,
         provider=hub.provider,
-        tts=LocalWindowsTTS(),
+        tts=tts_eng,
         wake_phrase=cfg.wake_phrase,
         language_hint=cfg.language,
         speak_replies=cfg.speak_replies,
@@ -975,6 +1000,12 @@ async def _stop_voice_runtime() -> None:
             pass
         _voice_hotkey = None
     if _voice_pipeline is not None:
+        try:
+            tts_obj = getattr(_voice_pipeline, "tts", None)
+            if tts_obj is not None and hasattr(tts_obj, "close"):
+                tts_obj.close()
+        except Exception:
+            pass
         try:
             await _voice_pipeline.stop()
         except Exception:
@@ -1418,12 +1449,17 @@ async def handle_client(ws, is_relay: bool = False):
                 async def _ws_send_ai(env_dict: dict, sock=ws) -> None:
                     await sock.send(json.dumps(env_dict))
 
+                async def _ws_send_ai_binary(raw_bytes: bytes, sock=ws) -> None:
+                    await sock.send(raw_bytes)
+
                 req_sid = str(data.get("session") or "")
                 target_sess = hub._sessions.get(req_sid) if req_sid else ws_ai_session
                 if target_sess is None and device_id:
                     existing_sids = hub._device_session_ids.get(device_id)
                     if existing_sids:
                         target_sess = hub._sessions.get(next(iter(existing_sids)))
+                if target_sess is not None and getattr(target_sess, "send_binary_fn", None) is None:
+                    target_sess.send_binary_fn = _ws_send_ai_binary
                 resp_env = await hub.handle_envelope(
                     data,
                     session=target_sess,
@@ -1433,6 +1469,8 @@ async def handle_client(ws, is_relay: bool = False):
                 )
                 if resp_env and resp_env.get("type") == "ai.session.created":
                     ws_ai_session = hub._sessions.get(resp_env["data"]["session"])
+                    if ws_ai_session is not None:
+                        ws_ai_session.send_binary_fn = _ws_send_ai_binary
                 elif ws_ai_session is None and device_id:
                     sids = hub._device_session_ids.get(device_id)
                     if sids:

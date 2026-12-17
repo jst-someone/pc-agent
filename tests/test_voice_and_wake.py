@@ -395,6 +395,62 @@ class VoicePipelineAndWakeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await hub.stop()
 
+    async def test_kokoro_tts_selection_and_remote_voice_out_stream(self) -> None:
+        from assistant.config import AssistantSettings
+        from assistant.protocol import KIND_VOICE_OUT, decode_binary_frame
+        from assistant.voice.tts import KokoroTTS, create_default_tts, discover_kokoro_python, pick_kokoro_voice_and_lang
+
+        self.assertEqual(pick_kokoro_voice_and_lang("Battery is 80%", lang="en"), ("a", "af_heart"))
+        self.assertEqual(pick_kokoro_voice_and_lang("नमस्ते", lang="auto"), ("h", "hf_alpha"))
+        self.assertEqual(pick_kokoro_voice_and_lang("Alarm set", lang="hi-IN", hindi_voice="hm_omega"), ("h", "hm_omega"))
+
+        s_sapi = AssistantSettings(tts_engine="sapi")
+        self.assertNotIsInstance(create_default_tts(s_sapi), KokoroTTS)
+
+        found_py = discover_kokoro_python()
+        if found_py:
+            self.assertIsInstance(create_default_tts(AssistantSettings(tts_engine="kokoro")), KokoroTTS)
+
+        # Verify KIND_VOICE_OUT streaming on remote session suppresses duplicate local Android TTS
+        json_out: list[dict] = []
+        bin_out: list[bytes] = []
+
+        async def _send_j(d: dict) -> None:
+            json_out.append(d)
+
+        async def _send_b(raw: bytes) -> None:
+            bin_out.append(raw)
+
+        hub = AssistantHub(
+            config=AssistantConfig(),
+            nodes=self.hub.nodes,
+            provider=self.provider,
+            pairing=self.pm,
+            tool_env=self.env,
+            voice_out_synthesizer=lambda txt, lng: b"\x11\x22\x33\x44" * 20,
+        )
+        hub.set_master_switch(True, 15)
+        await hub.start()
+        sess, _ = await hub.create_session(
+            client="phone_app",
+            device_id=self.phone_id,
+            platform="android",
+            mode="dry-run",
+            is_remote=True,
+            send_fn=_send_j,
+        )
+        sess.send_binary_fn = _send_b
+        r = await hub.start_task_and_wait(sess, text="What is my laptop battery?", origin="voice", target="pc-local")
+        self.assertEqual(r["data"]["state"], "done")
+        self.assertEqual(len(bin_out), 1)
+        bf = decode_binary_frame(bin_out[0])
+        self.assertEqual(bf.kind, KIND_VOICE_OUT)
+        self.assertEqual(bf.payload, b"\x11\x22\x33\x44" * 20)
+        say_msgs = [m for m in json_out if m.get("type") == "ai.say"]
+        self.assertTrue(say_msgs)
+        self.assertFalse(say_msgs[-1]["data"]["speak"])
+        await hub.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

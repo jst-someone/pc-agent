@@ -21,6 +21,7 @@ KEYRING_USERNAME = "gemini_api_key"
 
 VALID_LANGUAGES = {"auto", "en", "hi", "hinglish"}
 VALID_SPEAK_REPLIES = {"off", "voice_only", "always"}
+VALID_TTS_ENGINES = {"kokoro", "sapi", "auto"}
 VALID_MODES = {"dry-run", "background", "drive", "guide"}
 VALID_SCOPES = {"private", "full"}
 FORBIDDEN_SECRET_KEYS = {"api_key", "gemini_api_key", "secret", "token", "password"}
@@ -41,6 +42,11 @@ class AssistantSettings:
     wake_sensitivity: float = 0.5
     hotkey: str = "ctrl+alt+space"
     speak_replies: str = "voice_only"
+    tts_engine: str = "kokoro"
+    tts_voice: str = "af_heart"
+    tts_hindi_voice: str = "hf_alpha"
+    tts_speed: float = 1.0
+    tts_python: str = ""
     default_mode: str = "dry-run"
     confirm_countdown_s: int = 30
     allow_terminal_tool: bool = False
@@ -163,6 +169,9 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
     speak = str(a_raw.get("speak_replies", "voice_only")).strip().lower()
     if speak not in VALID_SPEAK_REPLIES:
         speak = "voice_only"
+    tts_engine = str(a_raw.get("tts_engine", "kokoro")).strip().lower()
+    if tts_engine not in VALID_TTS_ENGINES:
+        tts_engine = "kokoro"
     mode = str(a_raw.get("default_mode", "dry-run")).strip().lower()
     if mode not in VALID_MODES:
         mode = "dry-run"
@@ -178,6 +187,11 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         wake_sensitivity=_clamp_float(a_raw.get("wake_sensitivity", 0.5), 0.5, 0.05, 0.99),
         hotkey=str(a_raw.get("hotkey", "ctrl+alt+space")).strip() or "ctrl+alt+space",
         speak_replies=speak,
+        tts_engine=tts_engine,
+        tts_voice=str(a_raw.get("tts_voice", "af_heart")).strip() or "af_heart",
+        tts_hindi_voice=str(a_raw.get("tts_hindi_voice", "hf_alpha")).strip() or "hf_alpha",
+        tts_speed=_clamp_float(a_raw.get("tts_speed", 1.0), 1.0, 0.5, 2.0),
+        tts_python=str(a_raw.get("tts_python", "")).strip(),
         default_mode=mode,
         confirm_countdown_s=_clamp_int(a_raw.get("confirm_countdown_s", 30), 30, 5, 300),
         allow_terminal_tool=bool(a_raw.get("allow_terminal_tool", False)),

@@ -13,7 +13,16 @@ from assistant.voice.audio import (
 )
 from assistant.voice.hotkey import FakeHotkeyListener, GlobalHotkeyListener, parse_hotkey
 from assistant.voice.pipeline import VoicePipeline
-from assistant.voice.tts import FakeTTS, LocalWindowsTTS, SpeechSynthesizer, sanitize_for_speech
+from assistant.voice.tts import (
+    FakeTTS,
+    KokoroTTS,
+    LocalWindowsTTS,
+    SpeechSynthesizer,
+    create_default_tts,
+    discover_kokoro_python,
+    pick_kokoro_voice_and_lang,
+    sanitize_for_speech,
+)
 from assistant.voice.vad import UtteranceAccumulator, VadDetector
 from assistant.voice.wake import FakeWakeEngine, OpenWakeWordEngine, WakeEngine, play_wake_chime
 
@@ -26,6 +35,7 @@ __all__ = [
     "FakeTTS",
     "FakeWakeEngine",
     "GlobalHotkeyListener",
+    "KokoroTTS",
     "LocalWindowsTTS",
     "OpenWakeWordEngine",
     "RingAudioBuffer",
@@ -35,7 +45,10 @@ __all__ = [
     "VadDetector",
     "VoicePipeline",
     "WakeEngine",
+    "create_default_tts",
+    "discover_kokoro_python",
     "parse_hotkey",
+    "pick_kokoro_voice_and_lang",
     "play_wake_chime",
     "sanitize_for_speech",
 ]

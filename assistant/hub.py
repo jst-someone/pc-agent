@@ -21,10 +21,12 @@ from assistant.nodes import BaseNode, NodeRegistry
 from assistant.protocol import (
     KIND_AUDIO_IN,
     KIND_SCREEN_FRAME,
+    KIND_VOICE_OUT,
     MAX_AUDIO_IN_BYTES,
     ProtocolError,
     ReplayGuard,
     decode_binary_frame,
+    encode_binary_frame,
     make_envelope,
     validate_envelope,
 )
@@ -47,6 +49,7 @@ class ClientSession:
     scope_app: str | None = None
     is_remote: bool = False
     send_fn: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    send_binary_fn: Callable[[bytes], Awaitable[None]] | None = None
 
     @property
     def has_ui(self) -> bool:
@@ -99,6 +102,7 @@ class AssistantHub:
         android_dispatcher: Any = None,
         clock: Callable[[], float] | None = None,
         risky_voice_delay_s: float = 1.5,
+        voice_out_synthesizer: Callable[[str, str], bytes | None] | None = None,
     ) -> None:
         self.config = config or load_config()
         self.nodes = nodes or NodeRegistry(aliases=self.config.devices)
@@ -109,6 +113,7 @@ class AssistantHub:
         self.android_dispatcher = android_dispatcher
         self._clock = clock or time.time
         self.risky_voice_delay_s = max(0.0, float(risky_voice_delay_s))
+        self.voice_out_synthesizer = voice_out_synthesizer
 
         api_key = load_api_key(self.config)
         self.audit = audit or AuditLogger(
@@ -962,17 +967,38 @@ class AssistantHub:
             await self._safe_send(sess, env)
             self._notify_ui_listeners("task_updated", env["data"])
 
+        said_last: list[str] = [""]
+
         async def _on_say(say_txt: str) -> None:
+            said_last[0] = say_txt
             speak_pref = self.config.assistant.speak_replies
             speak = False
             if speak_pref == "always":
                 speak = True
             elif speak_pref == "voice_only":
                 speak = origin in ("voice", "wake")
+
+            streamed_voice_out = False
+            if (
+                speak
+                and sess.is_remote
+                and sess.send_binary_fn is not None
+                and self.voice_out_synthesizer is not None
+                and say_txt.strip()
+            ):
+                try:
+                    pcm = await asyncio.to_thread(self.voice_out_synthesizer, say_txt, lang or "auto")
+                    if pcm:
+                        frame = encode_binary_frame(KIND_VOICE_OUT, float(self._clock()), 0, pcm)
+                        await sess.send_binary_fn(frame)
+                        streamed_voice_out = True
+                except Exception:
+                    streamed_voice_out = False
+
             env = make_envelope(
                 "ai.say",
                 f"sy-{uuid.uuid4().hex[:10]}",
-                {"text": say_txt[:3900], "speak": speak, "lang": lang or "auto"},
+                {"text": say_txt[:3900], "speak": bool(speak and not streamed_voice_out), "lang": lang or "auto"},
                 session=sess.session_id,
                 ts=float(self._clock()),
             )
@@ -1003,6 +1029,10 @@ class AssistantHub:
                     request_confirm=lambda s, r, nid: self._request_confirmation(sess, tid, s, r, nid),
                 )
                 done_ts = float(self._clock())
+                speak_pref = self.config.assistant.speak_replies
+                should_speak_done = (speak_pref == "always") or (speak_pref == "voice_only" and origin in ("voice", "wake"))
+                if should_speak_done and outcome.state == "done" and outcome.summary and outcome.summary != said_last[0]:
+                    await _on_say(outcome.summary)
                 sample = LatencySample(
                     task_id=tid,
                     tier=outcome.tier_used or "tier2",

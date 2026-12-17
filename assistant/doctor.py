@@ -220,6 +220,19 @@ async def run_doctor(
             "" if adb_found else "Install Android SDK platform-tools if using ADB fallback node.",
         )
     )
+
+    from assistant.voice.tts import discover_kokoro_python
+
+    kokoro_py = discover_kokoro_python(cfg.assistant.tts_python)
+    report.checks.append(
+        DoctorCheck(
+            "tts_engine",
+            True,
+            f"Kokoro-82M ({cfg.assistant.tts_voice} / {cfg.assistant.tts_hindi_voice}) via {kokoro_py}"
+            if (cfg.assistant.tts_engine != "sapi" and kokoro_py)
+            else "Windows SAPI fallback (pyttsx3 / System.Speech)",
+        )
+    )
     return report
 
 
