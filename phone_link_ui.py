@@ -12,7 +12,8 @@ import threading
 import time
 from pathlib import Path
 
-from phone_link import hub
+from phone_link import hub, mask_otp_codes
+from ui.components import friendly_device_name
 import win_ui as ui
 
 log = logging.getLogger("phone_link_ui")
@@ -241,10 +242,10 @@ class PhoneLinkViews:
         tiles.pack(fill="x", pady=(0, 12))
         self._phone_tiles_frame = tiles
 
-        self.tile_ring = self._make_tile(tiles, 0, 0, "🔔  Ring My Phone", "Play loud alarm to find phone", self.toggle_ring, hover=False)
-        self.tile_dnd = self._make_tile(tiles, 0, 1, "🌙  Do Not Disturb", "Silence calls & notifications", self.toggle_dnd, hover=False)
-        self.tile_msgs = self._make_tile(tiles, 1, 0, "💬  Messages", "Read & reply to SMS on PC", lambda: self._switch_tab("messages"))
-        self.tile_photos = self._make_tile(tiles, 1, 1, "🖼️  Recent Photos", "Browse & save phone photos", lambda: self._switch_tab("photos"))
+        self.tile_ring = self._make_tile(tiles, 0, 0, "◎  Ring My Phone", "Play loud alarm to find phone", self.toggle_ring, hover=False)
+        self.tile_dnd = self._make_tile(tiles, 0, 1, "◐  Do Not Disturb", "Silence calls & notifications", self.toggle_dnd, hover=False)
+        self.tile_msgs = self._make_tile(tiles, 1, 0, "◈  Messages", "Read & reply to SMS on PC", lambda: self._switch_tab("messages"))
+        self.tile_photos = self._make_tile(tiles, 1, 1, "◫  Recent Photos", "Browse & save phone photos", lambda: self._switch_tab("photos"))
         self._phone_tile_cards = [self.tile_ring, self.tile_dnd, self.tile_msgs, self.tile_photos]
 
         feat_card = tk.Frame(center, bg=ui.CARD, padx=18, pady=14, highlightbackground=ui.BORDER, highlightthickness=1)
@@ -259,6 +260,7 @@ class PhoneLinkViews:
         grid_f.pack(fill="x")
         self._phone_feat_grid = grid_f
         for idx, (key, title) in enumerate((
+            ("status", "Status & Battery"),
             ("sms", "Messages"),
             ("send_sms", "Send SMS"),
             ("calls", "Call Log"),
@@ -350,12 +352,13 @@ class PhoneLinkViews:
             self.chip_ringer.configure(text="Sound: --")
             self.chip_dnd.configure(text="DND: --", fg=ui.FG)
             self._draw_battery_ring(None, False)
-            titles = {"sms": "Messages", "send_sms": "Send SMS", "calls": "Call Log", "call_control": "Answer / Dial", "photos": "Photos"}
+            titles = {"status": "Status & Battery", "sms": "Messages", "send_sms": "Send SMS", "calls": "Call Log", "call_control": "Answer / Dial", "photos": "Photos"}
             for key, lbl in self.feat_labels.items():
                 lbl.configure(text=f"○  {titles[key]}", fg=ui.MUTED)
             return
 
-        model = st.get("model") or "Android Phone"
+        raw_model = st.get("model") or "Android Phone"
+        friendly_who, model_sub = friendly_device_name(raw_model)
         android_v = st.get("android")
         b = st.get("battery", -1)
         charging = bool(st.get("charging"))
@@ -364,37 +367,38 @@ class PhoneLinkViews:
         dnd_on = bool(st.get("dnd"))
         finding = bool(st.get("finding"))
 
-        self.st_model.configure(text=model)
-        self.st_sub.configure(text=(f"Android {android_v} • Linked and active" if android_v else "Linked and active"))
-        self.chip_net.configure(text=f"📶 {net}")
-        self.chip_ringer.configure(text=f"🔔 {ringer}")
-        self.chip_dnd.configure(text=f"🌙 DND {'On' if dnd_on else 'Off'}", fg=ui.WARN if dnd_on else ui.FG)
+        self.st_model.configure(text=friendly_who)
+        sub_parts = [p for p in (model_sub, f"Android {android_v}" if android_v else "", "Linked and active") if p]
+        self.st_sub.configure(text=" • ".join(sub_parts))
+        self.chip_net.configure(text=f"◈ {net}")
+        self.chip_ringer.configure(text=f"◎ {ringer}")
+        self.chip_dnd.configure(text=f"◐ DND {'On' if dnd_on else 'Off'}", fg=ui.WARN if dnd_on else ui.FG)
         self._draw_battery_ring(b if isinstance(b, int) else None, charging)
 
         card, t_lbl, s_lbl = self.tile_ring
         if finding:
             card.configure(bg=ui.GOOD_BG)
-            t_lbl.configure(text="🔕  Stop Ringing", bg=ui.GOOD_BG, fg=ui.GOOD)
+            t_lbl.configure(text="◎  Stop Ringing", bg=ui.GOOD_BG, fg=ui.GOOD)
             s_lbl.configure(text="Phone alarm is currently ringing", bg=ui.GOOD_BG)
         else:
             card.configure(bg=ui.CARD)
-            t_lbl.configure(text="🔔  Ring My Phone", bg=ui.CARD, fg=ui.FG)
+            t_lbl.configure(text="◎  Ring My Phone", bg=ui.CARD, fg=ui.FG)
             s_lbl.configure(text="Play loud alarm to find phone", bg=ui.CARD)
 
         d_card, d_t, d_s = self.tile_dnd
         if dnd_on:
             d_card.configure(bg="#1E1B4B")
-            d_t.configure(text="🌙  Do Not Disturb: ON", bg="#1E1B4B", fg="#C4B5FD")
+            d_t.configure(text="◐  Do Not Disturb: ON", bg="#1E1B4B", fg="#C4B5FD")
             d_s.configure(text="Tap to turn Do Not Disturb off", bg="#1E1B4B")
         else:
             d_card.configure(bg=ui.CARD)
-            d_t.configure(text="🌙  Do Not Disturb: OFF", bg=ui.CARD, fg=ui.FG)
+            d_t.configure(text="◐  Do Not Disturb: OFF", bg=ui.CARD, fg=ui.FG)
             d_s.configure(text="Silence calls & notifications", bg=ui.CARD)
 
         feats = st.get("features") or {}
-        titles = {"sms": "Messages", "send_sms": "Send SMS", "calls": "Call Log", "call_control": "Answer / Dial", "photos": "Photos"}
+        titles = {"status": "Status & Battery", "sms": "Messages", "send_sms": "Send SMS", "calls": "Call Log", "call_control": "Answer / Dial", "photos": "Photos"}
         for key, lbl in self.feat_labels.items():
-            ready = bool(feats.get(key))
+            ready = True if key == "status" else bool(feats.get(key))
             lbl.configure(text=f"{'✓' if ready else '○'}  {titles[key]}", fg=ui.GOOD if ready else ui.MUTED)
 
         err = hub.last_error.get("status")
@@ -422,7 +426,7 @@ class PhoneLinkViews:
         search_outer.pack(fill="x", pady=(0, 8))
         search_box = tk.Frame(search_outer, bg=ui.CARD, padx=8, pady=3, highlightbackground=ui.BORDER, highlightthickness=1)
         search_box.pack(fill="x")
-        tk.Label(search_box, text="🔍", bg=ui.CARD, fg=ui.MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        tk.Label(search_box, text="⌕", bg=ui.CARD, fg=ui.MUTED, font=("Segoe UI", 10)).pack(side="left", padx=(0, 4))
         self.msg_search_var = tk.StringVar()
         search_entry = tk.Entry(
             search_box,
@@ -470,7 +474,8 @@ class PhoneLinkViews:
         self.msg_subtitle = self._label(hdr_text, "Choose a conversation or tap + New", size=8, fg=ui.MUTED, bg=ui.CARD)
         self.msg_subtitle.pack(fill="x")
 
-        ui.flat_btn(chat_hdr, "📞 Call", self._call_current_chat, bg=ui.GOOD, fg="#FFFFFF", padx=12, pady=5, size=9, bold=True).pack(side="right")
+        self._msg_call_btn = ui.flat_btn(chat_hdr, "✆ Call", self._call_current_chat, bg=ui.GOOD, fg="#FFFFFF", padx=12, pady=5, size=9, bold=True)
+        self._msg_call_btn.pack(side="right")
 
         # Shown ONLY when composing a new message (+ New)
         self.to_row = tk.Frame(right, bg=ui.SURFACE, padx=16, pady=8)
@@ -522,8 +527,26 @@ class PhoneLinkViews:
         self.msg_entry.bind("<FocusOut>", lambda _e: input_pill.configure(highlightbackground=ui.BORDER), add="+")
         self.msg_entry.bind("<Return>", lambda _e: self._send_sms())
         self._bind_placeholder(self.msg_entry, self.body_var, "Type a message...")
-        ui.flat_btn(comp, "Send  ➤", self._send_sms, bg=ui.PRIMARY, fg="#FFFFFF", padx=16, pady=8, size=10, bold=True).pack(side="right")
+        self._msg_send_btn = ui.flat_btn(comp, "Send  ➤", self._send_sms, bg=ui.PRIMARY, fg="#FFFFFF", padx=16, pady=8, size=10, bold=True)
+        self._msg_send_btn.pack(side="right")
+        self.to_var.trace_add("write", lambda *_: self._sync_msg_compose_state())
+        self._sync_msg_compose_state()
         f.bind("<Configure>", lambda e: self._relayout_messages(e.width), add="+")
+
+    def _sync_msg_compose_state(self):
+        has_chat = bool(self.selected_address or self.compose_new)
+        has_target = bool(self.selected_address or (self.compose_new and self.to_var.get().strip()))
+        try:
+            self.msg_entry.configure(state="normal" if has_chat else "disabled")
+            self._msg_send_btn.configure(state="normal" if has_chat else "disabled")
+            if has_target:
+                self._msg_call_btn.pack(side="right")
+                self._msg_call_btn.configure(state="normal")
+            else:
+                self._msg_call_btn.configure(state="disabled")
+                self._msg_call_btn.pack_forget()
+        except Exception:
+            pass
 
     def _msg_go_back(self):
         self._msg_show_chat = False
@@ -584,6 +607,7 @@ class PhoneLinkViews:
         self.chat_avatar_lbl.configure(image="")
         if self._msg_narrow:
             self._relayout_messages(self.page_msgs.winfo_width(), force=True)
+        self._sync_msg_compose_state()
         self.refresh_threads()
         self.refresh_conversation()
         self.to_entry.focus_set()
@@ -629,13 +653,33 @@ class PhoneLinkViews:
                 hub.load_sms_threads()
             return
 
+        import tkinter.font as tkfont
+
+        f_name = tkfont.Font(family="Segoe UI", size=10, weight="bold")
+        f_time = tkfont.Font(family="Segoe UI", size=8)
+        f_snip = tkfont.Font(family="Segoe UI", size=9)
+
+        def _fit_px(text: str, fnt: tkfont.Font, avail_px: int) -> str:
+            if not text or avail_px <= 16:
+                return ""
+            if fnt.measure(text) <= avail_px:
+                return text
+            lo, hi = 0, len(text)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fnt.measure(text[:mid] + "…") <= avail_px:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return (text[:lo] + "…") if lo > 0 else "…"
+
         y = 8
         row_h = 74
-        max_chars = max(18, (w - 110) // 6)
+        text_x = 66
         for t in threads:
             addr = t["address"]
-            name = t.get("name") or addr
-            snippet = (t.get("snippet") or "").replace("\n", " ").strip()
+            name = (t.get("name") or addr or "").replace("\n", " ").strip()
+            snippet = mask_otp_codes((t.get("snippet") or "").replace("\n", " ").strip())
             unread = int(t.get("unread", 0) or 0)
             ts = _fmt_time(t.get("date"))
             is_sel = addr == self.selected_address
@@ -650,15 +694,17 @@ class PhoneLinkViews:
             if av is not None:
                 c.create_image(36, y + (row_h - 6) // 2, image=av)
 
-            text_x = 66
-            max_name_w = max(80, w - text_x - 74)
-            disp_name = name if len(name) <= 22 else name[:21] + "…"
-            c.create_text(text_x, y + 22, anchor="w", text=disp_name, fill=ui.FG, font=("Segoe UI", 10, "bold"), width=max_name_w)
+            ts_w = f_time.measure(ts) if ts else 0
+            name_avail = max(60, (w - 20 - ts_w - 10) - text_x)
+            disp_name = _fit_px(name, f_name, name_avail)
+            c.create_text(text_x, y + 21, anchor="w", text=disp_name, fill=ui.FG, font=("Segoe UI", 10, "bold"))
             if ts:
-                c.create_text(w - 18, y + 22, anchor="e", text=ts, fill=ui.ACCENT if unread else ui.MUTED, font=("Segoe UI", 8, "bold" if unread else "normal"))
+                c.create_text(w - 18, y + 21, anchor="e", text=ts, fill=ui.ACCENT if unread else ui.MUTED, font=("Segoe UI", 8, "bold" if unread else "normal"))
 
-            disp_snip = snippet[:max_chars] + ("…" if len(snippet) > max_chars else "")
-            c.create_text(text_x, y + 46, anchor="w", text=disp_snip or "(No text)", fill=ui.FG if unread else ui.MUTED, font=("Segoe UI", 9, "bold" if unread else "normal"))
+            badge_reserve = 42 if unread > 0 else 18
+            snip_avail = max(60, (w - badge_reserve) - text_x)
+            disp_snip = _fit_px(snippet or "(No text)", f_snip, snip_avail)
+            c.create_text(text_x, y + 46, anchor="w", text=disp_snip, fill=ui.FG if unread else ui.MUTED, font=("Segoe UI", 9, "bold" if unread else "normal"))
 
             if unread > 0:
                 bx = w - 28
@@ -684,6 +730,7 @@ class PhoneLinkViews:
                     self.to_row.pack_forget()
                 self.selected_address = addr
                 self.to_var.set(addr)
+                self._sync_msg_compose_state()
                 for t in hub.threads:
                     if t.get("address") == addr:
                         t["unread"] = 0
@@ -727,6 +774,7 @@ class PhoneLinkViews:
         c.delete("all")
 
         if not addr:
+            self._sync_msg_compose_state()
             av = self._get_avatar(36, self.to_var.get().strip() or "+")
             if self.compose_new and av is not None:
                 self.chat_avatar_lbl.configure(image=av)
@@ -737,6 +785,7 @@ class PhoneLinkViews:
             c.configure(scrollregion=(0, 0, w, 280))
             return
 
+        self._sync_msg_compose_state()
         name = next((t.get("name") for t in hub.threads if t.get("address") == addr), "") or addr
         self.msg_title.configure(text=name)
         self.msg_subtitle.configure(text=f"{addr}  •  SMS" if name != addr else "SMS Conversation")
@@ -857,14 +906,14 @@ class PhoneLinkViews:
         self.call_card_who.pack(fill="x")
         c_btns = tk.Frame(self.call_card, bg="#0F291E")
         c_btns.pack(side="right")
-        self.answer_btn = ui.flat_btn(c_btns, "📞 Answer", lambda: hub.call_action("answer"), bg=ui.GOOD, padx=16, pady=8, size=10, bold=True)
+        self.answer_btn = ui.flat_btn(c_btns, "✆ Answer", lambda: hub.call_action("answer"), bg=ui.GOOD, padx=16, pady=8, size=10, bold=True)
         self.answer_btn.pack(side="left", padx=(0, 8))
-        self.reject_btn = ui.flat_btn(c_btns, "📵 Decline", lambda: hub.call_action("reject"), bg=ui.BAD, padx=16, pady=8, size=10, bold=True)
+        self.reject_btn = ui.flat_btn(c_btns, "⊘ Decline", lambda: hub.call_action("reject"), bg=ui.BAD, padx=16, pady=8, size=10, bold=True)
         self.reject_btn.pack(side="left")
 
         self._calls_mode_bar = tk.Frame(f, bg=ui.BG)
         self._calls_mode_btns: dict[str, tk.Button] = {}
-        for p_key, p_title in (("recent", "📞  Recent Calls"), ("keypad", "🔢  Keypad")):
+        for p_key, p_title in (("recent", "✆  Recent Calls"), ("keypad", "#  Keypad")):
             mb = ui.flat_btn(
                 self._calls_mode_bar,
                 p_title,
@@ -931,6 +980,7 @@ class PhoneLinkViews:
             font=("Segoe UI", 16, "bold"),
         )
         dial_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self._bind_placeholder(dial_entry, self.dial_var, "Enter number")
         dial_entry.bind("<Return>", lambda _e: self._dial(self.dial_var.get()))
         ui.flat_btn(num_box, "⌫", self._dial_backspace, bg=ui.CARD_HOVER, padx=8, pady=4, size=11).pack(side="right")
 
@@ -1004,12 +1054,19 @@ class PhoneLinkViews:
             self._calls_dial_card.pack(side="right", fill="y")
 
     def _dial_append(self, ch: str):
-        self.dial_var.set((self.dial_var.get() or "") + ch)
+        cur = self.dial_var.get() or ""
+        if cur == "Enter number":
+            cur = ""
+        self.dial_var.set(cur + ch)
 
     def _dial_backspace(self):
         cur = self.dial_var.get() or ""
-        if cur:
+        if cur and cur != "Enter number":
             self.dial_var.set(cur[:-1])
+
+    def filter_calls(self, query: str):
+        self._calls_search_q = (query or "").strip().lower()
+        self.refresh_calls()
 
     def _set_call_filter(self, key: str):
         self.call_filter = key
@@ -1024,7 +1081,7 @@ class PhoneLinkViews:
 
     def _dial(self, number: str):
         num = (number or "").strip()
-        if not num:
+        if not num or num == "Enter number":
             return
         if not hub.call_action("dial", num):
             self._show_toast("Phone not connected", ui.BAD)
@@ -1045,12 +1102,12 @@ class PhoneLinkViews:
                 self.call_card.configure(bg="#0F291E", highlightbackground=ui.GOOD)
                 self.call_card_status.configure(text="Incoming call…", fg=ui.GOOD, bg="#0F291E")
                 self.answer_btn.pack(side="left", padx=(0, 8))
-                self.reject_btn.configure(text="📵 Decline")
+                self.reject_btn.configure(text="⊘ Decline")
             else:
                 self.call_card.configure(bg="#172554", highlightbackground=ui.ACCENT)
                 self.call_card_status.configure(text="Active call on phone", fg=ui.ACCENT, bg="#172554")
                 self.answer_btn.pack_forget()
-                self.reject_btn.configure(text="📵 Hang Up")
+                self.reject_btn.configure(text="⊘ Hang Up")
         else:
             self.call_card.pack_forget()
 
@@ -1062,9 +1119,12 @@ class PhoneLinkViews:
         calls = hub.calls
         if self.call_filter != "all":
             calls = [x for x in calls if str(x.get("kind", "")).lower() == self.call_filter]
+        cq = getattr(self, "_calls_search_q", "")
+        if cq:
+            calls = [x for x in calls if cq in str(x.get("name", "")).lower() or cq in str(x.get("number", "")).lower()]
 
         if not calls:
-            msg = "No calls in this filter" if hub.calls else ("Loading call log..." if hub.connected and not hub.last_error.get("calls") else "Connect phone to view call log")
+            msg = "No matching calls" if cq else ("No calls in this filter" if hub.calls else ("Loading call log..." if hub.connected and not hub.last_error.get("calls") else "Connect phone to view call log"))
             c.create_text(w // 2, 140, text=msg, fill=ui.MUTED, font=("Segoe UI", 10))
             c.configure(scrollregion=(0, 0, w, 280))
             err = hub.last_error.get("calls")
@@ -1084,21 +1144,23 @@ class PhoneLinkViews:
         }
         for item in calls:
             number = str(item.get("number", "") or "")
-            name = item.get("name") or number or "Unknown"
+            raw_name = str(item.get("name") or "").strip()
+            name = raw_name or number or "Unknown"
+            has_named_contact = bool(raw_name and any(ch.isalpha() for ch in raw_name))
             kind = str(item.get("kind", "") or "other").lower()
             k_lbl, k_col = kind_meta.get(kind, ("• Call", ui.MUTED))
             when = _fmt_time(item.get("date"))
             dur = _fmt_duration(item.get("duration"))
 
             ui.draw_round_rect(c, 10, y, w - 12, y + row_h - 4, 12, fill=ui.CARD)
-            av = self._get_avatar(40, name)
+            av = self._get_avatar(40, raw_name if has_named_contact else "✆")
             if av is not None:
                 c.create_image(36, y + (row_h - 4) // 2, image=av)
 
             name_fg = ui.BAD if kind == "missed" else ui.FG
             c.create_text(66, y + 20, anchor="w", text=name[:26], fill=name_fg, font=("Segoe UI", 10, "bold"))
             sub_txt = f"{k_lbl}  •  {number}" if number and number != name else k_lbl
-            if dur and dur != "0:00":
+            if dur and dur != "0:00" and kind not in ("missed", "rejected"):
                 sub_txt += f"  ({dur})"
             c.create_text(66, y + 44, anchor="w", text=sub_txt, fill=k_col if kind == "missed" else ui.MUTED, font=("Segoe UI", 9))
 
@@ -1108,12 +1170,12 @@ class PhoneLinkViews:
             if number:
                 mx0, my0, mx1, my1 = w - 88, y + 16, w - 56, y + 46
                 ui.draw_round_rect(c, mx0, my0, mx1, my1, 10, fill=ui.SURFACE)
-                c.create_text((mx0 + mx1) // 2, (my0 + my1) // 2, text="💬", fill=ui.FG, font=("Segoe UI", 10))
+                c.create_text((mx0 + mx1) // 2, (my0 + my1) // 2, text="◈", fill=ui.FG, font=("Segoe UI", 10))
                 self._call_hitboxes.append((mx0, my0, mx1, my1, "sms", number))
 
                 dx0, dy0, dx1, dy1 = w - 50, y + 16, w - 18, y + 46
                 ui.draw_round_rect(c, dx0, dy0, dx1, dy1, 10, fill=ui.GOOD_BG)
-                c.create_text((dx0 + dx1) // 2, (dy0 + dy1) // 2, text="📞", fill=ui.GOOD, font=("Segoe UI", 10))
+                c.create_text((dx0 + dx1) // 2, (dy0 + dy1) // 2, text="✆", fill=ui.GOOD, font=("Segoe UI", 10))
                 self._call_hitboxes.append((dx0, dy0, dx1, dy1, "dial", number))
 
             y += row_h
@@ -1156,10 +1218,8 @@ class PhoneLinkViews:
         self.photo_count_lbl = self._label(bar, "", size=9, fg=ui.MUTED, bg=ui.SURFACE)
         self.photo_count_lbl.pack(side="left", padx=(10, 0))
 
-        self._photos_open_dir_btn = ui.flat_btn(bar, "📁 Open Saved Folder", self._open_received, bg=ui.CARD, padx=12, pady=5, size=9)
+        self._photos_open_dir_btn = ui.flat_btn(bar, "▤ Open Saved Folder", self._open_received, bg=ui.CARD, padx=12, pady=5, size=9)
         self._photos_open_dir_btn.pack(side="right")
-        self._photos_save_btn = ui.flat_btn(bar, "⬇ Save Selected to PC", self._send_photo, bg=ui.PRIMARY, padx=12, pady=5, size=9, bold=True)
-        self._photos_save_btn.pack(side="right", padx=(0, 8))
         self._photos_reload_btn = ui.flat_btn(bar, "↻ Reload", lambda: hub.load_photos(), bg=ui.CARD, padx=10, pady=5, size=9)
         self._photos_reload_btn.pack(side="right", padx=(0, 8))
 
@@ -1178,6 +1238,7 @@ class PhoneLinkViews:
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<Button-1>", self._on_canvas_click)
         self.canvas.bind("<Double-Button-1>", self._on_canvas_double_click)
+        self.canvas.bind("<Motion>", self._on_photo_hover)
         self.canvas.bind("<Configure>", lambda _e: self.refresh_photos())
         self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-e.delta / 120), "units"))
 
@@ -1200,19 +1261,50 @@ class PhoneLinkViews:
         self.preview_box.pack(fill="both", expand=True, pady=(0, 10))
         self.photo_info = self._label(prev, "No photo selected", size=10, bold=True, bg=ui.SURFACE)
         self.photo_info.pack(fill="x")
-        self.photo_meta = self._label(prev, "", size=9, fg=ui.MUTED, bg=ui.SURFACE)
+        self.photo_meta = self._label(prev, "Select a photo to save or inspect", size=9, fg=ui.MUTED, bg=ui.SURFACE)
         self.photo_meta.pack(fill="x", pady=(2, 12))
-        ui.flat_btn(prev, "⬇  Send Full Photo to PC", self._send_photo, bg=ui.PRIMARY, padx=12, pady=8, size=10, bold=True).pack(fill="x", pady=(0, 6))
-        ui.flat_btn(prev, "🔍  Open Lightbox", self._open_photo_lightbox, bg=ui.CARD, padx=12, pady=7, size=9).pack(fill="x")
+        self._photos_save_btn = ui.flat_btn(prev, "↘  Save Selected to PC", self._send_photo, bg=ui.PRIMARY, padx=12, pady=8, size=10, bold=True)
+        self._photos_save_btn.pack(fill="x", pady=(0, 6))
+        self._photos_lightbox_btn = ui.flat_btn(prev, "⌕  Open Lightbox", self._open_photo_lightbox, bg=ui.CARD, padx=12, pady=7, size=9)
+        self._photos_lightbox_btn.pack(fill="x")
 
         # Compact bottom selection bar used instead of side preview on narrow screens
         self._photos_compact_bar = tk.Frame(f, bg=ui.CARD, padx=12, pady=8, highlightbackground=ui.BORDER, highlightthickness=1)
         self._photos_compact_lbl = self._label(self._photos_compact_bar, "Tap a photo to select or double-tap to preview", size=9, fg=ui.MUTED, bg=ui.CARD)
         self._photos_compact_lbl.pack(side="left", fill="x", expand=True)
-        ui.flat_btn(self._photos_compact_bar, "🔍 Preview", self._open_photo_lightbox, bg=ui.SURFACE, padx=10, pady=5, size=9).pack(side="right", padx=(6, 0))
-        ui.flat_btn(self._photos_compact_bar, "⬇ Save", self._send_photo, bg=ui.PRIMARY, padx=10, pady=5, size=9, bold=True).pack(side="right")
+        self._photos_c_lightbox_btn = ui.flat_btn(self._photos_compact_bar, "⌕ Preview", self._open_photo_lightbox, bg=ui.SURFACE, padx=10, pady=5, size=9)
+        self._photos_c_lightbox_btn.pack(side="right", padx=(6, 0))
+        self._photos_c_save_btn = ui.flat_btn(self._photos_compact_bar, "↘ Save", self._send_photo, bg=ui.PRIMARY, padx=10, pady=5, size=9, bold=True)
+        self._photos_c_save_btn.pack(side="right")
 
+        self._sync_photo_buttons()
         f.bind("<Configure>", lambda e: self._relayout_photos(e.width), add="+")
+
+    def _sync_photo_buttons(self):
+        st = "normal" if self.selected_photo is not None else "disabled"
+        for btn in (self._photos_save_btn, self._photos_lightbox_btn, self._photos_c_save_btn, self._photos_c_lightbox_btn):
+            try:
+                btn.configure(state=st)
+            except Exception:
+                pass
+
+    def filter_photos(self, query: str):
+        self._photos_search_q = (query or "").strip().lower()
+        self.refresh_photos()
+
+    def _on_photo_hover(self, event):
+        if self.selected_photo is not None:
+            return
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        for pid, x0, y0, x1, y1 in self._photo_slots:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                p = next((it for it in hub.photos if it["id"] == pid), None)
+                if p:
+                    name = str(p.get("name", "photo.jpg"))
+                    d = _fmt_time(p.get("date"))
+                    self.photo_info.configure(text=name if len(name) <= 28 else name[:25] + "…")
+                    self.photo_meta.configure(text=f"Hover • {d}" if d else "Hover • Click to select")
+                return
 
     def _relayout_photos(self, width: int):
         if width < 80:
@@ -1225,14 +1317,12 @@ class PhoneLinkViews:
         self._photos_prev_pane.pack_forget()
         self._photos_compact_bar.pack_forget()
         if narrow:
-            self._photos_open_dir_btn.configure(text="📁 Saved")
-            self._photos_save_btn.configure(text="⬇ Save")
+            self._photos_open_dir_btn.configure(text="▤ Saved")
             self._photos_reload_btn.configure(text="↻")
             self._photos_grid_wrap.pack(fill="both", expand=True)
             self._photos_compact_bar.pack(fill="x", pady=(8, 0))
         else:
-            self._photos_open_dir_btn.configure(text="📁 Open Saved Folder")
-            self._photos_save_btn.configure(text="⬇ Save Selected to PC")
+            self._photos_open_dir_btn.configure(text="▤ Open Saved Folder")
             self._photos_reload_btn.configure(text="↻ Reload")
             self._photos_grid_wrap.pack(side="left", fill="both", expand=True, padx=(0, 12))
             self._photos_prev_pane.pack(side="right", fill="y")
@@ -1242,56 +1332,78 @@ class PhoneLinkViews:
         c.delete("all")
         self._photo_slots = []
         cw = max(320, c.winfo_width())
+        self._sync_photo_buttons()
 
-        if not hub.photos:
-            msg = "Loading recent photos..." if hub.connected and not hub.last_error.get("photos") else "Connect phone to browse recent photos"
+        pq = getattr(self, "_photos_search_q", "")
+        items = hub.photos
+        if pq:
+            items = [x for x in items if pq in str(x.get("name", "")).lower() or pq in _fmt_day(x.get("date")).lower()]
+
+        if not items:
+            msg = "No matching photos" if pq else ("Loading recent photos..." if hub.connected and not hub.last_error.get("photos") else "Connect phone to browse recent photos")
             c.create_text(cw // 2, 160, text=msg, fill=ui.MUTED, font=("Segoe UI", 10))
             c.configure(scrollregion=(0, 0, cw, 320))
             self.photo_count_lbl.configure(text="")
             err = hub.last_error.get("photos")
             if err:
                 self._show_toast(self._error_text("Photos", err), ui.BAD)
-            elif hub.connected and not err:
+            elif hub.connected and not hub.photos and not err:
                 hub.load_photos()
             return
 
-        self.photo_count_lbl.configure(text=f"{len(hub.photos)} items")
+        self.photo_count_lbl.configure(text=f"{len(items)} items")
         pad = 12
         cols = max(2, (cw - pad) // (THUMB + pad))
-        for i, p in enumerate(hub.photos):
-            pid = p["id"]
-            col, row = i % cols, i // cols
-            x0 = pad + col * (THUMB + pad)
-            y0 = pad + row * (THUMB + pad)
-            raw = hub.thumbs.get(pid)
-            if raw is not None:
-                img = self.photo_images.get(pid)
-                if img is None:
-                    img = ui.make_rounded_thumb(raw, THUMB, radius=14, master=self.root)
+
+        groups: list[tuple[str, list[dict]]] = []
+        by_day: dict[str, list[dict]] = {}
+        for p in items:
+            day = _fmt_day(p.get("date")) or "Recent"
+            if day not in by_day:
+                by_day[day] = []
+                groups.append((day, by_day[day]))
+            by_day[day].append(p)
+
+        cur_y = pad
+        for day, g_items in groups:
+            c.create_text(pad, cur_y + 10, anchor="w", text=day, fill=ui.MUTED, font=("Segoe UI", 9, "bold"))
+            cur_y += 26
+            for i, p in enumerate(g_items):
+                pid = p["id"]
+                col, row = i % cols, i // cols
+                x0 = pad + col * (THUMB + pad)
+                y0 = cur_y + row * (THUMB + pad)
+                raw = hub.thumbs.get(pid)
+                if raw is not None:
+                    img = self.photo_images.get(pid)
+                    if img is None:
+                        img = ui.make_rounded_thumb(raw, THUMB, radius=14, master=self.root)
+                        if img is not None:
+                            self.photo_images[pid] = img
                     if img is not None:
-                        self.photo_images[pid] = img
-                if img is not None:
-                    c.create_image(x0 + THUMB // 2, y0 + THUMB // 2, image=img)
-            else:
-                ui.draw_round_rect(c, x0, y0, x0 + THUMB, y0 + THUMB, 14, fill=ui.CARD)
-                c.create_text(x0 + THUMB // 2, y0 + THUMB // 2, text="…", fill=ui.MUTED, font=("Segoe UI", 12))
-                hub.request_thumb(pid)
+                        c.create_image(x0 + THUMB // 2, y0 + THUMB // 2, image=img)
+                else:
+                    ui.draw_round_rect(c, x0, y0, x0 + THUMB, y0 + THUMB, 14, fill=ui.CARD)
+                    c.create_text(x0 + THUMB // 2, y0 + THUMB // 2, text="…", fill=ui.MUTED, font=("Segoe UI", 12))
+                    hub.request_thumb(pid)
 
-            if pid == self.selected_photo:
-                ui.draw_round_rect(c, x0 - 2, y0 - 2, x0 + THUMB + 2, y0 + THUMB + 2, 16, fill="", outline=ui.ACCENT, width=3)
-                c.create_oval(x0 + THUMB - 24, y0 + 6, x0 + THUMB - 6, y0 + 24, fill=ui.PRIMARY, outline=ui.FG, width=1.5)
-                c.create_text(x0 + THUMB - 15, y0 + 15, text="✓", fill=ui.FG, font=("Segoe UI", 8, "bold"))
+                if pid == self.selected_photo:
+                    ui.draw_round_rect(c, x0 - 2, y0 - 2, x0 + THUMB + 2, y0 + THUMB + 2, 16, fill="", outline=ui.ACCENT, width=3)
+                    c.create_oval(x0 + THUMB - 24, y0 + 6, x0 + THUMB - 6, y0 + 24, fill=ui.PRIMARY, outline=ui.FG, width=1.5)
+                    c.create_text(x0 + THUMB - 15, y0 + 15, text="✓", fill=ui.FG, font=("Segoe UI", 8, "bold"))
 
-            self._photo_slots.append((pid, x0, y0, x0 + THUMB, y0 + THUMB))
+                self._photo_slots.append((pid, x0, y0, x0 + THUMB, y0 + THUMB))
+            g_rows = (len(g_items) + cols - 1) // cols
+            cur_y += g_rows * (THUMB + pad) + 4
 
-        rows = (len(hub.photos) + cols - 1) // cols
-        c.configure(scrollregion=(0, 0, cw, rows * (THUMB + pad) + pad))
+        c.configure(scrollregion=(0, 0, cw, cur_y + pad))
         self._update_preview_pane()
         err = hub.last_error.get("photos")
         if err:
             self._show_toast(self._error_text("Photos", err), ui.BAD)
 
     def _update_preview_pane(self):
+        self._sync_photo_buttons()
         pid = self.selected_photo
         if pid is None:
             return
@@ -1490,7 +1602,21 @@ class _PhoneLinkWindow:
 
         left = tk.Frame(topbar, bg=ui.SURFACE)
         left.pack(side="left")
-        tk.Label(left, text="📱", bg=ui.PRIMARY, fg=ui.FG, font=("Segoe UI", 11, "bold"), padx=7, pady=2).pack(side="left", padx=(0, 10))
+        logo_lbl = tk.Label(left, bg=ui.SURFACE, bd=0)
+        try:
+            from PIL import Image, ImageTk
+
+            base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+            logo_p = base_dir / "app_logo.png"
+            if logo_p.exists():
+                im = Image.open(logo_p).convert("RGBA").resize((30, 30), Image.Resampling.LANCZOS)
+                self._topbar_logo_tk = ImageTk.PhotoImage(im, master=self.root)
+                logo_lbl.configure(image=self._topbar_logo_tk)
+            else:
+                logo_lbl.configure(text="📱", bg=ui.PRIMARY, fg=ui.FG, font=("Segoe UI", 11, "bold"), padx=7, pady=2)
+        except Exception:
+            logo_lbl.configure(text="📱", bg=ui.PRIMARY, fg=ui.FG, font=("Segoe UI", 11, "bold"), padx=7, pady=2)
+        logo_lbl.pack(side="left", padx=(0, 10))
         title_col = tk.Frame(left, bg=ui.SURFACE)
         title_col.pack(side="left")
         tk.Label(title_col, text="Phone Link", fg=ui.FG, bg=ui.SURFACE, font=("Segoe UI", 13, "bold"), anchor="w").pack(anchor="w")

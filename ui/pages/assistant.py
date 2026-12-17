@@ -8,17 +8,20 @@ from typing import Any, Callable
 
 from ui.components import (
     DangerButton,
+    FluentButton,
     ModernCard,
     PrimaryButton,
     ScrollableFrame,
     SecondaryButton,
     StatusBadge,
+    attach_placeholder,
+    friendly_device_name,
 )
-from ui.theme import theme_mgr
+from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
 
 
 class AssistantPage:
-    """Text-only Phase 1 assistant view inside the PC Agent desktop shell."""
+    """Obsidian Studio / Alabaster Paper assistant workspace inside the PC Agent shell."""
 
     def __init__(
         self,
@@ -26,30 +29,33 @@ class AssistantPage:
         ctrl: Any,
         *,
         on_toast: Callable[[str, str], None],
+        on_navigate: Callable[[str], None] | None = None,
     ) -> None:
         self.parent = parent
         self.ctrl = ctrl
         self.on_toast = on_toast
+        self.on_navigate = on_navigate
 
         self._confirm_dlg: tk.Toplevel | None = None
         self._active_confirm_id: str | None = None
         self._confirm_deadline_sec: int = 0
         self._confirm_timer_id: str | None = None
+        self._output_tab: str = "timeline"
 
         p = theme_mgr.palette
         self.scroll = ScrollableFrame(parent, bg=p.BG)
         self.scroll.pack(fill="both", expand=True)
         self.body = self.scroll.inner
 
-        # 1. Master Switch & Stop Bar
-        sw_card = ModernCard(self.body, bg=p.CARD, padx=14, pady=12)
-        sw_card.pack(fill="x", padx=4, pady=(2, 8))
+        # 1. Master Switch & Safety Budget Strip
+        sw_card = ModernCard(self.body, bg=p.CARD, padx=16, pady=12)
+        sw_card.pack(fill="x", padx=4, pady=(2, SPACE_SM))
 
         sw_top = tk.Frame(sw_card, bg=p.CARD)
         sw_top.pack(fill="x")
         tk.Label(
             sw_top,
-            text="AI Control Master Switch",
+            text="AI Control Switch",
             bg=p.CARD,
             fg=p.FG,
             font=theme_mgr.font(11, bold=True),
@@ -58,56 +64,80 @@ class AssistantPage:
         self.switch_pill = StatusBadge(sw_top, "OFF", tone="neutral")
         self.switch_pill.pack(side="left", padx=(10, 0))
 
-        self.stop_btn = DangerButton(sw_top, "Stop All", self._stop_all, padx=12, pady=4, size=9)
+        self.stop_btn = DangerButton(sw_top, "Stop All", self._stop_all, padx=14, pady=5, size=9)
         self.stop_btn.pack(side="right")
 
         sw_btns = tk.Frame(sw_card, bg=p.CARD)
-        sw_btns.pack(fill="x", pady=(8, 0))
-        SecondaryButton(sw_btns, "Off", lambda: self._set_switch(False, None), padx=10, pady=4, size=8).pack(side="left", padx=(0, 6))
-        SecondaryButton(sw_btns, "On · 15 min", lambda: self._set_switch(True, 15), padx=10, pady=4, size=8).pack(side="left", padx=(0, 6))
-        SecondaryButton(sw_btns, "On · 1 hour", lambda: self._set_switch(True, 60), padx=10, pady=4, size=8).pack(side="left", padx=(0, 6))
-        SecondaryButton(sw_btns, "On · Until off", lambda: self._set_switch(True, None), padx=10, pady=4, size=8).pack(side="left")
+        sw_btns.pack(fill="x", pady=(10, 0))
+        self._sw_preset_btns: list[tuple[bool, int | None, SecondaryButton]] = []
+        for en, mins, label in (
+            (False, None, "Off"),
+            (True, 15, "On · 15m"),
+            (True, 60, "On · 1h"),
+            (True, None, "On · Manual"),
+        ):
+            btn = SecondaryButton(sw_btns, label, lambda e=en, m=mins: self._set_switch(e, m), padx=11, pady=4, size=8)
+            btn.pack(side="left", padx=(0, 6))
+            self._sw_preset_btns.append((en, mins, btn))
 
-        self.budget_lbl = tk.Label(sw_btns, text="Budget: 0 / 500", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8))
-        self.budget_lbl.pack(side="right")
+        budget_wrap = tk.Frame(sw_btns, bg=p.CARD)
+        budget_wrap.pack(side="right")
+        self.budget_lbl = tk.Label(budget_wrap, text="Budget: 0 / 500", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8))
+        self.budget_lbl.pack(side="left", padx=(0, 8))
+        self._budget_bar = ttk.Progressbar(budget_wrap, orient="horizontal", mode="determinate", length=84, maximum=500)
+        self._budget_bar.pack(side="left")
 
-        voice_row = tk.Frame(sw_card, bg=p.CARD)
-        voice_row.pack(fill="x", pady=(8, 0))
-        tk.Label(voice_row, text="Voice:", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
-        self.voice_pill = StatusBadge(voice_row, "Voice: Off", tone="neutral")
-        self.voice_pill.pack(side="left", padx=(6, 10))
-        self.wake_btn = SecondaryButton(voice_row, "Wake: Off", self._toggle_voice, padx=10, pady=4, size=8)
+        # 2. Voice Studio Strip
+        voice_card = ModernCard(self.body, bg=p.SURFACE, padx=16, pady=10)
+        voice_card.pack(fill="x", padx=4, pady=(0, SPACE_SM))
+
+        v_left = tk.Frame(voice_card, bg=p.SURFACE)
+        v_left.pack(side="left", fill="x", expand=True)
+        tk.Label(v_left, text="✦  Voice Studio", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(10, bold=True)).pack(side="left")
+        self.voice_pill = StatusBadge(v_left, "Voice: Off", tone="neutral")
+        self.voice_pill.pack(side="left", padx=(10, 8))
+        tk.Label(
+            v_left,
+            text="Hey Onyx / Onyx · Ctrl+Space · Kokoro-82M",
+            bg=p.SURFACE,
+            fg=p.SUBTLE,
+            font=theme_mgr.font(8),
+        ).pack(side="left")
+
+        v_right = tk.Frame(voice_card, bg=p.SURFACE)
+        v_right.pack(side="right")
+        self.wake_btn = SecondaryButton(v_right, "Wake: Off", self._toggle_voice, padx=11, pady=5, size=8)
         self.wake_btn.pack(side="left", padx=(0, 6))
-        self.mute_btn = SecondaryButton(voice_row, "Mute", self._toggle_mute, padx=10, pady=4, size=8)
+        self.mute_btn = SecondaryButton(v_right, "Mute", self._toggle_mute, padx=11, pady=5, size=8)
         self.mute_btn.pack(side="left", padx=(0, 6))
-        self.ptt_btn = PrimaryButton(voice_row, "Mic · Talk Now", self._trigger_ptt, padx=12, pady=4, size=8)
-        self.ptt_btn.pack(side="right")
+        self.ptt_btn = PrimaryButton(v_right, "◎ Talk Now", self._trigger_ptt, padx=13, pady=5, size=8)
+        self.ptt_btn.pack(side="left")
 
-        # 2. Text Prompt Runner
-        run_card = ModernCard(self.body, bg=p.CARD, padx=14, pady=12)
-        run_card.pack(fill="x", padx=4, pady=(0, 8))
+        # 3. Command Composer Card
+        run_card = ModernCard(self.body, bg=p.CARD, padx=16, pady=14)
+        run_card.pack(fill="x", padx=4, pady=(0, SPACE_SM))
 
         opt_row = tk.Frame(run_card, bg=p.CARD)
-        opt_row.pack(fill="x", pady=(0, 8))
+        opt_row.pack(fill="x", pady=(0, 10))
 
-        tk.Label(opt_row, text="Target:", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
+        tk.Label(opt_row, text="Target", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
         self.target_var = tk.StringVar(value="pc")
-        self.target_combo = ttk.Combobox(opt_row, textvariable=self.target_var, values=("pc", "phone"), width=12, state="readonly")
-        self.target_combo.pack(side="left", padx=(4, 12))
+        self.target_combo = ttk.Combobox(opt_row, textvariable=self.target_var, values=("pc", "phone"), width=11, state="readonly")
+        self.target_combo.pack(side="left", padx=(6, 14))
 
-        tk.Label(opt_row, text="Mode:", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
+        tk.Label(opt_row, text="Mode", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
         self.mode_var = tk.StringVar(value="dry-run")
         self.mode_combo = ttk.Combobox(
             opt_row, textvariable=self.mode_var, values=("dry-run", "background", "drive", "guide"), width=12, state="readonly"
         )
-        self.mode_combo.pack(side="left", padx=(4, 12))
+        self.mode_combo.pack(side="left", padx=(6, 14))
 
-        tk.Label(opt_row, text="Scope:", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
+        tk.Label(opt_row, text="Scope", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
         self.scope_var = tk.StringVar(value="private")
         self._last_scope = "private"
         self.scope_combo = ttk.Combobox(opt_row, textvariable=self.scope_var, values=("private", "full"), width=9, state="readonly")
         self.scope_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_scope_selected())
-        self.scope_combo.pack(side="left", padx=(4, 0))
+        self.scope_combo.pack(side="left", padx=(6, 0))
 
         inp_row = tk.Frame(run_card, bg=p.CARD)
         inp_row.pack(fill="x")
@@ -115,7 +145,7 @@ class AssistantPage:
         self.prompt_entry = tk.Entry(
             inp_row,
             textvariable=self.prompt_var,
-            bg=p.SURFACE,
+            bg=p.SURFACE_ALT,
             fg=p.FG,
             insertbackground=p.FG,
             relief="flat",
@@ -124,88 +154,207 @@ class AssistantPage:
             highlightcolor=p.ACCENT,
             font=theme_mgr.font(10),
         )
-        self.prompt_entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=5)
+        self.prompt_entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=6)
+        self._get_prompt_text = attach_placeholder(
+            self.prompt_entry,
+            "Ask anything… e.g. open Notepad, check RAM, text Mom",
+            var=self.prompt_var,
+        )
         self.prompt_entry.bind("<Return>", lambda _e: self._submit_prompt())
 
-        self.run_btn = PrimaryButton(inp_row, "Run Task", self._submit_prompt, padx=14, pady=5, size=9)
+        self.run_btn = PrimaryButton(
+            inp_row, "Run Task", self._submit_prompt, padx=16, pady=6, size=9, tooltip="Run task (Enter)"
+        )
         self.run_btn.pack(side="right")
+
+        chips_row = tk.Frame(run_card, bg=p.CARD)
+        chips_row.pack(fill="x", pady=(10, 0))
+        tk.Label(chips_row, text="Suggestions:", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left", padx=(0, 8))
+        for chip_txt in ("Battery & charging status", "Check CPU & RAM usage", "Open Notepad"):
+            chip_btn = FluentButton(
+                chips_row,
+                chip_txt,
+                lambda c=chip_txt: self._use_quick_prompt(c),
+                variant="secondary",
+                padx=10,
+                pady=3,
+                size=8,
+                tooltip=f"Fill prompt: {chip_txt}",
+            )
+            chip_btn.configure(highlightbackground=p.ACCENT_SOFT if p.is_dark else p.BORDER_STRONG)
+            chip_btn.pack(side="left", padx=(0, 6))
 
         tk.Label(
             run_card,
-            text="Text-only preview · Dry-run previews actions · R2/R3 require confirmation. "
-                 "Note: Windows does not deliver non-elevated hooks to UAC/elevated windows.",
+            text="Dry-run previews actions · R2/R3 steps ask before executing · Windows blocks non-elevated hooks on UAC prompts.",
             bg=p.CARD,
-            fg=p.MUTED,
+            fg=p.SUBTLE,
             font=theme_mgr.font(8),
             anchor="w",
             wraplength=760,
             justify="left",
-        ).pack(fill="x", pady=(6, 0))
+        ).pack(fill="x", pady=(8, 0))
 
-        # Inline confirmation banner (shown when a confirmation is waiting)
-        self.confirm_banner = ModernCard(self.body, bg=p.SURFACE, padx=14, pady=10)
+        # 3b. AI Control mismatch banner (Master Switch ON while connected/paired phone lacks ai_control)
+        self._perm_warn_banner = ModernCard(self.body, bg=p.WARN_BG, border=p.WARN, padx=16, pady=9)
+        self._perm_warn_lbl = tk.Label(
+            self._perm_warn_banner,
+            text="AI Control is not granted for your phone — enable it in Devices.",
+            bg=p.WARN_BG,
+            fg=p.FG,
+            font=theme_mgr.font(9, bold=True),
+            anchor="w",
+            wraplength=560,
+            justify="left",
+        )
+        self._perm_warn_lbl.pack(side="left", fill="x", expand=True)
+        SecondaryButton(
+            self._perm_warn_banner,
+            "Open Devices →",
+            lambda: self.on_navigate("devices") if self.on_navigate else None,
+            padx=10,
+            pady=4,
+            size=8,
+            tooltip="Open Devices page to grant AI Control",
+        ).pack(side="right")
+
+        # 4. Inline Confirmation Banner (packed above output card when active)
+        self.confirm_banner = ModernCard(self.body, bg=p.WARN_BG, border=p.WARN, padx=16, pady=10)
         self._confirm_banner_lbl = tk.Label(
-            self.confirm_banner, text="", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(9, bold=True), anchor="w", wraplength=540, justify="left"
+            self.confirm_banner,
+            text="",
+            bg=p.WARN_BG,
+            fg=p.FG,
+            font=theme_mgr.font(9, bold=True),
+            anchor="w",
+            wraplength=540,
+            justify="left",
         )
         self._confirm_banner_lbl.pack(side="left", fill="x", expand=True)
-        DangerButton(self.confirm_banner, "Deny", lambda: self._answer_confirm(False), padx=10, pady=4, size=8).pack(side="right", padx=(6, 0))
-        PrimaryButton(self.confirm_banner, "Approve", lambda: self._answer_confirm(True), padx=10, pady=4, size=8).pack(side="right")
+        DangerButton(self.confirm_banner, "Deny", lambda: self._answer_confirm(False), padx=12, pady=4, size=8).pack(side="right", padx=(6, 0))
+        PrimaryButton(self.confirm_banner, "Approve", lambda: self._answer_confirm(True), padx=12, pady=4, size=8).pack(side="right")
 
-        # 3. Live Task Timeline & Reply
-        tl_card = ModernCard(self.body, bg=p.CARD, padx=14, pady=12)
-        tl_card.pack(fill="x", padx=4, pady=(0, 8))
+        # 5. Tabbed Live Timeline & Diagnostics Workspace
+        self._out_card = ModernCard(self.body, bg=p.CARD, padx=16, pady=14)
+        self._out_card.pack(fill="x", padx=4, pady=(0, SPACE_MD))
 
-        tl_top = tk.Frame(tl_card, bg=p.CARD)
-        tl_top.pack(fill="x")
-        tk.Label(tl_top, text="Latest Task & Timeline", bg=p.CARD, fg=p.FG, font=theme_mgr.font(10, bold=True)).pack(side="left")
-        self.task_pill = StatusBadge(tl_top, "Idle", tone="neutral")
+        out_hdr = tk.Frame(self._out_card, bg=p.CARD)
+        out_hdr.pack(fill="x", pady=(0, 10))
+
+        self._tab_timeline_btn = FluentButton(
+            out_hdr, "Live Timeline", lambda: self._select_output_tab("timeline"), variant="primary", padx=12, pady=4, size=8
+        )
+        self._tab_timeline_btn.pack(side="left", padx=(0, 6))
+        self._tab_diag_btn = FluentButton(
+            out_hdr, "Diagnostics & Audit", lambda: self._select_output_tab("diag"), variant="secondary", padx=12, pady=4, size=8
+        )
+        self._tab_diag_btn.pack(side="left")
+
+        self.task_pill = StatusBadge(out_hdr, "Idle", tone="neutral")
         self.task_pill.pack(side="right")
 
+        # Timeline panel
+        self._tl_panel = tk.Frame(self._out_card, bg=p.CARD)
         self.say_lbl = tk.Label(
-            tl_card, text="Ready.", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(9), anchor="w", padx=10, pady=6, wraplength=740, justify="left"
+            self._tl_panel,
+            text="No tasks yet — run one above.",
+            bg=p.SURFACE_ALT,
+            fg=p.MUTED,
+            font=theme_mgr.font(9),
+            anchor="w",
+            padx=12,
+            pady=8,
+            wraplength=740,
+            justify="left",
+            highlightthickness=1,
+            highlightbackground=p.BORDER,
         )
-        self.say_lbl.pack(fill="x", pady=(8, 6))
+        self.say_lbl.pack(fill="x", pady=(0, 8))
 
         self.steps_box = tk.Text(
-            tl_card,
-            height=6,
-            bg=p.SURFACE,
+            self._tl_panel,
+            height=9,
+            bg=p.SURFACE_ALT,
             fg=p.MUTED,
             relief="flat",
             highlightthickness=1,
             highlightbackground=p.BORDER,
             font=theme_mgr.font(8, mono=True),
+            padx=10,
+            pady=8,
             state="disabled",
             wrap="word",
         )
         self.steps_box.pack(fill="x")
+        self._set_text(self.steps_box, "No tasks yet — run one above to inspect planning and execution steps.")
 
-        # 4. Assistant Doctor & Audit Log
-        diag_card = ModernCard(self.body, bg=p.CARD, padx=14, pady=12)
-        diag_card.pack(fill="x", padx=4, pady=(0, 8))
-
-        diag_top = tk.Frame(diag_card, bg=p.CARD)
-        diag_top.pack(fill="x", pady=(0, 6))
-        tk.Label(diag_top, text="Diagnostics (Doctor) & Audit Log", bg=p.CARD, fg=p.FG, font=theme_mgr.font(10, bold=True)).pack(side="left")
-        SecondaryButton(diag_top, "Refresh Audit", self._refresh_audit, padx=8, pady=3, size=8).pack(side="right", padx=(6, 0))
-        SecondaryButton(diag_top, "Auto-Pick Models", lambda: self._run_doctor(pick=True), padx=8, pady=3, size=8).pack(side="right", padx=(6, 0))
-        SecondaryButton(diag_top, "Run Doctor", lambda: self._run_doctor(pick=False), padx=8, pady=3, size=8).pack(side="right")
+        # Diagnostics & Audit panel
+        self._diag_panel = tk.Frame(self._out_card, bg=p.CARD)
+        diag_bar = tk.Frame(self._diag_panel, bg=p.CARD)
+        diag_bar.pack(fill="x", pady=(0, 8))
+        tk.Label(diag_bar, text="Health check, Gemini models & action audit", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8)).pack(side="left")
+        SecondaryButton(diag_bar, "Refresh Audit", self._refresh_audit, padx=10, pady=3, size=8).pack(side="right", padx=(6, 0))
+        SecondaryButton(diag_bar, "Auto-Pick Models", lambda: self._run_doctor(pick=True), padx=10, pady=3, size=8).pack(side="right", padx=(6, 0))
+        SecondaryButton(diag_bar, "Run Doctor", lambda: self._run_doctor(pick=False), padx=10, pady=3, size=8).pack(side="right")
 
         self.diag_box = tk.Text(
-            diag_card,
-            height=7,
-            bg=p.SURFACE,
+            self._diag_panel,
+            height=10,
+            bg=p.SURFACE_ALT,
             fg=p.FG,
             relief="flat",
             highlightthickness=1,
             highlightbackground=p.BORDER,
             font=theme_mgr.font(8, mono=True),
+            padx=10,
+            pady=8,
             state="disabled",
             wrap="word",
         )
         self.diag_box.pack(fill="x")
+        self._set_text(self.diag_box, "No diagnostics run yet — click Run Doctor, Auto-Pick Models, or Refresh Audit.")
 
+        self._select_output_tab("timeline")
         self.refresh()
+
+    def _select_output_tab(self, tab: str) -> None:
+        self._output_tab = tab
+        if tab == "diag":
+            self._tl_panel.pack_forget()
+            self._diag_panel.pack(fill="x")
+            self._tab_timeline_btn.set_variant("secondary")
+            self._tab_diag_btn.set_variant("primary")
+        else:
+            self._diag_panel.pack_forget()
+            self._tl_panel.pack(fill="x")
+            self._tab_timeline_btn.set_variant("primary")
+            self._tab_diag_btn.set_variant("secondary")
+
+    def _use_quick_prompt(self, text: str) -> None:
+        self.prompt_entry._ph_active = False  # type: ignore[attr-defined]
+        self.prompt_entry.configure(fg=theme_mgr.palette.FG)
+        self.prompt_var.set(text)
+        try:
+            self.prompt_entry.focus_set()
+            self.prompt_entry.icursor("end")
+        except Exception:
+            pass
+
+    def filter_output(self, query: str) -> None:
+        q = (query or "").strip().lower()
+        box = self.diag_box if self._output_tab == "diag" else self.steps_box
+        box.tag_remove("search_hit", "1.0", "end")
+        if not q:
+            return
+        box.tag_configure("search_hit", background=theme_mgr.palette.ACCENT_SOFT, foreground=theme_mgr.palette.FG)
+        idx = "1.0"
+        while True:
+            pos = box.search(q, idx, nocase=True, stopindex="end")
+            if not pos:
+                break
+            end = f"{pos}+{len(q)}c"
+            box.tag_add("search_hit", pos, end)
+            idx = end
 
     def _set_text(self, box: tk.Text, content: str) -> None:
         box.configure(state="normal")
@@ -299,12 +448,13 @@ class AssistantPage:
         self.parent.after(120, self.refresh)
 
     def _submit_prompt(self) -> None:
-        txt = self.prompt_var.get().strip()
+        txt = self._get_prompt_text()
         if not txt:
             return
         if not hasattr(self.ctrl, "run_assistant_task"):
             self.on_toast("Assistant hub unavailable", "warn")
             return
+        self._select_output_tab("timeline")
         res = self.ctrl.run_assistant_task(
             txt,
             target=self.target_var.get().strip(),
@@ -315,6 +465,7 @@ class AssistantPage:
             self.on_toast(str(res["error"]), "warn")
         else:
             self.prompt_var.set("")
+            self.prompt_entry._ph_active = False  # type: ignore[attr-defined]
         self.parent.after(120, self.refresh)
 
     def _answer_confirm(self, approve: bool) -> None:
@@ -352,7 +503,7 @@ class AssistantPage:
         self._confirm_deadline_sec = max(1, int(confirm_data.get("countdown_s") or 30))
 
         self._confirm_banner_lbl.configure(text=f"[{risk} · {node}] {summary} ({self._confirm_deadline_sec}s)")
-        self.confirm_banner.pack(fill="x", padx=4, pady=(0, 8), before=self.diag_box.master)
+        self.confirm_banner.pack(fill="x", padx=4, pady=(0, SPACE_SM), before=self._out_card)
 
         try:
             p = theme_mgr.palette
@@ -364,17 +515,17 @@ class AssistantPage:
             dlg.protocol("WM_DELETE_WINDOW", lambda: self._answer_confirm(False))
             self._confirm_dlg = dlg
 
-            tk.Label(dlg, text=f"Target: {node}  |  Risk: {risk}", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(
-                anchor="w", padx=16, pady=(12, 4)
+            tk.Label(dlg, text=f"Target: {node}  ·  Risk: {risk}", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(
+                anchor="w", padx=18, pady=(14, 4)
             )
             tk.Label(dlg, text=summary, bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(10, bold=True), wraplength=380, justify="left").pack(
-                anchor="w", padx=16, pady=(0, 10)
+                anchor="w", padx=18, pady=(0, 10)
             )
             cnt_lbl = tk.Label(dlg, text=f"Auto-deny in {self._confirm_deadline_sec}s", bg=p.SURFACE, fg=p.WARN, font=theme_mgr.font(8))
-            cnt_lbl.pack(anchor="w", padx=16, pady=(0, 10))
+            cnt_lbl.pack(anchor="w", padx=18, pady=(0, 12))
 
             btns = tk.Frame(dlg, bg=p.SURFACE)
-            btns.pack(fill="x", padx=16, pady=(0, 14))
+            btns.pack(fill="x", padx=18, pady=(0, 16))
             DangerButton(btns, "Deny", lambda: self._answer_confirm(False), padx=14, pady=6, size=9).pack(side="right", padx=(8, 0))
             PrimaryButton(btns, "Approve", lambda: self._answer_confirm(True), padx=14, pady=6, size=9).pack(side="right")
 
@@ -395,6 +546,7 @@ class AssistantPage:
             pass
 
     def _run_doctor(self, *, pick: bool) -> None:
+        self._select_output_tab("diag")
         if not hasattr(self.ctrl, "run_assistant_doctor"):
             self._set_text(self.diag_box, "Doctor unavailable outside live agent controller.")
             return
@@ -413,6 +565,7 @@ class AssistantPage:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_audit(self) -> None:
+        self._select_output_tab("diag")
         if not hasattr(self.ctrl, "get_assistant_audit"):
             self._set_text(self.diag_box, "Audit viewer unavailable outside live agent controller.")
             return
@@ -443,11 +596,19 @@ class AssistantPage:
         else:
             self.switch_pill.set_status("OFF", "neutral")
 
+        for en, mins, btn in self._sw_preset_btns:
+            is_cur = (not enabled and not en) or (enabled and en and ((mins is None and rem is None) or (mins is not None and rem is not None and mins == 15 and rem <= 900) or (mins is not None and rem is not None and mins == 60 and rem > 900)))
+            btn.set_variant("primary" if is_cur else "secondary")
+
         budget = snap.get("budget") or {}
         reqs = int(budget.get("requests", 0) or 0)
-        cap = int(budget.get("daily_request_budget", 500) or 500)
+        cap = max(1, int(budget.get("daily_request_budget", 500) or 500))
         toks = int(budget.get("total_tokens", 0) or 0)
         self.budget_lbl.configure(text=f"Budget: {reqs} / {cap} reqs · {toks} tok")
+        try:
+            self._budget_bar.configure(maximum=cap, value=min(cap, reqs))
+        except Exception:
+            pass
 
         vst = snap.get("voice") or (self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}) or {}
         v_listening = bool(vst.get("listening", False))
@@ -464,8 +625,10 @@ class AssistantPage:
             self.voice_pill.set_status("Voice: Off", "neutral")
         try:
             self.wake_btn.set_text("Wake: On" if v_listening else "Wake: Off")
+            self.wake_btn.set_variant("good" if v_listening else "secondary")
             self.mute_btn.set_text("Unmute" if v_muted else "Mute")
-            self.ptt_btn.set_text("Send Clip" if v_state == "capturing" else "Mic · Talk Now")
+            self.mute_btn.set_variant("danger" if v_muted else "secondary")
+            self.ptt_btn.set_text("Send Clip" if v_state == "capturing" else "◎ Talk Now")
         except Exception:
             pass
 
@@ -485,10 +648,37 @@ class AssistantPage:
             "error": "bad",
         }
         self.task_pill.set_status(st.replace("_", " ").title(), tone_map.get(st, "neutral"))
-        summary = str(latest.get("summary") or snap.get("latest_say") or "Ready.")
-        self.say_lbl.configure(text=summary)
+        summary = str(latest.get("summary") or snap.get("latest_say") or "").strip()
+        if summary:
+            self.say_lbl.configure(text=summary, fg=theme_mgr.palette.FG)
+        else:
+            self.say_lbl.configure(text="No tasks yet — run one above.", fg=theme_mgr.palette.MUTED)
         steps = list(latest.get("steps") or [])
-        self._set_text(self.steps_box, "\n".join(steps) if steps else "(no steps yet)")
+        self._set_text(
+            self.steps_box,
+            "\n".join(steps) if steps else "No tasks yet — run one above to inspect planning and execution steps.",
+        )
+
+        # Surface mismatch warning if Master Switch is ON while paired phone lacks AI Control permission
+        mismatch_names: list[str] = []
+        if enabled and hasattr(self.ctrl, "get_devices"):
+            try:
+                for dev in self.ctrl.get_devices() or []:
+                    perms = dev.get("permissions") or {}
+                    if not perms.get("ai_control", False):
+                        fn, _ms = friendly_device_name(str(dev.get("name") or "Phone"))
+                        mismatch_names.append(fn)
+            except Exception:
+                pass
+        if mismatch_names and self.on_navigate is not None:
+            who = ", ".join(mismatch_names[:2])
+            self._perm_warn_lbl.configure(
+                text=f"AI Control is OFF for {who} — phone commands will be denied until enabled in Devices."
+            )
+            if not self._perm_warn_banner.winfo_manager():
+                self._perm_warn_banner.pack(fill="x", padx=4, pady=(0, SPACE_SM), before=self._out_card)
+        elif self._perm_warn_banner.winfo_manager():
+            self._perm_warn_banner.pack_forget()
 
         pending_cfm = snap.get("pending_confirm")
         if isinstance(pending_cfm, dict) and pending_cfm.get("confirm_id"):

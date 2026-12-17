@@ -79,9 +79,15 @@ def apply_window_icon(root):
         import tkinter as tk
 
         base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        ico_path = base_dir / "app_logo.ico"
+        if sys.platform == "win32" and ico_path.exists():
+            try:
+                root.iconbitmap(str(ico_path))
+            except Exception:
+                pass
         logo_path = base_dir / "app_logo.png"
         if logo_path.exists():
-            icon = tk.PhotoImage(file=str(logo_path))
+            icon = tk.PhotoImage(file=str(logo_path), master=root)
             root._win_ui_icon = icon
             root.iconphoto(True, icon)
     except Exception:
@@ -98,35 +104,38 @@ def style_ttk(root):
     except Exception:
         pass
     fam = theme_mgr.resolve_font_family(root)
-    s.configure(".", background=p.BG, foreground=p.FG, fieldbackground=p.CARD, bordercolor=p.BORDER)
+    s.configure(".", background=p.BG, foreground=p.FG, fieldbackground=p.SURFACE_ALT, bordercolor=p.BORDER)
     s.configure("TFrame", background=p.BG)
     s.configure("TLabel", background=p.BG, foreground=p.FG, font=(fam, 10))
     s.configure(
         "TEntry",
-        fieldbackground=p.CARD,
+        fieldbackground=p.SURFACE_ALT,
         foreground=p.FG,
         insertcolor=p.FG,
         bordercolor=p.BORDER,
         lightcolor=p.BORDER,
         darkcolor=p.BORDER,
-        padding=(8, 5),
+        padding=(10, 6),
     )
+    s.map("TEntry", bordercolor=[("focus", p.ACCENT)], lightcolor=[("focus", p.ACCENT)])
     s.configure(
         "TCombobox",
-        fieldbackground=p.CARD,
-        background=p.CARD_HOVER,
+        fieldbackground=p.SURFACE_ALT,
+        background=p.CARD,
         foreground=p.FG,
-        arrowcolor=p.FG,
+        arrowcolor=p.MUTED,
         bordercolor=p.BORDER,
         lightcolor=p.BORDER,
         darkcolor=p.BORDER,
-        padding=(8, 4),
+        padding=(10, 5),
     )
     s.map(
         "TCombobox",
-        fieldbackground=[("readonly", p.CARD), ("disabled", p.SURFACE)],
+        fieldbackground=[("readonly", p.SURFACE_ALT), ("disabled", p.SURFACE)],
         foreground=[("readonly", p.FG), ("disabled", p.MUTED)],
         background=[("active", p.CARD_HOVER)],
+        bordercolor=[("focus", p.ACCENT)],
+        arrowcolor=[("active", p.FG), ("focus", p.ACCENT)],
     )
     try:
         root.option_add("*TCombobox*Listbox.background", p.CARD)
@@ -136,17 +145,27 @@ def style_ttk(root):
     except Exception:
         pass
     s.configure(
+        "Horizontal.TProgressbar",
+        background=p.PRIMARY,
+        troughcolor=p.SURFACE_ALT,
+        bordercolor=p.BORDER,
+        lightcolor=p.PRIMARY,
+        darkcolor=p.PRIMARY,
+        thickness=6,
+    )
+    s.configure(
         "Vertical.TScrollbar",
-        background=p.CARD,
-        troughcolor=p.SURFACE,
-        bordercolor=p.SURFACE,
+        background=p.BORDER_STRONG,
+        troughcolor=p.SURFACE_ALT,
+        bordercolor=p.SURFACE_ALT,
         arrowcolor=p.MUTED,
         gripcount=0,
+        width=10,
     )
-    s.map("Vertical.TScrollbar", background=[("active", p.CARD_HOVER)])
-    s.configure("Treeview", background=p.CARD, foreground=p.FG, fieldbackground=p.CARD, rowheight=28, borderwidth=0)
-    s.configure("Treeview.Heading", background=p.SURFACE, foreground=p.MUTED, relief="flat")
-    s.map("Treeview", background=[("selected", p.PRIMARY)], foreground=[("selected", "#FFFFFF")])
+    s.map("Vertical.TScrollbar", background=[("active", p.MUTED)])
+    s.configure("Treeview", background=p.SURFACE, foreground=p.FG, fieldbackground=p.SURFACE, rowheight=30, borderwidth=0)
+    s.configure("Treeview.Heading", background=p.SURFACE_ALT, foreground=p.MUTED, relief="flat", font=(fam, 9, "bold"))
+    s.map("Treeview", background=[("selected", p.ACCENT_SOFT)], foreground=[("selected", p.FG)])
     s.configure("TButton", background=p.CARD_HOVER, foreground=p.FG, borderwidth=0, padding=(12, 6))
     s.map("TButton", background=[("active", p.BORDER)])
     return s
@@ -261,9 +280,9 @@ def make_avatar_image(size: int, label: str, bg_hex: str | None = None, master=N
     im = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     draw = ImageDraw.Draw(im)
     draw.ellipse((1, 1, s - 2, s - 2), fill=color)
-    text = initials_of(label)
+    text = "✆" if label == "✆" else initials_of(label)
     font = None
-    for fname in ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"):
+    for fname in ("segoeuib.ttf", "segoeui.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"):
         try:
             font = ImageFont.truetype(fname, int(s * 0.40))
             break
