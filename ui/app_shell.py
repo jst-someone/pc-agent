@@ -30,6 +30,7 @@ from ui.components import (
     Tooltip,
 )
 from ui.pages.activity import ActivityPage
+from ui.pages.assistant import AssistantPage
 from ui.pages.dashboard import DashboardPage
 from ui.pages.devices import DevicesPage
 from ui.pages.pairing import PairingPage
@@ -205,6 +206,7 @@ class AppShell:
 
         self._nav_defs = [
             ("dashboard", "🏠", "Dashboard"),
+            ("assistant", "🤖", "Assistant"),
             ("phone", "📱", "Phone"),
             ("messages", "💬", "Messages"),
             ("calls", "📞", "Calls"),
@@ -287,7 +289,7 @@ class AppShell:
         self.view_host.pack(fill="both", expand=True, padx=14, pady=(10, 4))
 
         self.views: dict[str, tk.Frame] = {}
-        for k in ("dashboard", "pairing", "phone", "messages", "calls", "photos", "devices", "activity", "settings"):
+        for k in ("dashboard", "assistant", "pairing", "phone", "messages", "calls", "photos", "devices", "activity", "settings"):
             self.views[k] = tk.Frame(self.view_host, bg=p.BG)
 
         self.dashboard_page = DashboardPage(
@@ -297,6 +299,11 @@ class AppShell:
             on_send_files=self.ctrl.pick_and_send_files,
             on_open_folder=self._open_downloads_dir,
             on_open_viewer=self.ctrl.open_mobile_viewer,
+            on_toast=self.show_toast,
+        )
+        self.assistant_page = AssistantPage(
+            self.views["assistant"],
+            self.ctrl,
             on_toast=self.show_toast,
         )
         self.pairing_page = PairingPage(
@@ -563,6 +570,7 @@ class AppShell:
 
         titles = {
             "dashboard": ("Dashboard", "Device overview, quick actions, and live recent activity"),
+            "assistant": ("AI Assistant", "Text control across your PC & Android phone with safety gate and audit log"),
             "pairing": ("Pairing & Connection Details", "PIN countdown, QR code, LAN IP & Internet Relay details"),
             "phone": ("Phone Status", "Battery, connectivity, Ring My Phone & Do Not Disturb"),
             "messages": ("Messages", "Read and reply to SMS conversations"),
@@ -579,6 +587,8 @@ class AppShell:
 
         if key == "dashboard":
             self.dashboard_page.refresh()
+        elif key == "assistant":
+            self.assistant_page.refresh()
         elif key in ("phone", "messages", "calls", "photos"):
             self.phone_views.ensure_tab_loaded(key)
         elif key == "pairing":
@@ -745,6 +755,8 @@ class AppShell:
         self.phone_views.refresh_all()
         if self.active_view == "dashboard":
             self.dashboard_page.refresh()
+        elif self.active_view == "assistant":
+            self.assistant_page.refresh()
         elif self.active_view == "pairing":
             self.pairing_page.refresh()
         elif self.active_view == "devices":
@@ -801,6 +813,10 @@ class AppShell:
 
         for he in hub_evs:
             self.phone_views.apply_event(he)
+
+        if any(e.startswith("ai:") for e in agent_evs) and self.active_view != "assistant":
+            # Surface confirmation popups even when another tab is active
+            self.assistant_page.refresh()
 
         if agent_evs or hub_evs:
             if "pair_ok" in agent_evs and self.active_view == "pairing":

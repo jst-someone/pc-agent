@@ -10,6 +10,7 @@ import base64
 import io
 import json
 import logging
+import re
 from typing import Any, Callable
 import wave
 
@@ -29,6 +30,69 @@ from assistant.providers.base import (
 log = logging.getLogger("assistant.gemini")
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+_EXCLUDED_MODEL_TOKENS = (
+    "embedding",
+    "aqa",
+    "imagen",
+    "veo",
+    "tts",
+    "image",
+    "nano-banana",
+    "robotics",
+    "customtools",
+    "computer-use",
+    "decision-",
+)
+
+
+def _version_key(name: str) -> tuple[int, int]:
+    low = name.lower()
+    if low.endswith("-latest"):
+        return (999, 0)
+    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
+    if m:
+        return (int(m.group(1)), int(m.group(2) or 0))
+    return (0, 0)
+
+
+def rank_models_for_role(role: str, models: list[ModelInfo]) -> list[ModelInfo]:
+    """Ranks candidate Gemini models for a role, preferring active stable versions."""
+    needed_method = "bidiGenerateContent" if role == "live" else "generateContent"
+    candidates = [
+        m
+        for m in models
+        if needed_method in m.supported_methods
+        and "gemini" in m.name.lower()
+        and not any(bad in m.name.lower() for bad in _EXCLUDED_MODEL_TOKENS)
+    ]
+
+    def _score(m: ModelInfo) -> tuple[Any, ...]:
+        low = m.name.lower()
+        maj, min_v = _version_key(low)
+        is_preview = 1 if ("exp" in low or "preview" in low) else 0
+        if role == "decider":
+            tier = 0 if "lite" in low else (1 if "flash" in low else 2)
+            return (tier, is_preview, -maj, -min_v, low)
+        if role == "live":
+            tier = 0 if ("live" in low or "native-audio" in low or "flash" in low) else 1
+            return (tier, is_preview, -maj, -min_v, low)
+        if role == "stt":
+            tier = 0 if ("flash" in low and "lite" not in low and "omni" not in low) else (1 if ("flash" in low or "transcribe" in low) else 2)
+            return (tier, is_preview, -maj, -min_v, low)
+        tier = 0 if ("flash" in low and "lite" not in low and "omni" not in low) else (1 if "flash" in low else 2)
+        return (tier, is_preview, -maj, -min_v, low)
+
+    return sorted(candidates, key=_score)
+
+
+def pick_best_models(models: list[ModelInfo]) -> dict[str, str]:
+    picked: dict[str, str] = {}
+    for role in ("planner", "decider", "stt", "live"):
+        ranked = rank_models_for_role(role, models)
+        if ranked:
+            picked[role] = ranked[0].name.removeprefix("models/")
+    return picked
 
 DECIDER_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
@@ -119,6 +183,7 @@ class GeminiProvider(AssistantProvider):
         self.backoff_base_s = max(0.0, float(backoff_base_s))
         self._sleep = sleep_fn or asyncio.sleep
         self._models_cache: list[ModelInfo] | None = None
+        self._unhealthy_models: set[str] = set()
 
     def _get_api_key(self) -> str:
         key = (self._explicit_key if self._explicit_key is not None else load_api_key(self.config)) or ""
@@ -266,43 +331,37 @@ class GeminiProvider(AssistantProvider):
             return _normalize_model_path(cfg_val)
 
         models = await self.list_models(use_cache=True)
-        needed_method = "bidiGenerateContent" if role == "live" else "generateContent"
-        candidates = [
-            m for m in models
-            if needed_method in m.supported_methods
-            and "gemini" in m.name.lower()
-            and not any(bad in m.name.lower() for bad in ("embedding", "aqa", "imagen", "veo", "tts"))
-        ]
+        ranked = rank_models_for_role(role, models)
+        healthy = [m for m in ranked if _normalize_model_path(m.name) not in self._unhealthy_models]
+        candidates = healthy or ranked
         if not candidates:
+            needed_method = "bidiGenerateContent" if role == "live" else "generateContent"
             raise ProviderError(
                 f"No available Gemini model supports {needed_method}. Run `python -m assistant.doctor`.",
                 code="model_not_found",
                 retryable=False,
             )
-
-        def _score(m: ModelInfo) -> tuple[int, str]:
-            low = m.name.lower()
-            if role == "decider":
-                tier = 0 if "lite" in low else (1 if "flash" in low else 2)
-            elif role == "live":
-                tier = 0 if ("live" in low or "native-audio" in low or "flash" in low) else 1
-            else:
-                tier = 0 if ("flash" in low and "lite" not in low) else (1 if "flash" in low else 2)
-            stable_penalty = 1 if ("exp" in low or "preview" in low) else 0
-            return (tier * 2 + stable_penalty, low)
-
-        chosen = min(candidates, key=_score)
-        return _normalize_model_path(chosen.name)
+        return _normalize_model_path(candidates[0].name)
 
     def _build_contents(self, messages: list[dict[str, Any]], frames: list[bytes] | None) -> list[dict[str, Any]]:
         contents: list[dict[str, Any]] = []
         for idx, msg in enumerate(messages):
             role = "model" if msg.get("role") in ("model", "assistant") else "user"
+            if role == "model" and msg.get("raw_parts"):
+                raw_parts = [dict(p) for p in msg["raw_parts"] if isinstance(p, dict) and p]
+                if raw_parts:
+                    contents.append({"role": role, "parts": raw_parts})
+                    continue
             parts: list[dict[str, Any]] = []
             if msg.get("text"):
                 parts.append({"text": str(msg["text"])})
             for tc in msg.get("tool_calls", ()):
-                parts.append({"functionCall": {"name": tc["name"], "args": tc.get("args", {})}})
+                fc_part: dict[str, Any] = {"functionCall": {"name": tc["name"], "args": tc.get("args", {})}}
+                if tc.get("thoughtSignature"):
+                    fc_part["thoughtSignature"] = tc["thoughtSignature"]
+                elif tc.get("thought_signature"):
+                    fc_part["thoughtSignature"] = tc["thought_signature"]
+                parts.append(fc_part)
             for tr in msg.get("tool_results", ()):
                 parts.append({
                     "functionResponse": {
@@ -334,6 +393,7 @@ class GeminiProvider(AssistantProvider):
     def _parse_planner_chunks(chunks: list[dict[str, Any]]) -> PlannerTurn:
         tool_calls: list[ToolCall] = []
         text_parts: list[str] = []
+        model_parts: list[dict[str, Any]] = []
         usage: dict[str, int] = {}
 
         for idx, chunk in enumerate(chunks):
@@ -349,15 +409,21 @@ class GeminiProvider(AssistantProvider):
                 for p_idx, part in enumerate(content.get("parts", ())):
                     if not isinstance(part, dict):
                         continue
-                    if "text" in part and part["text"]:
+                    model_parts.append(dict(part))
+                    if "text" in part and part["text"] and not part.get("thought"):
                         text_parts.append(str(part["text"]))
                     fc = part.get("functionCall")
                     if isinstance(fc, dict) and fc.get("name"):
+                        extra: dict[str, Any] = {}
+                        sig = part.get("thoughtSignature") or part.get("thought_signature")
+                        if sig:
+                            extra["thoughtSignature"] = sig
                         tool_calls.append(
                             ToolCall(
                                 name=str(fc["name"]),
                                 args=dict(fc.get("args") or {}),
                                 call_id=f"fc-{idx}-{p_idx}",
+                                extra=extra,
                             )
                         )
 
@@ -384,6 +450,7 @@ class GeminiProvider(AssistantProvider):
             done=done_text,
             text=full_text,
             usage=usage,
+            model_parts=model_parts,
         )
 
     async def plan_step(
@@ -395,7 +462,7 @@ class GeminiProvider(AssistantProvider):
         frames: list[bytes] | None = None,
         model: str = "",
     ) -> PlannerTurn:
-        model_path = await self.resolve_model("planner", model)
+        is_dynamic = not (model.strip() or (self.config.gemini.planner_model or "").strip())
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": self._build_contents(messages, frames),
@@ -412,14 +479,26 @@ class GeminiProvider(AssistantProvider):
             ]
             body["tools"] = [{"functionDeclarations": decls}]
 
-        chunks = await self._request_with_backoff(
-            "POST",
-            f"/{model_path}:streamGenerateContent?alt=sse",
-            json_body=body,
-            stream_sse=True,
-        )
-        assert isinstance(chunks, list)
-        return self._parse_planner_chunks(chunks)
+        attempts_budget = 4 if is_dynamic else 1
+        last_err: ProviderError | None = None
+        for _ in range(attempts_budget):
+            model_path = await self.resolve_model("planner", model)
+            try:
+                chunks = await self._request_with_backoff(
+                    "POST",
+                    f"/{model_path}:streamGenerateContent?alt=sse",
+                    json_body=body,
+                    stream_sse=True,
+                )
+                assert isinstance(chunks, list)
+                return self._parse_planner_chunks(chunks)
+            except ProviderError as exc:
+                last_err = exc
+                if not is_dynamic or exc.code not in ("bad_request", "server_error", "timeout"):
+                    raise
+                self._unhealthy_models.add(model_path)
+        assert last_err is not None
+        raise last_err
 
     async def decide(
         self,

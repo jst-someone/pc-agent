@@ -744,9 +744,10 @@ class DeviceCard(ModernCard):
             ("power", "Power"),
             ("audio", "Audio"),
             ("terminal", "Terminal"),
+            ("ai_control", "AI Control"),
         ]
         for idx, (pkey, plabel) in enumerate(perm_defs):
-            enabled = bool(perms.get(pkey, pkey != "terminal"))
+            enabled = bool(perms.get(pkey, pkey not in ("terminal", "ai_control")))
             btn = FluentButton(
                 perm_bar,
                 f"{'✓' if enabled else '○'} {plabel}",
@@ -756,9 +757,9 @@ class DeviceCard(ModernCard):
                 pady=3,
                 size=8,
             )
-            btn.grid(row=idx // (4 if narrow else 7), column=idx % (4 if narrow else 7), padx=(0, 6), pady=2, sticky="w")
+            btn.grid(row=idx // (4 if narrow else 8), column=idx % (4 if narrow else 8), padx=(0, 6), pady=2, sticky="w")
 
         def _flip(key: str, cur_perms: dict):
             updated = dict(cur_perms)
-            updated[key] = not bool(updated.get(key, key != "terminal"))
+            updated[key] = not bool(updated.get(key, key not in ("terminal", "ai_control")))
             on_perm_toggle(did, updated)

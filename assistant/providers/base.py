@@ -20,6 +20,7 @@ class ToolCall:
     name: str
     args: dict[str, Any] = field(default_factory=dict)
     call_id: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -29,6 +30,7 @@ class PlannerTurn:
     done: str | None = None
     text: str = ""
     usage: dict[str, int] = field(default_factory=dict)
+    model_parts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

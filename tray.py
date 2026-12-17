@@ -51,6 +51,9 @@ class TrayIcon:
         on_open_app=None,
         get_pin=None,
         on_show_pin=None,
+        on_toggle_ai=None,
+        get_ai_state=None,
+        on_stop_ai=None,
         **_legacy,
     ):
         self._idle_icon = _make_icon("gray")
@@ -59,6 +62,9 @@ class TrayIcon:
         self._on_open_app = on_open_app
         self._get_pin = get_pin
         self._on_show_pin = on_show_pin
+        self._on_toggle_ai = on_toggle_ai
+        self._get_ai_state = get_ai_state
+        self._on_stop_ai = on_stop_ai
         self._connected = False
         self._device_name = ""
         self._relay_state = "Disabled"
@@ -73,8 +79,21 @@ class TrayIcon:
                 pystray.MenuItem(self._device_line, None, enabled=False),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Open Dashboard", lambda i, it: self._open_app("dashboard"), default=True),
+                pystray.MenuItem("Open Assistant", lambda i, it: self._open_app("assistant")),
                 pystray.MenuItem("Open Phone Link", lambda i, it: self._open_app("phone")),
                 pystray.MenuItem("Open Messages", lambda i, it: self._open_app("messages")),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    self._ai_line,
+                    pystray.Menu(
+                        pystray.MenuItem("Toggle On/Off (1 hour)", lambda i, it: self._toggle_ai(None)),
+                        pystray.MenuItem("Turn On · 15 min", lambda i, it: self._toggle_ai(15)),
+                        pystray.MenuItem("Turn On · 1 hour", lambda i, it: self._toggle_ai(60)),
+                        pystray.MenuItem("Turn On · Until off", lambda i, it: self._toggle_ai(0)),
+                        pystray.MenuItem("Turn Off", lambda i, it: self._toggle_ai(-1)),
+                    ),
+                ),
+                pystray.MenuItem("Stop Assistant", self._stop_ai),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Connection Details", lambda i, it: self._open_app("pairing")),
                 pystray.MenuItem(self._pin_line, self._show_pin),
@@ -165,6 +184,32 @@ class TrayIcon:
             except Exception:
                 log.exception("show pin failed")
         self._open_app("pairing")
+
+    def _ai_line(self, _item=None) -> str:
+        if self._get_ai_state is not None:
+            try:
+                st = self._get_ai_state() or {}
+                if st.get("enabled"):
+                    rem = st.get("remaining_s")
+                    return f"AI Control: ON ({max(1, (int(rem) + 59) // 60)}m)" if rem is not None else "AI Control: ON"
+            except Exception:
+                pass
+        return "AI Control: OFF"
+
+    def _toggle_ai(self, minutes: int | None = None):
+        if self._on_toggle_ai is not None:
+            try:
+                self._on_toggle_ai(minutes)
+                self.update_menu()
+            except Exception:
+                log.exception("toggle AI failed")
+
+    def _stop_ai(self, icon=None, item=None):
+        if self._on_stop_ai is not None:
+            try:
+                self._on_stop_ai()
+            except Exception:
+                log.exception("stop AI failed")
 
     def _quit(self, icon=None, item=None):
         self._on_quit()

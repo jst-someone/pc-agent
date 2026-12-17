@@ -25,7 +25,7 @@ VALID_MODES = {"dry-run", "background", "drive", "guide"}
 VALID_SCOPES = {"private", "full"}
 FORBIDDEN_SECRET_KEYS = {"api_key", "gemini_api_key", "secret", "token", "password"}
 
-_GEMINI_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{16,}")
+_GEMINI_KEY_PATTERN = re.compile(r"(?:AIza[0-9A-Za-z_\-]{16,}|AQ\.[0-9A-Za-z_\-]{16,})")
 
 
 class ConfigError(ValueError):

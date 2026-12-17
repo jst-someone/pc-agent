@@ -16,7 +16,7 @@ from typing import Any
 
 from assistant.config import DEFAULT_CONFIG_PATH, AssistantConfig, load_api_key, load_config, save_config
 from assistant.providers.base import AssistantProvider, ModelInfo, ProviderError
-from assistant.providers.gemini import GeminiProvider, _normalize_model_path
+from assistant.providers.gemini import GeminiProvider, _normalize_model_path, pick_best_models, rank_models_for_role
 
 
 ROLE_METHODS = {
@@ -62,31 +62,33 @@ class DoctorReport:
         return "\n".join(lines)
 
 
-def _pick_best_models(models: list[ModelInfo]) -> dict[str, str]:
-    usable = [
-        m for m in models
-        if "gemini" in m.name.lower()
-        and not any(bad in m.name.lower() for bad in ("embedding", "aqa", "imagen", "veo", "tts"))
-    ]
-    picked: dict[str, str] = {}
-    for role, needed_method in ROLE_METHODS.items():
-        cands = [m for m in usable if needed_method in m.supported_methods]
-        if not cands:
-            continue
-
-        def _score(m: ModelInfo) -> tuple[int, str]:
-            low = m.name.lower()
-            if role == "decider":
-                tier = 0 if "lite" in low else (1 if "flash" in low else 2)
-            elif role == "live":
-                tier = 0 if ("live" in low or "native-audio" in low or "flash" in low) else 1
-            else:
-                tier = 0 if ("flash" in low and "lite" not in low) else (1 if "flash" in low else 2)
-            preview_penalty = 1 if ("exp" in low or "preview" in low) else 0
-            return (tier * 2 + preview_penalty, low)
-
-        picked[role] = min(cands, key=_score).name.removeprefix("models/")
-    return picked
+async def _probe_live_pick(prov: GeminiProvider, models: list[ModelInfo], picked: dict[str, str]) -> dict[str, str]:
+    """Probes top generateContent candidates with a quick 5s timeout so --pick skips 404/503 models."""
+    out = dict(picked)
+    fast_prov = GeminiProvider(
+        prov.config,
+        api_key=prov._explicit_key,
+        base_url=prov.base_url,
+        transport=prov._transport,
+        timeout_s=5.0,
+        max_retries=1,
+    )
+    for role in ("planner", "decider", "stt"):
+        ranked = rank_models_for_role(role, models)[:6]
+        for cand in ranked:
+            short = cand.name.removeprefix("models/")
+            try:
+                await fast_prov.plan_step(
+                    system_prompt="Reply OK.",
+                    messages=[{"role": "user", "text": "OK"}],
+                    tools=[],
+                    model=short,
+                )
+                out[role] = short
+                break
+            except ProviderError:
+                continue
+    return out
 
 
 async def run_doctor(
@@ -95,6 +97,7 @@ async def run_doctor(
     config_path: Path | None = None,
     provider: AssistantProvider | None = None,
     pick: bool = False,
+    probe: bool | None = None,
 ) -> DoctorReport:
     cfg_path = config_path or DEFAULT_CONFIG_PATH
     cfg = config or load_config(cfg_path)
@@ -139,7 +142,10 @@ async def run_doctor(
         )
 
     if models:
-        report.recommended = _pick_best_models(models)
+        report.recommended = pick_best_models(models)
+        should_probe = bool(probe) if probe is not None else (pick and isinstance(prov, GeminiProvider) and prov._transport is None)
+        if should_probe and isinstance(prov, GeminiProvider):
+            report.recommended = await _probe_live_pick(prov, models, report.recommended)
         by_name = {_normalize_model_path(m.name): m for m in models}
         if pick:
             for role, mid in report.recommended.items():

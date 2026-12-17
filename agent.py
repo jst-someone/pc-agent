@@ -37,6 +37,11 @@ from files import (
     FileReceiver,
     is_path_allowed,
 )
+from assistant.config import load_config as load_assistant_config
+from assistant.doctor import run_doctor as run_assistant_doctor_async
+from assistant.hub import AssistantHub, ClientSession
+from assistant.nodes import ActionResult, BaseNode, NodeScreen, NodeState, ObserveResult
+from assistant.protocol import is_assistant_message_type, make_envelope
 from assistant.tools import (
     LegacyContext,
     build_default_tool_registry,
@@ -704,6 +709,133 @@ legacy_registry = build_legacy_command_registry()
 tool_registry = build_default_tool_registry()
 
 
+class _LocalPCNode(BaseNode):
+    """PC node adapter backed by existing capture/UAC helpers (Phase 3 adds UIA/input)."""
+
+    def __init__(self, device_id: str) -> None:
+        self.device_id = device_id
+        self.platform = "windows"
+        self.capabilities = ("screenshot",)
+        self.screen = NodeScreen(width=max(1, capture.width), height=max(1, capture.height), scale=1.0)
+        self.secure_ok = True
+        self.online = True
+
+    async def observe(self, *, want: str = "both", scope: str = "full", app: str | None = None) -> ObserveResult:
+        state = await self.get_state()
+        return ObserveResult(seq=0, frame_jpeg=None, elements=[], state=state, secure_ok=self.secure_ok, scope=scope)
+
+    async def act(
+        self,
+        *,
+        cmd_id: str,
+        line: str,
+        mode: str = "dry-run",
+        element: dict | None = None,
+        expect_frame_seq: int | None = None,
+    ) -> ActionResult:
+        return ActionResult(
+            cmd_id=cmd_id,
+            ok=False,
+            observed_via="noop",
+            error="gui_not_enabled",
+            detail="PC GUI tier execution is implemented in Phase 3; use structured tools.",
+        )
+
+    async def get_state(self) -> NodeState:
+        active_uac, reason = await asyncio.to_thread(get_uac_or_elevated_status)
+        locked = bool(active_uac and reason in ("secure_desktop", "locked"))
+        self.secure_ok = not locked
+        return NodeState(foreground_app="", held=[], locked=locked)
+
+    async def stop(self, *, scope: str = "escape") -> list[str]:
+        return []
+
+
+class _RemotePhoneNode(BaseNode):
+    """Connected Android phone node placeholder (Phase 4 adds Accessibility/ADB gestures)."""
+
+    def __init__(self, device_id: str) -> None:
+        self.device_id = device_id
+        self.platform = "android"
+        self.capabilities = ()
+        self.screen = NodeScreen(width=1080, height=2400, scale=1.0)
+        self.secure_ok = True
+        self.online = True
+
+    async def observe(self, *, want: str = "both", scope: str = "full", app: str | None = None) -> ObserveResult:
+        return ObserveResult(seq=0, frame_jpeg=None, elements=[], state=NodeState(), secure_ok=True, scope=scope)
+
+    async def act(
+        self,
+        *,
+        cmd_id: str,
+        line: str,
+        mode: str = "dry-run",
+        element: dict | None = None,
+        expect_frame_seq: int | None = None,
+    ) -> ActionResult:
+        return ActionResult(
+            cmd_id=cmd_id,
+            ok=False,
+            observed_via="noop",
+            error="phone_gui_not_enabled",
+            detail="Phone GUI tier execution is implemented in Phase 4; use phone tools.",
+        )
+
+    async def get_state(self) -> NodeState:
+        return NodeState(foreground_app="", held=[], locked=False)
+
+    async def stop(self, *, scope: str = "escape") -> list[str]:
+        return []
+
+
+assistant_hub: AssistantHub | None = None
+_pc_ai_session: ClientSession | None = None
+_assistant_ui_cache: dict = {
+    "latest_task": {},
+    "latest_say": "",
+    "pending_confirm": None,
+}
+
+
+def _on_assistant_hub_event(kind: str, payload: dict) -> None:
+    if kind == "task_updated":
+        _assistant_ui_cache["latest_task"] = dict(payload)
+    elif kind == "say":
+        _assistant_ui_cache["latest_say"] = str(payload.get("text") or "")
+    elif kind == "confirm_request":
+        _assistant_ui_cache["pending_confirm"] = dict(payload)
+    elif kind == "confirm_closed":
+        cur = _assistant_ui_cache.get("pending_confirm")
+        if isinstance(cur, dict) and cur.get("confirm_id") == payload.get("confirm_id"):
+            _assistant_ui_cache["pending_confirm"] = None
+    elif kind == "master_switch" and tray is not None:
+        tray.update_menu()
+    elif kind == "error":
+        _assistant_ui_cache["latest_say"] = str(payload.get("message") or "")
+    main_app_ui.notify_event(f"ai:{kind}")
+
+
+def get_or_create_assistant_hub(provider_override=None) -> AssistantHub:
+    global assistant_hub
+    if assistant_hub is not None:
+        return assistant_hub
+    cfg = load_assistant_config()
+    hub = AssistantHub(
+        config=cfg,
+        provider=provider_override,
+        tools=tool_registry,
+        pairing=pairing,
+        tool_env=_agent_cmd_env,
+        phone_link=phone_link_hub,
+    )
+    pc_id = pairing.pc_id or "pc-local"
+    hub.register_node(_LocalPCNode(pc_id), aliases=("pc", "laptop", pc_id))
+    hub.add_state_listener(_on_assistant_hub_event)
+    assistant_hub = hub
+    return hub
+
+
 async def handle_command(
     ws,
     receiver,
@@ -840,6 +972,7 @@ async def handle_client(ws, is_relay: bool = False):
     loop = asyncio.get_running_loop()
     last_rx = [time.monotonic()]
     idle_watchdog_task = None
+    ws_ai_session: ClientSession | None = None
 
     async def _stop_audio():
         nonlocal audio_task, audio_stream
@@ -1007,6 +1140,8 @@ async def handle_client(ws, is_relay: bool = False):
                         }
                         activity.record("session_start", f"Device connected from {remote_ip} ({'Relay' if is_relay else 'LAN'})", device_id)
                         phone_link_hub.on_connect(device_id)
+                        hub = get_or_create_assistant_hub()
+                        hub.register_node(_RemotePhoneNode(device_id), aliases=("phone",))
                         if tray:
                             tray.set_connected(True, dev_name)
                             if is_relay:
@@ -1069,6 +1204,33 @@ async def handle_client(ws, is_relay: bool = False):
                 download_task = asyncio.create_task(_stream_file_download(ws, data.get("path", ""), int(data.get("offset", 0) or 0)))
                 continue
 
+            if is_assistant_message_type(msg_type):
+                hub = get_or_create_assistant_hub()
+
+                async def _ws_send_ai(env_dict: dict, sock=ws) -> None:
+                    await sock.send(json.dumps(env_dict))
+
+                req_sid = str(data.get("session") or "")
+                target_sess = hub._sessions.get(req_sid) if req_sid else ws_ai_session
+                if target_sess is None and device_id:
+                    existing_sids = hub._device_session_ids.get(device_id)
+                    if existing_sids:
+                        target_sess = hub._sessions.get(next(iter(existing_sids)))
+                resp_env = await hub.handle_envelope(
+                    data,
+                    session=target_sess,
+                    is_remote=True,
+                    send_fn=_ws_send_ai,
+                    device_id=device_id or "phone",
+                )
+                if resp_env and resp_env.get("type") == "ai.session.created":
+                    ws_ai_session = hub._sessions.get(resp_env["data"]["session"])
+                elif ws_ai_session is None and device_id:
+                    sids = hub._device_session_ids.get(device_id)
+                    if sids:
+                        ws_ai_session = hub._sessions.get(next(iter(sids)))
+                continue
+
             try:
                 await handle_command(
                     ws,
@@ -1121,6 +1283,11 @@ async def handle_client(ws, is_relay: bool = False):
                 pass
         prev_meta = _client_meta.pop(ws, None)
         connected_clients.pop(ws, None)
+        if authed and device_id and assistant_hub is not None:
+            still_connected = any(did == device_id for did in connected_clients.values())
+            if not still_connected:
+                assistant_hub.disconnect_device(device_id)
+                assistant_hub.unregister_node(device_id)
         if not connected_clients:
             phone_link_hub.on_disconnect()
         if not connected_clients and tray:
@@ -1720,6 +1887,93 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         def open_mobile_viewer(self):
             _open_mobile_viewer()
 
+        def get_assistant_snapshot(self) -> dict:
+            hub = get_or_create_assistant_hub()
+            targets = ["pc"]
+            for n in hub.nodes.list_nodes():
+                if n.platform == "android" and "phone" not in targets:
+                    targets.append("phone")
+            return {
+                "master_switch": hub.master_switch_state(),
+                "budget": hub.budget.snapshot(),
+                "targets": targets,
+                "latest_task": dict(_assistant_ui_cache.get("latest_task") or {}),
+                "latest_say": str(_assistant_ui_cache.get("latest_say") or ""),
+                "pending_confirm": _assistant_ui_cache.get("pending_confirm"),
+            }
+
+        def set_assistant_enabled(self, enabled: bool, duration_minutes: int | None = None):
+            hub = get_or_create_assistant_hub()
+            loop.call_soon_threadsafe(hub.set_master_switch, bool(enabled), duration_minutes)
+
+        def run_assistant_task(self, text: str, target: str = "pc", mode: str = "dry-run", scope: str = "private") -> dict:
+            hub = get_or_create_assistant_hub()
+
+            async def _go():
+                global _pc_ai_session
+
+                async def _local_send(env: dict) -> None:
+                    return None
+
+                if _pc_ai_session is None or _pc_ai_session.session_id not in hub._sessions:
+                    _pc_ai_session, _ = await hub.create_session(
+                        client="pc_ui",
+                        device_id="local_pc",
+                        platform="windows",
+                        capabilities=(),
+                        mode=mode,
+                        scope=scope,
+                        is_remote=False,
+                        send_fn=_local_send,
+                    )
+                await hub.handle_envelope(
+                    make_envelope(
+                        "ai.task.start",
+                        f"pc-{uuid.uuid4().hex[:10]}",
+                        {"text": text, "origin": "text", "target": target, "mode": mode, "lang": "auto"},
+                        session=_pc_ai_session.session_id,
+                    ),
+                    session=_pc_ai_session,
+                    is_remote=False,
+                    device_id="local_pc",
+                    send_fn=_local_send,
+                )
+
+            asyncio.run_coroutine_threadsafe(_go(), loop)
+            return {"ok": True}
+
+        def stop_assistant(self):
+            hub = get_or_create_assistant_hub()
+            asyncio.run_coroutine_threadsafe(hub.stop_all(reason="pc_ui_stop"), loop)
+
+        def reply_assistant_confirm(self, confirm_id: str, approve: bool):
+            hub = get_or_create_assistant_hub()
+            loop.call_soon_threadsafe(hub.answer_confirmation, confirm_id, bool(approve))
+
+        def run_assistant_doctor(self, pick: bool = False) -> str:
+            hub = get_or_create_assistant_hub()
+            fut = asyncio.run_coroutine_threadsafe(
+                run_assistant_doctor_async(hub.config, provider=hub.provider, pick=pick),
+                loop,
+            )
+            rep = fut.result(timeout=20.0)
+            return rep.format_text()
+
+        def get_assistant_audit(self, limit: int = 40) -> list[dict]:
+            hub = get_or_create_assistant_hub()
+            return hub.audit.read_recent(limit)
+
+        def toggle_assistant_from_tray(self, minutes: int | None = None):
+            hub = get_or_create_assistant_hub()
+            if minutes == -1:
+                loop.call_soon_threadsafe(hub.set_master_switch, False, None)
+            elif minutes is not None:
+                loop.call_soon_threadsafe(hub.set_master_switch, True, None if minutes == 0 else int(minutes))
+            else:
+                new_state = not hub.is_master_enabled()
+                dur = hub.config.assistant.master_switch_default_minutes if new_state else None
+                loop.call_soon_threadsafe(hub.set_master_switch, new_state, dur)
+
         def restart_agent(self):
             _request_restart()
 
@@ -1733,11 +1987,17 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         _show_desktop_notification("PC Agent Pairing PIN", f"Current PIN: {pairing.current_pin}")
         _open_app("pairing")
 
+    hub = get_or_create_assistant_hub()
+    await hub.start()
+
     tray = TrayIcon(
         on_quit=lambda: loop.call_soon_threadsafe(stop.set),
         on_open_app=_open_app,
         get_pin=lambda: pairing.current_pin,
         on_show_pin=_show_pin_from_tray,
+        on_toggle_ai=app_controller.toggle_assistant_from_tray,
+        get_ai_state=hub.master_switch_state,
+        on_stop_ai=app_controller.stop_assistant,
     )
     activity.record("agent_start", f"Agent started on port {PORT} ({'wss' if TLS_ENABLED else 'ws'})")
     await asyncio.to_thread(ensure_shell_send_menu)
@@ -1765,6 +2025,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
 
     async with websockets.serve(handle_client, HOST, PORT, max_size=MAX_MESSAGE_BYTES, compression=None, ssl=ssl_ctx):
         await stop.wait()
+    await hub.stop()
     pc_monitor.set_keep_awake(False)
     relay_task.cancel()
     net_task.cancel()

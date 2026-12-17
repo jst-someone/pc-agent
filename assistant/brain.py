@@ -891,7 +891,10 @@ class AssistantBrain:
                 tool_results_msg: list[dict[str, Any]] = []
 
                 for tc in turn.tool_calls:
-                    model_tool_calls_msg.append({"name": tc.name, "args": tc.args})
+                    tc_dict: dict[str, Any] = {"name": tc.name, "args": tc.args}
+                    if getattr(tc, "extra", None) and tc.extra.get("thoughtSignature"):
+                        tc_dict["thoughtSignature"] = tc.extra["thoughtSignature"]
+                    model_tool_calls_msg.append(tc_dict)
                     payload: dict[str, Any] = {}
                     abort = False
                     abort_code = ""
@@ -1057,7 +1060,10 @@ class AssistantBrain:
                     await _emit_update("done", turn.done, turn.done)
                     return TaskOutcome(task_id=task_id, state="done", summary=turn.done, steps=steps)
 
-                messages.append({"role": "model", "text": turn.text, "tool_calls": model_tool_calls_msg})
+                model_msg: dict[str, Any] = {"role": "model", "text": turn.text, "tool_calls": model_tool_calls_msg}
+                if getattr(turn, "model_parts", None):
+                    model_msg["raw_parts"] = list(turn.model_parts)
+                messages.append(model_msg)
                 messages.append({"role": "user", "tool_results": tool_results_msg})
 
             msg = f"Stopped: reached maximum {MAX_TASK_STEPS} planner steps."
@@ -1071,16 +1077,20 @@ class AssistantBrain:
             return TaskOutcome(task_id=task_id, state="stopped", summary=msg, steps=steps, error_code="cancelled")
 
         except ProviderError as err:
-            fallback = await self._keyword_fallback(
-                task_id=task_id,
-                text=text,
-                mode=mode,
-                tool_ctx=tool_ctx,
-                node=target_node,
-                err=err,
-                request_confirm=_req_confirm,
-                denials_ref=denials_ref,
-                repeat_tracker=repeat_tracker,
+            fallback = (
+                await self._keyword_fallback(
+                    task_id=task_id,
+                    text=text,
+                    mode=mode,
+                    tool_ctx=tool_ctx,
+                    node=target_node,
+                    err=err,
+                    request_confirm=_req_confirm,
+                    denials_ref=denials_ref,
+                    repeat_tracker=repeat_tracker,
+                )
+                if err.code in ("unreachable", "timeout", "quota_exhausted", "missing_api_key", "server_error", "rate_limit")
+                else None
             )
             if fallback is not None:
                 self.memory.add(user_text=text, target_device=target_node.device_id, summary=fallback.summary)

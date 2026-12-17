@@ -314,6 +314,60 @@ class GeminiProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["type"], "OBJECT")
         self.assertEqual(out["properties"]["a"]["type"], "STRING")
 
+    async def test_thought_signature_preserved_across_tool_turns_and_aq_key_redacted(self) -> None:
+        seen_bodies: list[dict] = []
+        aq_secret = "AQ.Ab8FakeSecretKey1234567890"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                chunks = [
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {"thought": True, "text": "internal thought"},
+                                        {
+                                            "functionCall": {"name": "battery", "args": {}},
+                                            "thoughtSignature": "sig-abc-123",
+                                        },
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            else:
+                chunks = [{"candidates": [{"content": {"parts": [{"text": "Battery 100%."}]}}]}]
+            return httpx.Response(200, content=_sse_body(chunks), headers={"Content-Type": "text/event-stream"})
+
+        cfg = AssistantConfig(gemini=GeminiSettings(planner_model="gemini-3.5-flash-lite"))
+        prov = GeminiProvider(cfg, api_key=aq_secret, transport=httpx.MockTransport(handler))
+        t1 = await prov.plan_step(system_prompt="sys", messages=[{"role": "user", "text": "battery?"}], tools=[])
+        self.assertEqual(t1.text, "")  # thought=True not leaked as user reply
+        self.assertEqual(t1.tool_calls[0].extra.get("thoughtSignature"), "sig-abc-123")
+
+        await prov.plan_step(
+            system_prompt="sys",
+            messages=[
+                {"role": "user", "text": "battery?"},
+                {
+                    "role": "model",
+                    "raw_parts": t1.model_parts,
+                    "tool_calls": [{"name": "battery", "args": {}, "thoughtSignature": "sig-abc-123"}],
+                },
+                {"role": "user", "tool_results": [{"name": "battery", "result": {"ok": True}}]},
+            ],
+            tools=[],
+        )
+        model_parts_sent = seen_bodies[1]["contents"][1]["parts"]
+        self.assertEqual(model_parts_sent[-1]["thoughtSignature"], "sig-abc-123")
+
+        from assistant.config import redact_secret
+        self.assertNotIn(aq_secret, redact_secret(f"error {aq_secret}"))
+
 
 class AssistantDoctorTests(unittest.IsolatedAsyncioTestCase):
     async def test_doctor_pick_writes_models_without_secret(self) -> None:
