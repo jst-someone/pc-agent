@@ -9,14 +9,29 @@ log = logging.getLogger("tray")
 
 
 def _make_icon(color):
+    from pathlib import Path
+    import sys
+
     s = 128
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    logo_path = base_dir / "app_logo.png"
+    img = None
+    if logo_path.is_file():
+        try:
+            img = Image.open(logo_path).convert("RGBA").resize((s, s), Image.Resampling.LANCZOS)
+        except Exception:
+            img = None
+    if img is None:
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        d0 = ImageDraw.Draw(img)
+        ring0 = "#86EFAC" if color == "green" else "#94A3B8"
+        d0.rounded_rectangle((8, 8, s - 8, s - 8), radius=30, fill="#0F172A", outline=ring0, width=6)
+        d0.rounded_rectangle((38, 24, s - 38, s - 24), radius=12, fill="#1E293B", outline="#F8FAFC", width=4)
+
     d = ImageDraw.Draw(img)
-    fill = "#22C55E" if color == "green" else "#475569"
-    ring = "#86EFAC" if color == "green" else "#94A3B8"
-    d.rounded_rectangle((8, 8, s - 8, s - 8), radius=30, fill="#0F172A", outline=ring, width=6)
-    d.rounded_rectangle((38, 24, s - 38, s - 24), radius=12, fill="#1E293B", outline="#F8FAFC", width=4)
-    d.ellipse((s // 2 - 14, s // 2 - 14, s // 2 + 14, s // 2 + 14), fill=fill)
+    dot_fill = "#22C55E" if color == "green" else "#94A3B8"
+    d.ellipse((s - 46, s - 46, s - 4, s - 4), fill="#0B1120", outline="#FFFFFF", width=4)
+    d.ellipse((s - 39, s - 39, s - 11, s - 11), fill=dot_fill)
     return img.resize((64, 64), Image.Resampling.LANCZOS)
 
 
@@ -74,6 +89,7 @@ class TrayIcon:
         self._connected = False
         self._device_name = ""
         self._relay_state = "Disabled"
+        self._last_notify_view = "dashboard"
         self.icon = pystray.Icon(
             "RemotePCAgent",
             self._idle_icon,
@@ -110,6 +126,39 @@ class TrayIcon:
                 pystray.MenuItem("Quit", self._quit),
             ),
         )
+        self._install_win32_notify_hook()
+
+    def _install_win32_notify_hook(self):
+        """Route Windows toast/balloon clicks (NIN_BALLOONUSERCLICK) and tray double/key clicks to app restore."""
+        orig = getattr(self.icon, "_on_notify", None)
+        if not callable(orig):
+            return
+
+        def _wrapped_on_notify(wparam, lparam):
+            msg = int(lparam) & 0xFFFF
+            if msg == 0x0405:  # NIN_BALLOONUSERCLICK
+                self._open_app(self._last_notify_view or "dashboard")
+                return
+            if msg in (0x0400, 0x0401, 0x0203):  # NIN_SELECT, NIN_KEYSELECT, WM_LBUTTONDBLCLK
+                self._open_app("dashboard")
+                return
+            return orig(wparam, lparam)
+
+        self.icon._on_notify = _wrapped_on_notify
+        handlers = getattr(self.icon, "_message_handlers", None)
+        if isinstance(handlers, dict):
+            try:
+                from pystray import _util
+                wm_notify = getattr(getattr(_util, "win32", None), "WM_NOTIFY", None)
+                if wm_notify is not None and wm_notify in handlers:
+                    handlers[wm_notify] = _wrapped_on_notify
+                for k, v in list(handlers.items()):
+                    if v == orig:
+                        handlers[k] = _wrapped_on_notify
+            except Exception:
+                for k, v in list(handlers.items()):
+                    if v == orig:
+                        handlers[k] = _wrapped_on_notify
 
     def _status_line(self, _item=None) -> str:
         return "● Connected" if self._connected else "○ Disconnected"
@@ -151,7 +200,9 @@ class TrayIcon:
         self._relay_state = state
         self.update_menu()
 
-    def notify(self, title: str, message: str):
+    def notify(self, title: str, message: str, view: str | None = None):
+        if view:
+            self._last_notify_view = str(view)
         try:
             self.icon.notify((message or "")[:200], (title or "PC Agent")[:80])
         except Exception:

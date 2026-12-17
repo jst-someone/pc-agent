@@ -90,10 +90,17 @@ def strip_wake_prefix(text: str, wake_phrase: str = "hey agent") -> str:
     clean = normalize_utterance(text)
     if not clean or not wake_phrase:
         return clean
-    escaped = re.escape(wake_phrase.strip())
-    m = re.match(rf"^{escaped}\s*[,:-]?\s*(.+)$", clean, re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
+    wp = wake_phrase.strip()
+    candidates = [wp]
+    if wp.lower().startswith("hey ") and len(wp) > 4:
+        bare = wp[4:].strip()
+        if bare and bare.lower() not in ("agent", "pc"):
+            candidates.append(bare)
+    for cand in candidates:
+        escaped = re.escape(cand)
+        m = re.match(rf"^{escaped}\s*[,:-]?\s*(.+)$", clean, re.IGNORECASE)
+        if m:
+            return m.group(1).strip()
     return clean
 
 

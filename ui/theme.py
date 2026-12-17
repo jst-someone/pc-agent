@@ -15,13 +15,13 @@ SPACE_LG = 24
 SPACE_XL = 32
 RADIUS = 14
 
-ACCENT_PRESETS: dict[str, tuple[str, str, str]] = {
-    # key -> (accent_fg, primary_btn, primary_hover)
-    "blue": ("#60A5FA", "#2563EB", "#1D4ED8"),
-    "indigo": ("#818CF8", "#4F46E5", "#4338CA"),
-    "cyan": ("#22D3EE", "#0891B2", "#0E7490"),
-    "emerald": ("#34D399", "#059669", "#047857"),
-    "violet": ("#A78BFA", "#7C3AED", "#6D28D9"),
+ACCENT_PRESETS: dict[str, tuple[str, str, str, str, str]] = {
+    # key -> (accent_fg, primary_btn, primary_hover, soft_dark_bg, soft_light_bg)
+    "blue": ("#60A5FA", "#3B82F6", "#2563EB", "#132347", "#E0ECFF"),
+    "indigo": ("#818CF8", "#6366F1", "#4F46E5", "#1C1E4B", "#E6E7FF"),
+    "cyan": ("#22D3EE", "#0891B2", "#0E7490", "#0C2A36", "#DFF7FB"),
+    "emerald": ("#34D399", "#10B981", "#059669", "#092920", "#DCFCE7"),
+    "violet": ("#A78BFA", "#8B5CF6", "#7C3AED", "#231A45", "#EFE9FF"),
 }
 
 
@@ -40,6 +40,7 @@ class ThemePalette:
     MUTED: str
     SUBTLE: str
     ACCENT: str
+    ACCENT_SOFT: str
     PRIMARY: str
     PRIMARY_HOVER: str
     PRIMARY_FG: str
@@ -57,64 +58,66 @@ class ThemePalette:
 
 
 def build_palette(theme: str = "dark", accent: str = "blue") -> ThemePalette:
-    acc, pri, pri_h = ACCENT_PRESETS.get(str(accent or "blue").lower(), ACCENT_PRESETS["blue"])
+    acc, pri, pri_h, soft_d, soft_l = ACCENT_PRESETS.get(str(accent or "blue").lower(), ACCENT_PRESETS["blue"])
     if str(theme or "dark").lower() == "light":
         return ThemePalette(
             name="light",
             is_dark=False,
-            BG="#F3F5F9",
+            BG="#F4F6F9",
             SURFACE="#FFFFFF",
-            SURFACE_ALT="#EEF2F7",
+            SURFACE_ALT="#ECEFF4",
             CARD="#FFFFFF",
             CARD_HOVER="#F1F5F9",
-            BORDER="#E2E8F0",
-            BORDER_STRONG="#CBD5E1",
-            FG="#0F172A",
-            MUTED="#475569",
-            SUBTLE="#64748B",
-            ACCENT=pri,
+            BORDER="#E1E6EE",
+            BORDER_STRONG="#C7D0DE",
+            FG="#0D1117",
+            MUTED="#4E5A6C",
+            SUBTLE="#7A8699",
+            ACCENT=pri_h,
+            ACCENT_SOFT=soft_l,
             PRIMARY=pri,
             PRIMARY_HOVER=pri_h,
             PRIMARY_FG="#FFFFFF",
-            GOOD="#16A34A",
-            GOOD_HOVER="#15803D",
-            GOOD_BG="#DCFCE7",
+            GOOD="#059669",
+            GOOD_HOVER="#047857",
+            GOOD_BG="#D1FAE5",
             WARN="#D97706",
             WARN_BG="#FEF3C7",
             BAD="#DC2626",
             BAD_HOVER="#B91C1C",
             BAD_BG="#FEE2E2",
             BAD_FG="#B91C1C",
-            BUBBLE_IN="#E2E8F0",
+            BUBBLE_IN="#E6EBF2",
             BUBBLE_OUT=pri,
         )
     return ThemePalette(
         name="dark",
         is_dark=True,
-        BG="#0B1120",
-        SURFACE="#111827",
-        SURFACE_ALT="#0F172A",
-        CARD="#1E293B",
-        CARD_HOVER="#263348",
-        BORDER="#334155",
-        BORDER_STRONG="#475569",
-        FG="#F8FAFC",
-        MUTED="#94A3B8",
-        SUBTLE="#64748B",
+        BG="#090B10",
+        SURFACE="#0F131A",
+        SURFACE_ALT="#0B0E14",
+        CARD="#151A24",
+        CARD_HOVER="#1C2230",
+        BORDER="#232A38",
+        BORDER_STRONG="#343E52",
+        FG="#F3F5F8",
+        MUTED="#9AA5B8",
+        SUBTLE="#636E82",
         ACCENT=acc,
+        ACCENT_SOFT=soft_d,
         PRIMARY=pri,
         PRIMARY_HOVER=pri_h,
         PRIMARY_FG="#FFFFFF",
-        GOOD="#22C55E",
-        GOOD_HOVER="#16A34A",
-        GOOD_BG="#14532D",
+        GOOD="#10B981",
+        GOOD_HOVER="#059669",
+        GOOD_BG="#06281E",
         WARN="#F59E0B",
-        WARN_BG="#451A03",
+        WARN_BG="#2B1B04",
         BAD="#EF4444",
         BAD_HOVER="#DC2626",
-        BAD_BG="#450A0A",
+        BAD_BG="#2D0C10",
         BAD_FG="#FCA5A5",
-        BUBBLE_IN="#1E293B",
+        BUBBLE_IN="#1C2230",
         BUBBLE_OUT=pri,
     )
 

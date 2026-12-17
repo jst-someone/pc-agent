@@ -1,0 +1,307 @@
+"""Floating Ctrl+Space Spotlight-style Command & Voice Bar for quick PC/Phone tasks."""
+from __future__ import annotations
+
+import threading
+import tkinter as tk
+from tkinter import ttk
+from typing import Any, Callable
+
+from ui.components import DangerButton, ModernCard, PrimaryButton, SecondaryButton, StatusBadge
+from ui.theme import SPACE_SM, theme_mgr
+from ui.window_manager import apply_dwm_chrome
+
+
+class QuickCommandBar:
+    """Always-on-top command bar triggered by Ctrl+Space with live voice capture + text bar."""
+
+    def __init__(
+        self,
+        root: tk.Misc,
+        ctrl: Any,
+        *,
+        on_open_full: Callable[[], None] | None = None,
+        on_toast: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.root = root
+        self.ctrl = ctrl
+        self.on_open_full = on_open_full
+        self.on_toast = on_toast
+        self.win: tk.Toplevel | None = None
+        self._built_theme: str | None = None
+
+        self.target_var = tk.StringVar(value="pc")
+        self.mode_var = tk.StringVar(value="dry-run")
+        self.prompt_var = tk.StringVar()
+
+    def _ensure_built(self) -> None:
+        cur_theme = f"{theme_mgr.theme_name}:{theme_mgr.accent_name}"
+        if self.win is not None and self.win.winfo_exists():
+            if self._built_theme == cur_theme:
+                return
+            self.destroy()
+
+        p = theme_mgr.palette
+        win = tk.Toplevel(self.root)
+        win.title("Onyx Assistant")
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=p.BORDER_STRONG)
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        win.bind("<Escape>", lambda _e: self.close())
+        self.win = win
+        self._built_theme = cur_theme
+
+        card = ModernCard(win, bg=p.SURFACE, border=p.ACCENT, padx=16, pady=12)
+        card.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # Header row: brand + live voice pill + quick Enable + Full UI + close
+        hdr = tk.Frame(card, bg=p.SURFACE)
+        hdr.pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            hdr,
+            text="✦  Onyx Assistant",
+            bg=p.SURFACE,
+            fg=p.FG,
+            font=theme_mgr.font(10, bold=True),
+        ).pack(side="left")
+
+        self.voice_badge = StatusBadge(hdr, "Voice: Ready", tone="neutral", size=8)
+        self.voice_badge.pack(side="left", padx=(10, 6))
+
+        self.switch_badge = StatusBadge(hdr, "Switch: OFF", tone="neutral", size=8)
+        self.switch_badge.pack(side="left", padx=(0, 6))
+
+        self.enable_btn = SecondaryButton(hdr, "Enable 1h", self._enable_switch, padx=8, pady=2, size=8)
+
+        SecondaryButton(hdr, "×", self.close, padx=8, pady=2, size=8, tooltip="Close (Esc)").pack(side="right")
+        if self.on_open_full is not None:
+            SecondaryButton(
+                hdr, "Full UI", self._open_full, padx=9, pady=2, size=8, tooltip="Open full Assistant workspace"
+            ).pack(side="right", padx=(0, 6))
+
+        # Command composer bar + voice mic trigger
+        inp_row = tk.Frame(card, bg=p.SURFACE)
+        inp_row.pack(fill="x")
+
+        self.prompt_entry = tk.Entry(
+            inp_row,
+            textvariable=self.prompt_var,
+            bg=p.SURFACE_ALT,
+            fg=p.FG,
+            insertbackground=p.FG,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=p.BORDER,
+            highlightcolor=p.ACCENT,
+            font=theme_mgr.font(11),
+        )
+        self.prompt_entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=6)
+        self.prompt_entry.bind("<Return>", lambda _e: self._submit_text())
+        self.prompt_entry.bind("<Escape>", lambda _e: self.close())
+
+        self.target_combo = ttk.Combobox(
+            inp_row, textvariable=self.target_var, values=("pc", "phone"), width=6, state="readonly"
+        )
+        self.target_combo.pack(side="left", padx=(0, 6))
+
+        self.mode_combo = ttk.Combobox(
+            inp_row,
+            textvariable=self.mode_var,
+            values=("dry-run", "background", "drive", "guide"),
+            width=10,
+            state="readonly",
+        )
+        self.mode_combo.pack(side="left", padx=(0, 6))
+
+        self.mic_btn = SecondaryButton(
+            inp_row, "◎ Mic", self._toggle_mic, padx=10, pady=5, size=9, tooltip="Listen / Send Voice Clip"
+        )
+        self.mic_btn.pack(side="left", padx=(0, 6))
+
+        self.run_btn = PrimaryButton(inp_row, "Run", self._submit_text, padx=13, pady=5, size=9)
+        self.run_btn.pack(side="left", padx=(0, 6))
+
+        self.stop_btn = DangerButton(inp_row, "Stop", self._stop_all, padx=10, pady=5, size=9)
+        self.stop_btn.pack(side="left")
+
+        # Footer reply / hint line
+        self.status_lbl = tk.Label(
+            card,
+            text="Listening for voice or write a task and press Enter (Esc to close)",
+            bg=p.SURFACE,
+            fg=p.MUTED,
+            font=theme_mgr.font(8),
+            anchor="w",
+            wraplength=640,
+            justify="left",
+        )
+        self.status_lbl.pack(fill="x", pady=(8, 0))
+
+        win.withdraw()
+        apply_dwm_chrome(win, dark=p.is_dark)
+
+    def is_open(self) -> bool:
+        try:
+            return self.win is not None and self.win.winfo_exists() and str(self.win.state()) != "withdrawn"
+        except Exception:
+            return False
+
+    def open_bar(self, *, trigger_voice: bool = True) -> None:
+        self._ensure_built()
+        assert self.win is not None
+        w = 700
+        h = 148
+        try:
+            sw = max(720, int(self.root.winfo_screenwidth()))
+            sh = max(480, int(self.root.winfo_screenheight()))
+        except Exception:
+            sw, sh = 1280, 800
+        x = max(12, (sw - w) // 2)
+        y = max(36, int(sh * 0.16))
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        self.win.deiconify()
+        self.win.lift()
+        try:
+            self.win.focus_force()
+            self.prompt_entry.focus_set()
+            self.prompt_entry.selection_range(0, "end")
+        except Exception:
+            pass
+        self.refresh()
+
+        if trigger_voice and hasattr(self.ctrl, "trigger_push_to_talk"):
+            vst = self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}
+            if str((vst or {}).get("state") or "") != "capturing":
+                def _start_ptt() -> None:
+                    try:
+                        res = self.ctrl.trigger_push_to_talk()
+                        if isinstance(res, dict) and res.get("error"):
+                            self.root.after(0, lambda e=str(res["error"]): self.status_lbl.configure(text=f"Mic: {e}"))
+                        else:
+                            self.root.after(0, self.refresh)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_start_ptt, daemon=True, name="quick-bar-ptt").start()
+
+    def close(self) -> None:
+        if self.win is not None and self.win.winfo_exists():
+            try:
+                self.win.withdraw()
+            except Exception:
+                pass
+
+    def _open_full(self) -> None:
+        self.close()
+        if self.on_open_full is not None:
+            self.on_open_full()
+
+    def _enable_switch(self) -> None:
+        if hasattr(self.ctrl, "set_assistant_enabled"):
+            self.ctrl.set_assistant_enabled(True, 60)
+            self.root.after(100, self.refresh)
+
+    def _toggle_mic(self) -> None:
+        if not hasattr(self.ctrl, "trigger_push_to_talk"):
+            return
+        res = self.ctrl.trigger_push_to_talk()
+        if isinstance(res, dict) and res.get("error") and self.on_toast:
+            self.on_toast(str(res["error"]), "warn")
+        self.root.after(100, self.refresh)
+
+    def _stop_all(self) -> None:
+        if hasattr(self.ctrl, "cancel_voice_capture"):
+            self.ctrl.cancel_voice_capture()
+        if hasattr(self.ctrl, "stop_assistant"):
+            self.ctrl.stop_assistant()
+        self.root.after(100, self.refresh)
+
+    def _submit_text(self) -> None:
+        txt = self.prompt_var.get().strip()
+        if not txt:
+            vst = self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}
+            if str((vst or {}).get("state") or "") == "capturing" and hasattr(self.ctrl, "trigger_push_to_talk"):
+                self.ctrl.trigger_push_to_talk()
+                self.root.after(100, self.refresh)
+            return
+        if hasattr(self.ctrl, "cancel_voice_capture"):
+            self.ctrl.cancel_voice_capture()
+        if not hasattr(self.ctrl, "run_assistant_task"):
+            return
+        res = self.ctrl.run_assistant_task(
+            txt,
+            target=self.target_var.get().strip() or "pc",
+            mode=self.mode_var.get().strip() or "dry-run",
+            scope="private",
+        )
+        if isinstance(res, dict) and res.get("error"):
+            self.status_lbl.configure(text=str(res["error"]))
+            if self.on_toast:
+                self.on_toast(str(res["error"]), "warn")
+        else:
+            self.prompt_var.set("")
+            self.status_lbl.configure(text=f"Running: {txt[:110]}")
+        self.root.after(120, self.refresh)
+
+    def refresh(self) -> None:
+        if self.win is None or not self.win.winfo_exists():
+            return
+        if not hasattr(self.ctrl, "get_assistant_snapshot"):
+            return
+        try:
+            snap = self.ctrl.get_assistant_snapshot() or {}
+        except Exception:
+            return
+
+        sw = snap.get("master_switch") or {}
+        enabled = bool(sw.get("enabled", False))
+        rem = sw.get("remaining_s")
+        if enabled:
+            lbl = f"ON · {max(1, (int(rem) + 59) // 60)}m" if rem is not None else "ON"
+            self.switch_badge.set_status(lbl, "good")
+            self.enable_btn.pack_forget()
+        else:
+            self.switch_badge.set_status("Switch: OFF", "warn")
+            if not self.enable_btn.winfo_ismapped():
+                self.enable_btn.pack(side="left", padx=(0, 6))
+
+        vst = snap.get("voice") or (self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}) or {}
+        v_state = str(vst.get("state") or "idle")
+        v_muted = bool(vst.get("muted", False))
+        if v_muted:
+            self.voice_badge.set_status("Muted", "warn")
+        elif v_state in ("listening", "capturing", "thinking", "speaking"):
+            self.voice_badge.set_status(v_state.title(), "info" if v_state != "listening" else "good")
+        elif v_state == "error":
+            self.voice_badge.set_status("Mic Error", "bad")
+        else:
+            self.voice_badge.set_status("Voice: Ready", "neutral")
+
+        try:
+            self.mic_btn.set_text("Send Voice" if v_state == "capturing" else "◎ Mic")
+            self.mic_btn.set_variant("primary" if v_state == "capturing" else "secondary")
+        except Exception:
+            pass
+
+        targets = list(snap.get("targets") or ["pc"])
+        self.target_combo.configure(values=tuple(targets))
+        if self.target_var.get() not in targets and targets:
+            self.target_var.set(targets[0])
+
+        latest = snap.get("latest_task") or {}
+        summary = str(latest.get("summary") or snap.get("latest_say") or "").strip()
+        if summary:
+            self.status_lbl.configure(text=summary[:220])
+        elif v_state == "capturing":
+            self.status_lbl.configure(text="Listening now... speak your command or type in the bar above.")
+        else:
+            self.status_lbl.configure(text="Speak now or type a task and press Enter (Esc to close)")
+
+    def destroy(self) -> None:
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+            self.win = None

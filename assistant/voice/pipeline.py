@@ -216,6 +216,24 @@ class VoicePipeline:
         self._enqueue_clip(clip, origin, score)
         return True
 
+    def cancel_capture(self) -> bool:
+        """Aborts an active capture buffer without transcribing/running it."""
+        if self._accumulator is None:
+            return False
+        self._accumulator = None
+        self._ring.clear()
+        if self._single_ptt_mode:
+            self._single_ptt_mode = False
+            self.listening = False
+            try:
+                self.audio.stop()
+            except Exception:
+                pass
+            self._set_state("idle", "Cancelled")
+        elif self.listening and not self.muted:
+            self._set_state("listening", "Wake word active")
+        return True
+
     async def process_pending_once(self) -> bool:
         """Drains and processes one queued captured clip (deterministic test helper)."""
         if self._queue.empty():

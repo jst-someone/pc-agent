@@ -249,6 +249,16 @@ class WindowManager:
             if bring_to_front:
                 self.root.lift()
                 try:
+                    self.root.attributes("-topmost", True)
+                    self.root.after(80, lambda: self.root.attributes("-topmost", False))
+                except Exception:
+                    pass
+                if sys.platform == "win32":
+                    try:
+                        ctypes.windll.user32.SetForegroundWindow(int(self.root.winfo_id()))
+                    except Exception:
+                        pass
+                try:
                     self.root.focus_set()
                 except Exception:
                     pass

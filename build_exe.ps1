@@ -52,6 +52,13 @@ python -m PyInstaller `
     --hidden-import PIL._tkinter_finder `
     --hidden-import cryptography `
     --hidden-import websockets `
+    --hidden-import httpx `
+    --hidden-import keyring `
+    --hidden-import keyring.backends.Windows `
+    --copy-metadata keyring `
+    --hidden-import sounddevice `
+    --hidden-import webrtcvad `
+    --collect-all openwakeword `
     --hidden-import mss `
     --hidden-import pyautogui `
     --hidden-import numpy `

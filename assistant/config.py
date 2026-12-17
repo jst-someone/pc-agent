@@ -37,10 +37,10 @@ class ConfigError(ValueError):
 class AssistantSettings:
     enabled: bool = False
     language: str = "auto"
-    wake_phrase: str = "hey agent"
-    wake_engine: str = "openwakeword"
+    wake_phrase: str = "hey onyx"
+    wake_engine: str = "sapi"
     wake_sensitivity: float = 0.5
-    hotkey: str = "ctrl+alt+space"
+    hotkey: str = "ctrl+space"
     speak_replies: str = "voice_only"
     tts_engine: str = "kokoro"
     tts_voice: str = "af_heart"
@@ -182,10 +182,10 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
     assistant_cfg = AssistantSettings(
         enabled=bool(a_raw.get("enabled", False)),
         language=lang,
-        wake_phrase=str(a_raw.get("wake_phrase", "hey agent")).strip() or "hey agent",
-        wake_engine=str(a_raw.get("wake_engine", "openwakeword")).strip() or "openwakeword",
+        wake_phrase=str(a_raw.get("wake_phrase", "hey onyx")).strip() or "hey onyx",
+        wake_engine=str(a_raw.get("wake_engine", "sapi")).strip() or "sapi",
         wake_sensitivity=_clamp_float(a_raw.get("wake_sensitivity", 0.5), 0.5, 0.05, 0.99),
-        hotkey=str(a_raw.get("hotkey", "ctrl+alt+space")).strip() or "ctrl+alt+space",
+        hotkey=str(a_raw.get("hotkey", "ctrl+space")).strip() or "ctrl+space",
         speak_replies=speak,
         tts_engine=tts_engine,
         tts_voice=str(a_raw.get("tts_voice", "af_heart")).strip() or "af_heart",

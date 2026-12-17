@@ -43,7 +43,32 @@ def open_window(controller, target_view: str | None = None) -> bool:
 
     threading.Thread(
         target=_run_ui_thread,
-        args=(controller, target_view),
+        args=(controller, target_view, False),
+        daemon=True,
+        name="pc-agent-app-ui",
+    ).start()
+    return True
+
+
+def open_quick_command(controller) -> bool:
+    """Opens the floating Ctrl+Space command & voice prompt bar (without forcing main window open)."""
+    global _thread_started, _active_controller
+    try:
+        import tkinter  # noqa: F401
+    except Exception:
+        log.warning("tkinter unavailable; cannot open quick command bar")
+        return False
+
+    notify_event("open_quick_bar")
+    with _lock:
+        _active_controller = controller
+        if _thread_started:
+            return True
+        _thread_started = True
+
+    threading.Thread(
+        target=_run_ui_thread,
+        args=(controller, "assistant", True),
         daemon=True,
         name="pc-agent-app-ui",
     ).start()
@@ -78,10 +103,10 @@ def _drain_poll_state() -> tuple[bool, str | None, list[str], bool]:
     return quit_now, view_target, events, open_req
 
 
-def _run_ui_thread(controller, initial_view: str | None):
+def _run_ui_thread(controller, initial_view: str | None, start_hidden: bool = False):
     global _thread_started
     try:
-        RemotePCAppWindow(controller, initial_view=initial_view).run()
+        RemotePCAppWindow(controller, initial_view=initial_view, start_hidden=start_hidden).run()
     except Exception:
         log.exception("Main PC Agent window crashed")
     finally:
@@ -92,11 +117,12 @@ def _run_ui_thread(controller, initial_view: str | None):
 class RemotePCAppWindow(AppShell):
     """Public UI window class wrapping AppShell & subscribing PhoneLinkHub events."""
 
-    def __init__(self, controller, initial_view: str | None = None):
+    def __init__(self, controller, initial_view: str | None = None, start_hidden: bool = False):
         super().__init__(
             controller,
             initial_view=initial_view,
             poll_events_cb=_drain_poll_state,
+            start_hidden=start_hidden,
         )
 
     def _on_hub_event(self, event: str):

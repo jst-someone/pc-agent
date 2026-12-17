@@ -118,6 +118,8 @@ class InstantGrammarTests(unittest.TestCase):
 
         # Target override + wake stripping
         self.assertEqual(strip_wake_prefix("Hey Agent, open Chrome"), "open Chrome")
+        self.assertEqual(strip_wake_prefix("Hey Onyx, open Chrome", "hey onyx"), "open Chrome")
+        self.assertEqual(strip_wake_prefix("Onyx, open Chrome", "hey onyx"), "open Chrome")
         self.assertEqual(extract_target_override("mute on my phone"), ("phone", "mute"))
         self.assertEqual(extract_target_override("find my phone"), (None, "find my phone"))
 

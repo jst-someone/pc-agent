@@ -48,6 +48,8 @@ def _write_uninstaller(install_dir: Path, start_lnk: Path, desktop_lnk: Path):
 Get-Process -Name "RemotePCAgent" | Stop-Process -Force
 schtasks /End /TN "RemotePCAgent" | Out-Null
 schtasks /Delete /TN "RemotePCAgent" /F | Out-Null
+schtasks /Delete /TN "PCHelperStartup" /F | Out-Null
+Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "PCHelper" -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath "{start_lnk}" -Force
 Remove-Item -LiteralPath "{desktop_lnk}" -Force
 Remove-Item -Path "HKCU:\\{UNINSTALL_KEY}" -Force
@@ -128,14 +130,31 @@ def perform_install(
         )
 
     step(88, "Configuring startup option...")
+    run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    startup_cmd = f'"{dst_exe}" --tray --no-replace'
     if auto_startup:
-        subprocess.run(
-            ["schtasks", "/Create", "/TN", "RemotePCAgent", "/SC", "ONLOGON", "/TR", f'"{dst_exe}" --tray --no-replace', "/F"],
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, run_key) as rk:
+            winreg.SetValueEx(rk, "PCHelper", 0, winreg.REG_SZ, startup_cmd)
+        # Update/repair Scheduled Task if permitted, fallback to user-owned task name
+        res = subprocess.run(
+            ["schtasks", "/Create", "/TN", "RemotePCAgent", "/SC", "ONLOGON", "/TR", startup_cmd, "/F"],
             capture_output=True,
             creationflags=flags,
         )
+        if res.returncode != 0:
+            subprocess.run(
+                ["schtasks", "/Create", "/TN", "PCHelperStartup", "/SC", "ONLOGON", "/TR", startup_cmd, "/F"],
+                capture_output=True,
+                creationflags=flags,
+            )
     else:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as rk:
+                winreg.DeleteValue(rk, "PCHelper")
+        except OSError:
+            pass
         subprocess.run(["schtasks", "/Delete", "/TN", "RemotePCAgent", "/F"], capture_output=True, creationflags=flags)
+        subprocess.run(["schtasks", "/Delete", "/TN", "PCHelperStartup", "/F"], capture_output=True, creationflags=flags)
 
     if launch_after:
         step(95, "Launching PC Helper...")

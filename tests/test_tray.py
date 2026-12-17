@@ -44,6 +44,18 @@ class TrayTests(unittest.TestCase):
         self.assertEqual(shown_pins, [True])
         self.assertEqual(quit_calls, [True])
 
+    def test_balloon_click_opens_notification_view(self):
+        opened_views = []
+        t = tray.TrayIcon(
+            on_quit=lambda: None,
+            on_open_app=lambda view=None: opened_views.append(view),
+        )
+        t.notify("New SMS", "Hello", view="messages")
+        if hasattr(t.icon, "_on_notify"):
+            t.icon._on_notify(0, 0x0405)  # NIN_BALLOONUSERCLICK
+            t.icon._on_notify(0, 0x0203)  # WM_LBUTTONDBLCLK
+            self.assertEqual(opened_views, ["messages", "dashboard"])
+
 
 if __name__ == "__main__":
     unittest.main()

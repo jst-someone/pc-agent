@@ -575,7 +575,14 @@ def _show_desktop_notification(title: str, body: str, category: str | None = Non
         return
     if tray is not None:
         try:
-            tray.notify(clean_title, clean_body)
+            view_map = {
+                "sms": "messages",
+                "calls": "calls",
+                "errors": "activity",
+                "file_received": "dashboard",
+                "file_sent": "dashboard",
+            }
+            tray.notify(clean_title, clean_body, view=view_map.get(category or "", "dashboard"))
             return
         except Exception:
             pass
@@ -813,6 +820,7 @@ def get_or_create_assistant_hub(provider_override=None) -> AssistantHub:
             try:
                 from assistant.voice import create_default_tts
                 tts_obj = create_default_tts(cfg.assistant)
+                # Cache onto hub so resident Kokoro worker stays warm across phone requests
                 if not hasattr(hub, "_shared_tts"):
                     hub._shared_tts = tts_obj
                 else:
@@ -872,6 +880,7 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
         SoundDeviceSource,
         VoicePipeline,
         WakeEngine,
+        WindowsSpeechWakeEngine,
         create_default_tts,
     )
 
@@ -888,9 +897,30 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
         def stop(self) -> None:
             return None
 
+    def _has_openwakeword_model(phrase: str) -> bool:
+        from pathlib import Path
+        slug = phrase.strip().lower().replace(" ", "_")
+        custom_dir = Path.home() / ".remote_pc_wake_models"
+        if any((custom_dir / f"{n}.onnx").exists() for n in (slug, phrase.strip())):
+            return True
+        try:
+            import openwakeword  # type: ignore
+
+            return slug in (getattr(openwakeword, "MODELS", {}) or {})
+        except Exception:
+            return False
+
     wake_eng: WakeEngine
     try:
-        wake_eng = OpenWakeWordEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
+        eng_pref = str(getattr(cfg, "wake_engine", "auto") or "auto").strip().lower()
+        use_sapi = (
+            sys.platform == "win32"
+            and (eng_pref == "sapi" or (eng_pref in ("auto", "openwakeword") and not _has_openwakeword_model(cfg.wake_phrase)))
+        )
+        if use_sapi:
+            wake_eng = WindowsSpeechWakeEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
+        else:
+            wake_eng = OpenWakeWordEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
     except Exception:
         if require_wake_model:
             raise
@@ -989,11 +1019,6 @@ async def _stop_voice_runtime() -> None:
             pass
         _kill_switch = None
     if _voice_hotkey is not None:
-        try:
-            _voice_hotkey.stop()
-        except Exception:
-            pass
-        _voice_hotkey = None
         try:
             _voice_hotkey.stop()
         except Exception:
@@ -1205,8 +1230,8 @@ async def handle_client(ws, is_relay: bool = False):
         try:
             while True:
                 await asyncio.sleep(5.0)
-                if authed and is_relay and (time.monotonic() - last_rx[0]) > 75.0:
-                    log.info("Relay client idle for >75s without heartbeat; releasing relay slot")
+                if authed and is_relay and (time.monotonic() - last_rx[0]) > 135.0:
+                    log.info("Relay client idle for >135s without heartbeat; releasing relay slot")
                     await ws.close(1001, "idle_timeout")
                     break
         except (asyncio.CancelledError, websockets.ConnectionClosed):
@@ -1373,7 +1398,6 @@ async def handle_client(ws, is_relay: bool = False):
                             _RemotePhoneNode(device_id, send_json_fn=_ws_send_node, adb_fallback_node=adb_fb),
                             aliases=("phone",),
                         )
-
                         if tray:
                             tray.set_connected(True, dev_name)
                             if is_relay:
@@ -1538,9 +1562,6 @@ async def handle_client(ws, is_relay: bool = False):
             phone_link_hub.on_disconnect()
         if not connected_clients and tray:
             tray.set_connected(False)
-        if authed and not connected_clients:
-            dev_label = (prev_meta or {}).get("name") or "Device"
-            _show_desktop_notification("Device Disconnected", f"{dev_label} disconnected", category="disconnected")
         main_app_ui.notify_event("disconnected")
 
 
@@ -2244,7 +2265,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                     return {"ok": False, "error": str(exc)}
 
             fut = asyncio.run_coroutine_threadsafe(_go(), loop)
-            return fut.result(timeout=5.0)
+            return fut.result(timeout=20.0)
 
         def set_voice_muted(self, muted: bool) -> None:
             if _voice_pipeline is not None:
@@ -2268,7 +2289,14 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                     return {"ok": False, "error": str(exc)}
 
             fut = asyncio.run_coroutine_threadsafe(_go(), loop)
-            return fut.result(timeout=5.0)
+            return fut.result(timeout=20.0)
+
+        def cancel_voice_capture(self) -> None:
+            if _voice_pipeline is not None:
+                loop.call_soon_threadsafe(_voice_pipeline.cancel_capture)
+
+        def open_quick_command(self) -> None:
+            main_app_ui.open_quick_command(self)
 
         def toggle_voice_from_tray(self) -> None:
             cur = bool(self.get_voice_state().get("listening", False))
@@ -2304,7 +2332,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         get_voice_state=app_controller.get_voice_state,
         on_push_to_talk=app_controller.trigger_push_to_talk,
     )
-    _start_voice_hotkey(hub.config.assistant.hotkey, lambda: app_controller.trigger_push_to_talk())
+    _start_voice_hotkey(hub.config.assistant.hotkey, lambda: app_controller.open_quick_command())
     _start_kill_switch(loop, hub)
     activity.record("agent_start", f"Agent started on port {PORT} ({'wss' if TLS_ENABLED else 'ws'})")
     await asyncio.to_thread(ensure_shell_send_menu)
