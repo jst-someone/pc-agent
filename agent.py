@@ -2109,6 +2109,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                 "latest_say": str(_assistant_ui_cache.get("latest_say") or ""),
                 "pending_confirm": _assistant_ui_cache.get("pending_confirm"),
                 "voice": dict(_voice_ui_cache),
+                "latency": hub.get_latency_report(),
             }
 
         def set_assistant_enabled(self, enabled: bool, duration_minutes: int | None = None):
@@ -2166,7 +2167,8 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                 loop,
             )
             rep = fut.result(timeout=20.0)
-            return rep.format_text()
+            lat = hub.get_latency_report().get("summary", "")
+            return f"{rep.format_text()}\n\nLatency:\n{lat}" if lat else rep.format_text()
 
         def get_assistant_audit(self, limit: int = 40) -> list[dict]:
             hub = get_or_create_assistant_hub()

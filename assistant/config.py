@@ -65,6 +65,7 @@ class PrivacySettings:
     scope: str = "private"
     store_debug_frames: bool = False
     redact_otp: bool = True
+    disclosure_accepted: bool = False
 
 
 @dataclass
@@ -203,6 +204,7 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         scope=scope,
         store_debug_frames=bool(p_raw.get("store_debug_frames", False)),
         redact_otp=bool(p_raw.get("redact_otp", True)),
+        disclosure_accepted=bool(p_raw.get("disclosure_accepted", False)),
     )
 
     devices_cfg = {

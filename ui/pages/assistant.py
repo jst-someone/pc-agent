@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 from ui.components import (
@@ -104,7 +104,9 @@ class AssistantPage:
 
         tk.Label(opt_row, text="Scope:", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
         self.scope_var = tk.StringVar(value="private")
+        self._last_scope = "private"
         self.scope_combo = ttk.Combobox(opt_row, textvariable=self.scope_var, values=("private", "full"), width=9, state="readonly")
+        self.scope_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_scope_selected())
         self.scope_combo.pack(side="left", padx=(4, 0))
 
         inp_row = tk.Frame(run_card, bg=p.CARD)
@@ -211,9 +213,46 @@ class AssistantPage:
         box.insert("1.0", content)
         box.configure(state="disabled")
 
+    def _ensure_pc_disclosure(self) -> bool:
+        try:
+            from assistant.config import load_config, save_config
+            cfg = load_config()
+            if getattr(cfg.privacy, "disclosure_accepted", False):
+                return True
+            if not self.parent.winfo_viewable():
+                return True
+            ok = messagebox.askyesno(
+                "AI Assistant Privacy Disclosure",
+                "• Wake-word detection runs locally on your PC — no audio is uploaded until wake or Push-to-Talk.\n"
+                "• Voice clips, prompt text, and requested screen elements/frames are sent directly to Google Gemini using your own API key.\n"
+                "• Password fields and OTP codes are redacted locally, and Esc twice or Stop halts any action.\n\n"
+                "Accept and continue?",
+            )
+            if ok:
+                cfg.privacy.disclosure_accepted = True
+                save_config(cfg)
+                return True
+            return False
+        except Exception:
+            return True
+
+    def _on_scope_selected(self) -> None:
+        chosen = self.scope_var.get().strip() or "private"
+        if chosen == "full" and self._last_scope != "full" and self.parent.winfo_viewable():
+            ok = messagebox.askyesno(
+                "Expand Privacy Scope to Full Screen?",
+                "Full Screen allows the Assistant to inspect windows across your entire screen instead of binding to a single app.\n\nSwitch to Full Screen scope?",
+            )
+            if not ok:
+                self.scope_var.set(self._last_scope)
+                return
+        self._last_scope = chosen
+
     def _set_switch(self, enabled: bool, minutes: int | None) -> None:
         if not hasattr(self.ctrl, "set_assistant_enabled"):
             self.on_toast("Assistant hub unavailable in preview mode", "warn")
+            return
+        if enabled and not self._ensure_pc_disclosure():
             return
         self.ctrl.set_assistant_enabled(enabled, minutes)
         self.on_toast(

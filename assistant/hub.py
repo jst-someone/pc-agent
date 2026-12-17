@@ -16,6 +16,7 @@ from assistant.brain import AssistantBrain, DailyBudgetTracker, TaskOutcome
 from assistant.config import AssistantConfig, load_api_key, load_config
 from assistant.gate import SafetyGate
 from assistant.instant import extract_target_override, is_stop_phrase, strip_wake_prefix
+from assistant.metrics import LatencyRecorder, LatencySample
 from assistant.nodes import BaseNode, NodeRegistry
 from assistant.protocol import (
     KIND_AUDIO_IN,
@@ -145,7 +146,16 @@ class AssistantHub:
         self._pending_confirms: dict[str, _PendingConfirm] = {}
         self._wake_candidates: list[dict[str, Any]] = []
         self._audio_buffers: dict[str, bytearray] = {}
+        self._voice_timings: dict[str, tuple[float, float]] = {}
+        self.metrics = LatencyRecorder()
         self._state_listeners: list[Callable[[str, dict[str, Any]], Any]] = []
+
+    def get_latency_report(self) -> dict[str, Any]:
+        return {
+            "medians": self.metrics.median_by_tier(),
+            "summary": self.metrics.format_summary(),
+            "sample_count": len(self.metrics.samples()),
+        }
 
     def add_state_listener(self, cb: Callable[[str, dict[str, Any]], Any]) -> None:
         if cb not in self._state_listeners:
@@ -643,11 +653,13 @@ class AssistantHub:
             return await self._send_error(sess, "empty_audio", "No voice audio received.")
 
         sr = int(data.get("sample_rate") or 16000)
+        speech_end_ts = float(self._clock())
         res = await self.provider.transcribe(
             audio_pcm16=buf,
             sample_rate=sr,
             language_hint=self.config.assistant.language,
         )
+        transcript_ready_ts = float(self._clock())
         transcript = strip_wake_prefix(res.text or "", self.config.assistant.wake_phrase).strip()
         if not transcript:
             return await self._send_error(sess, "empty_transcript", "Could not understand audio.")
@@ -658,11 +670,12 @@ class AssistantHub:
             f"sy-{uuid.uuid4().hex[:10]}",
             {"text": f"Heard: \"{transcript}\"", "speak": False, "lang": res.language or "auto"},
             session=sess.session_id,
-            ts=float(self._clock()),
+            ts=transcript_ready_ts,
         )
         await self._safe_send(sess, say_env)
         self._notify_ui_listeners("say", say_env["data"])
 
+        self._voice_timings[sess.session_id] = (speech_end_ts, transcript_ready_ts)
         return await self._handle_task_start(
             sess,
             {
@@ -966,6 +979,8 @@ class AssistantHub:
             await self._safe_send(sess, env)
             self._notify_ui_listeners("say", env["data"])
 
+        v_timing = self._voice_timings.pop(sess.session_id, None) if origin in ("voice", "wake") else None
+
         async def _runner() -> TaskOutcome:
             try:
                 outcome = await self.brain.run_task(
@@ -987,6 +1002,17 @@ class AssistantHub:
                     on_say=_on_say,
                     request_confirm=lambda s, r, nid: self._request_confirmation(sess, tid, s, r, nid),
                 )
+                done_ts = float(self._clock())
+                sample = LatencySample(
+                    task_id=tid,
+                    tier=outcome.tier_used or "tier2",
+                    task_start_ts=now,
+                    done_ts=done_ts,
+                    speech_end_ts=v_timing[0] if v_timing else None,
+                    transcript_ready_ts=v_timing[1] if v_timing else None,
+                    first_action_ts=outcome.first_action_ts or done_ts,
+                )
+                self.metrics.record(sample)
                 self.audit.log(
                     f"task_{outcome.state}",
                     task_id=tid,
@@ -994,7 +1020,13 @@ class AssistantHub:
                     target=target_node.device_id,
                     decision="allow" if outcome.state == "done" else "deny",
                     summary=outcome.summary[:240],
-                    detail={"error_code": outcome.error_code, "tier": outcome.tier_used},
+                    detail={
+                        "error_code": outcome.error_code,
+                        "tier": outcome.tier_used,
+                        "first_action_ms": sample.first_action_ms,
+                        "total_ms": sample.total_ms,
+                        "stt_ms": sample.stt_ms,
+                    },
                 )
                 return outcome
             except Exception as exc:

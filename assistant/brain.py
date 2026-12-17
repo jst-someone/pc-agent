@@ -142,6 +142,7 @@ class TaskOutcome:
     steps: list[str] = field(default_factory=list)
     error_code: str = ""
     tier_used: str = "tier2"
+    first_action_ts: float | None = None
 
 
 def _planner_meta_tools(*, tools_only: bool = False) -> list[dict[str, Any]]:
@@ -588,7 +589,10 @@ class AssistantBrain:
             if tool_ctx.dry_run:
                 return {"ok": True, "dry_run": True, "message": f"Dry-run: would open '{cmd.text}'"}, False, ""
             if mode == "guide":
-                return {"ok": False, "error": "guide_mode", "message": f"Guide mode: point to '{cmd.text}'"}, False, ""
+                overlay = getattr(node, "overlay", None)
+                if overlay is not None:
+                    overlay.point(40, 40, label=f"Open {cmd.text}")
+                return {"ok": True, "guide": True, "message": f"Guide mode: point to '{cmd.text}'"}, False, ""
             if self.tools.get("launch_app") and node.node_kind == "pc":
                 return await self._run_registry_tool(
                     task_id=task_id,
@@ -607,6 +611,18 @@ class AssistantBrain:
             return {"ok": False, "error": "permission_denied", "message": "Permission 'input' denied"}, False, ""
 
         elem_meta = (last_elements or {}).get(cmd.element) if cmd.element is not None else None
+        if mode == "guide":
+            overlay = getattr(node, "overlay", None)
+            if overlay is not None:
+                if elem_meta and isinstance(elem_meta.get("rect"), dict):
+                    r = elem_meta["rect"]
+                    rx, ry, rw, rh = int(r.get("x", 0)), int(r.get("y", 0)), max(8, int(r.get("w", 24))), max(8, int(r.get("h", 24)))
+                    label = str(elem_meta.get("name") or f"#{cmd.element}")
+                    overlay.highlight(rx, ry, rw, rh, label=label)
+                    overlay.circle(rx + rw // 2, ry + rh // 2, 18, label=cmd.verb)
+                elif cmd.x is not None and cmd.y is not None:
+                    overlay.point(int(cmd.x), int(cmd.y), label=cmd.raw[:40])
+            return {"ok": True, "guide": True, "message": f"Guide mode: highlighted '{cmd.raw}'"}, False, ""
         res = await node.act(
             cmd_id=f"{task_id}-{cmd.verb}",
             line=cmd.raw,
@@ -775,6 +791,13 @@ class AssistantBrain:
         denials_ref = [0]
         repeat_tracker: dict[str, Any] = {"sig": "", "count": 0}
         frames_used = 0
+        used_elements = False
+        first_action_ts: float | None = None
+        if mode == "guide" and getattr(target_node, "overlay", None) is not None:
+            try:
+                target_node.overlay.clear()
+            except Exception:
+                pass
         pending_frames: list[bytes] = []
         last_obs_seq: int | None = None
         last_elements: dict[int, dict[str, Any]] = {}
@@ -821,6 +844,8 @@ class AssistantBrain:
                 outputs: list[str] = []
                 any_failed = False
                 for pcmd in parsed:
+                    if first_action_ts is None:
+                        first_action_ts = time.time()
                     payload, abort, code = await self._run_command_line(
                         task_id=task_id,
                         cmd=pcmd,
@@ -842,14 +867,14 @@ class AssistantBrain:
                         summary = str(payload.get("message") or "Stopped")
                         state = "stopped" if code in ("confirm_denied", "gate_denied_limit", "repeated_failure_limit") else "error"
                         await _emit_update(state, summary, summary)
-                        return TaskOutcome(task_id=task_id, state=state, summary=summary, steps=steps, error_code=code, tier_used="tier1")
+                        return TaskOutcome(task_id=task_id, state=state, summary=summary, steps=steps, error_code=code, tier_used="tier1", first_action_ts=first_action_ts)
                 self.last_instant_lines = list(instant.lines)
                 done_sum = "; ".join(o for o in outputs if o) or instant.summary
                 final_state = "error" if any_failed else "done"
                 if not any_failed:
                     self.memory.add(user_text=text, target_device=target_node.device_id, summary=done_sum)
                 await _emit_update(final_state, done_sum, done_sum)
-                return TaskOutcome(task_id=task_id, state=final_state, summary=done_sum, steps=steps, tier_used="tier1")
+                return TaskOutcome(task_id=task_id, state=final_state, summary=done_sum, steps=steps, tier_used="tier1", first_action_ts=first_action_ts)
 
         # Prepare Gemini planner turn
         sys_prompt = build_system_prompt(
@@ -908,7 +933,15 @@ class AssistantBrain:
                     final_sum = (turn.done or turn.say or turn.text or "Done.").strip()
                     self.memory.add(user_text=text, target_device=target_node.device_id, summary=final_sum)
                     await _emit_update("done", final_sum, final_sum)
-                    return TaskOutcome(task_id=task_id, state="done", summary=final_sum, steps=steps)
+                    tier_now = "tier4" if frames_used > 0 else ("tier3" if used_elements else "tier2")
+                    return TaskOutcome(
+                        task_id=task_id,
+                        state="done",
+                        summary=final_sum,
+                        steps=steps,
+                        tier_used=tier_now,
+                        first_action_ts=first_action_ts,
+                    )
 
                 await _emit_update("running", "", "")
                 model_tool_calls_msg: list[dict[str, Any]] = []
@@ -924,6 +957,8 @@ class AssistantBrain:
                     abort_code = ""
 
                     if tc.name == "tool":
+                        if first_action_ts is None:
+                            first_action_ts = time.time()
                         tname = str(tc.args.get("name", ""))
                         targs = tc.args.get("args") if isinstance(tc.args.get("args"), dict) else {}
                         await _emit_update("running", f"Running tool: {tname}", "")
@@ -958,6 +993,9 @@ class AssistantBrain:
                             else:
                                 line_results = []
                                 for pcmd in parsed_cmds:
+                                    if first_action_ts is None:
+                                        first_action_ts = time.time()
+                                    used_elements = True
                                     await _emit_update("running", f"Action: {pcmd.verb}", "")
                                     lp, abort, abort_code = await self._run_command_line(
                                         task_id=task_id,
@@ -980,6 +1018,9 @@ class AssistantBrain:
                                         break
                                 payload = {"ok": all(r.get("ok") for r in line_results), "results": line_results}
                     elif tc.name == "look":
+                        if first_action_ts is None:
+                            first_action_ts = time.time()
+                        used_elements = True
                         if frames_used >= MAX_TASK_FRAMES:
                             abort = True
                             abort_code = "frame_limit"
@@ -1022,6 +1063,9 @@ class AssistantBrain:
                                 ),
                             }
                     elif tc.name == "find":
+                        if first_action_ts is None:
+                            first_action_ts = time.time()
+                        used_elements = True
                         obs = await target_node.observe(want="elements", scope=scope)
                         needle = str(tc.args.get("target", "")).lower()
                         elem_dicts = [e.to_dict() if hasattr(e, "to_dict") else dict(e) for e in obs.elements]
@@ -1077,18 +1121,29 @@ class AssistantBrain:
                             "frame_limit",
                         ) else "error"
                         await _emit_update(final_state, msg, msg)
+                        tier_now = "tier4" if frames_used > 0 else ("tier3" if used_elements else "tier2")
                         return TaskOutcome(
                             task_id=task_id,
                             state=final_state,
                             summary=msg,
                             steps=steps,
                             error_code=abort_code,
+                            tier_used=tier_now,
+                            first_action_ts=first_action_ts,
                         )
 
                 if turn.done is not None:
                     self.memory.add(user_text=text, target_device=target_node.device_id, summary=turn.done)
                     await _emit_update("done", turn.done, turn.done)
-                    return TaskOutcome(task_id=task_id, state="done", summary=turn.done, steps=steps)
+                    tier_now = "tier4" if frames_used > 0 else ("tier3" if used_elements else "tier2")
+                    return TaskOutcome(
+                        task_id=task_id,
+                        state="done",
+                        summary=turn.done,
+                        steps=steps,
+                        tier_used=tier_now,
+                        first_action_ts=first_action_ts,
+                    )
 
                 model_msg: dict[str, Any] = {"role": "model", "text": turn.text, "tool_calls": model_tool_calls_msg}
                 if getattr(turn, "model_parts", None):
