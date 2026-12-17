@@ -28,6 +28,7 @@ from ui.components import (
     StatusBadge,
     ToastNotification,
     Tooltip,
+    friendly_device_name,
 )
 from ui.pages.activity import ActivityPage
 from ui.pages.assistant import AssistantPage
@@ -35,6 +36,7 @@ from ui.pages.dashboard import DashboardPage
 from ui.pages.devices import DevicesPage
 from ui.pages.pairing import PairingPage
 from ui.pages.settings import SettingsPage
+from ui.quick_command_bar import QuickCommandBar
 from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
 from ui.window_manager import WindowManager, apply_dwm_chrome
 import win_ui as ui
@@ -51,6 +53,7 @@ class AppShell:
         *,
         initial_view: str | None = None,
         poll_events_cb: Callable[[], tuple[bool, str | None, list[str], bool]] | None = None,
+        start_hidden: bool = False,
     ):
         ui.enable_dpi_awareness()
         self.ctrl = controller
@@ -93,6 +96,12 @@ class AppShell:
         self._shell_frame = None
         self._build_shell()
         apply_dwm_chrome(self.root, dark=theme_mgr.palette.is_dark)
+        self.quick_bar = QuickCommandBar(
+            self.root,
+            self.ctrl,
+            on_open_full=lambda: (self.switch_view("assistant"), self.wm.restore(bring_to_front=True)),
+            on_toast=self.show_toast,
+        )
 
         hub.add_listener(self._on_hub_event)
         self.root.bind("<Configure>", self._on_root_configure, add="+")
@@ -102,6 +111,11 @@ class AppShell:
         if hub.connected:
             hub.refresh_status()
         self._apply_responsive_shell(self.root.winfo_width() or 1140, self.root.winfo_height() or 740)
+        if start_hidden:
+            try:
+                self.wm.hide_to_tray()
+            except Exception:
+                self.root.withdraw()
         self._poll_id = self.root.after(250, self._poll)
 
     def _safe_ui_prefs(self) -> dict:
@@ -146,6 +160,8 @@ class AppShell:
                 pass
             self._poll_id = None
         self.wm.cleanup()
+        if hasattr(self, "quick_bar"):
+            self.quick_bar.destroy()
         self.root.destroy()
 
     # ------------------------------------------------------------------ Shell Construction
@@ -166,7 +182,7 @@ class AppShell:
         body_split.pack(fill="both", expand=True)
 
         # 1. Left NavigationView Sidebar
-        self.sidebar = tk.Frame(body_split, bg=p.SURFACE, width=236)
+        self.sidebar = tk.Frame(body_split, bg=p.SURFACE, width=224)
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
         tk.Frame(body_split, bg=p.BORDER, width=1).pack(side="left", fill="y")
@@ -186,18 +202,7 @@ class AppShell:
         self.collapse_btn = IconButton(brand, "☰", self._toggle_sidebar_collapse, tooltip="Toggle compact sidebar", size=11)
         self.collapse_btn.pack(side="right")
 
-        # Sidebar Device Profile / Connection Card
-        self.side_status_card = ModernCard(self.sidebar, bg=p.CARD, padx=10, pady=8)
-        self.side_status_card.pack(fill="x", padx=10, pady=(0, 10))
-        self.side_status_dot = tk.Label(
-            self.side_status_card, text="○  Idle", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(9, bold=True), anchor="w"
-        )
-        self.side_status_dot.pack(fill="x")
-        self.side_status_sub = tk.Label(
-            self.side_status_card, text="Waiting for phone", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="w"
-        )
-        self.side_status_sub.pack(fill="x", pady=(2, 0))
-        self._side_status_tip = Tooltip(self.side_status_card, "Connection status")
+        tk.Frame(self.sidebar, bg=p.BORDER, height=1).pack(fill="x", padx=12, pady=(0, 8))
 
         # Nav items (uniform fixed icon column + aligned title + badge)
         self._nav_items: dict[str, dict] = {}
@@ -205,14 +210,14 @@ class AppShell:
         nav_top.pack(fill="both", expand=True, padx=8)
 
         self._nav_defs = [
-            ("dashboard", "🏠", "Dashboard"),
-            ("assistant", "🤖", "Assistant"),
-            ("phone", "📱", "Phone"),
-            ("messages", "💬", "Messages"),
-            ("calls", "📞", "Calls"),
-            ("photos", "🖼", "Photos"),
-            ("devices", "🛡", "Devices & Security"),
-            ("activity", "📜", "Activity Log"),
+            ("dashboard", "⌂", "Dashboard"),
+            ("assistant", "✦", "Assistant"),
+            ("phone", "▤", "Phone"),
+            ("messages", "◈", "Messages"),
+            ("calls", "✆", "Calls"),
+            ("photos", "◫", "Photos"),
+            ("devices", "⛨", "Devices"),
+            ("activity", "≡", "Activity Log"),
         ]
         for key, icon, title in self._nav_defs:
             self._add_nav_item(nav_top, key, icon, title)
@@ -221,7 +226,7 @@ class AppShell:
         tk.Frame(self.sidebar, bg=p.BORDER, height=1).pack(fill="x", padx=12, pady=(6, 6))
         nav_foot = tk.Frame(self.sidebar, bg=p.SURFACE)
         nav_foot.pack(fill="x", padx=8, pady=(0, 10))
-        self._add_nav_item(nav_foot, "pairing", "🔗", "Pairing & Connection")
+        self._add_nav_item(nav_foot, "pairing", "⇄", "Pairing")
         self._add_nav_item(nav_foot, "settings", "⚙", "Settings")
 
         # Right Workspace
@@ -251,16 +256,17 @@ class AppShell:
         self.global_search.pack(side="left", padx=(0, 8))
 
         self.notif_btn = SecondaryButton(
-            self._hdr_r, "🔔", self._toggle_notif_popover, padx=9, pady=5, size=9, tooltip="Recent Notifications"
+            self._hdr_r, "◎ Alerts", self._toggle_notif_popover, padx=9, pady=5, size=9, tooltip="View recent notifications"
         )
         self.notif_btn.pack(side="left", padx=(0, 6))
 
-        self.theme_btn = IconButton(
+        self.theme_btn = SecondaryButton(
             self._hdr_r,
-            "☀" if p.is_dark else "🌙",
+            "◐ Light" if p.is_dark else "◑ Dark",
             self._quick_toggle_theme,
-            tooltip="Switch Light / Dark theme",
-            variant="secondary",
+            tooltip="Switch between Dark and Light theme",
+            padx=9,
+            pady=5,
             size=9,
         )
         self.theme_btn.pack(side="left", padx=(0, 6))
@@ -270,17 +276,17 @@ class AppShell:
         self._hdr_actions.pack(side="left", in_=self._hdr_r)
 
         self.hdr_pair_btn = SecondaryButton(
-            self._hdr_actions, "🔗 Pair Info", lambda: self.switch_view("pairing"), padx=10, pady=5, size=9
+            self._hdr_actions, "⇄ Pair Info", lambda: self.switch_view("pairing"), padx=10, pady=5, size=9
         )
         self.hdr_pair_btn.pack(side="left", padx=(0, 6))
 
         self.hdr_send_btn = SecondaryButton(
-            self._hdr_actions, "📤 Send File", self.ctrl.pick_and_send_files, padx=10, pady=5, size=9
+            self._hdr_actions, "↗ Send File", self.ctrl.pick_and_send_files, padx=10, pady=5, size=9
         )
         self.hdr_send_btn.pack(side="left", padx=(0, 6))
 
         self.hdr_screen_btn = PrimaryButton(
-            self._hdr_actions, "📺 Screen", self.ctrl.open_mobile_viewer, padx=12, pady=5, size=9
+            self._hdr_actions, "◰ Screen", self.ctrl.open_mobile_viewer, padx=12, pady=5, size=9
         )
         self.hdr_screen_btn.pack(side="left")
 
@@ -305,6 +311,7 @@ class AppShell:
             self.views["assistant"],
             self.ctrl,
             on_toast=self.show_toast,
+            on_navigate=self.switch_view,
         )
         self.pairing_page = PairingPage(
             self.views["pairing"],
@@ -370,13 +377,13 @@ class AppShell:
             base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
             logo_p = base / "app_logo.png"
             if logo_p.exists():
-                im = Image.open(logo_p).convert("RGBA").resize((30, 30), Image.Resampling.LANCZOS)
-                self._logo_tk = ImageTk.PhotoImage(im)
+                im = Image.open(logo_p).convert("RGBA").resize((34, 34), Image.Resampling.LANCZOS)
+                self._logo_tk = ImageTk.PhotoImage(im, master=self.root)
                 target_lbl.configure(image=self._logo_tk)
                 return
         except Exception:
             pass
-        target_lbl.configure(text="📱", bg=p.PRIMARY, fg="#FFFFFF", font=theme_mgr.font(11, bold=True), padx=6, pady=2)
+        target_lbl.configure(text="▤", bg=p.PRIMARY, fg="#FFFFFF", font=theme_mgr.font(11, bold=True), padx=6, pady=2)
 
     def _add_nav_item(self, parent, key: str, icon: str, title: str):
         p = theme_mgr.palette
@@ -471,21 +478,15 @@ class AppShell:
         compact_side = (width < 880) if self._manual_sidebar_compact is None else self._manual_sidebar_compact
         if compact_side != self._sidebar_compact:
             self._sidebar_compact = compact_side
-            self.sidebar.configure(width=66 if compact_side else 232)
+            self.sidebar.configure(width=66 if compact_side else 224)
             if compact_side:
                 self._brand_txt.pack_forget()
                 self._brand_logo_lbl.pack_forget()
                 self.collapse_btn.pack_configure(side="top", pady=2)
-                self.side_status_sub.pack_forget()
-                self.side_status_dot.configure(anchor="center")
-                self.side_status_card.configure(padx=4, pady=6)
             else:
                 self.collapse_btn.pack_configure(side="right", pady=0)
                 self._brand_logo_lbl.pack(side="left", padx=(0, 8), before=self.collapse_btn)
                 self._brand_txt.pack(side="left", fill="x", expand=True, before=self.collapse_btn)
-                self.side_status_card.configure(padx=10, pady=8)
-                self.side_status_dot.configure(anchor="w")
-                self.side_status_sub.pack(fill="x", pady=(2, 0))
             self._refresh_sidebar_badges()
             self._refresh_status_bar()
 
@@ -498,24 +499,24 @@ class AppShell:
             if hdr_mode == 0:
                 self.global_search.pack(side="left", padx=(0, 8), before=self.notif_btn)
                 self._hdr_actions.pack(side="left", in_=self._hdr_r)
-                self.hdr_pair_btn.configure(text="🔗 Pair Info", padx=10)
-                self.hdr_send_btn.configure(text="📤 Send File", padx=10)
-                self.hdr_screen_btn.configure(text="📺 Screen", padx=12)
+                self.hdr_pair_btn.configure(text="⇄ Pair Info", padx=10)
+                self.hdr_send_btn.configure(text="↗ Send File", padx=10)
+                self.hdr_screen_btn.configure(text="◰ Screen", padx=12)
                 self._hdr_frame.configure(padx=16, pady=10)
                 self.view_host.pack_configure(padx=14, pady=(10, 4))
             elif hdr_mode == 1:
                 self._hdr_actions.pack(side="left", in_=self._hdr_r)
-                self.hdr_pair_btn.configure(text="🔗 Pair", padx=9)
-                self.hdr_send_btn.configure(text="📤 Send", padx=9)
-                self.hdr_screen_btn.configure(text="📺 Screen", padx=10)
+                self.hdr_pair_btn.configure(text="⇄ Pair", padx=9)
+                self.hdr_send_btn.configure(text="↗ Send", padx=9)
+                self.hdr_screen_btn.configure(text="◰ Screen", padx=10)
                 self._hdr_frame.configure(padx=12, pady=8)
                 self.view_host.pack_configure(padx=10, pady=(8, 2))
             else:
                 # 2nd row under title so nothing ever squeezes offscreen in half-screen / overlay size
                 self._hdr_actions.pack(fill="x", pady=(6, 0), in_=self._hdr_frame)
-                self.hdr_pair_btn.configure(text="🔗 Pair", padx=8)
-                self.hdr_send_btn.configure(text="📤 Send", padx=8)
-                self.hdr_screen_btn.configure(text="📺 Screen", padx=9)
+                self.hdr_pair_btn.configure(text="⇄ Pair", padx=8)
+                self.hdr_send_btn.configure(text="↗ Send", padx=8)
+                self.hdr_screen_btn.configure(text="◰ Screen", padx=9)
                 self._hdr_frame.configure(padx=10, pady=8)
                 self.view_host.pack_configure(padx=8, pady=(6, 2))
 
@@ -601,17 +602,24 @@ class AppShell:
             self.settings_page.refresh()
 
     def _on_global_search(self, query: str):
-        if not query:
-            return
+        q = (query or "").strip()
         if self.active_view == "messages":
-            self.phone_views.search_threads(query)
+            self.phone_views.search_threads(q)
+        elif self.active_view == "calls" and hasattr(self.phone_views, "filter_calls"):
+            self.phone_views.filter_calls(q)
+        elif self.active_view == "photos" and hasattr(self.phone_views, "filter_photos"):
+            self.phone_views.filter_photos(q)
         elif self.active_view == "activity":
-            self.activity_page.search_bar.var.set(query)
+            self.activity_page.search_bar.var.set(q)
         elif self.active_view == "settings":
-            self.settings_page.search_bar.var.set(query)
-        elif self.active_view == "dashboard":
+            self.settings_page.search_bar.var.set(q)
+        elif self.active_view == "devices" and hasattr(self.devices_page, "filter_devices"):
+            self.devices_page.filter_devices(q)
+        elif self.active_view == "assistant" and hasattr(self.assistant_page, "filter_output"):
+            self.assistant_page.filter_output(q)
+        elif self.active_view == "dashboard" and q:
             self.switch_view("activity")
-            self.activity_page.search_bar.var.set(query)
+            self.activity_page.search_bar.var.set(q)
 
     # ------------------------------------------------------------------ Notifications Popover & Toasts
 
@@ -623,7 +631,7 @@ class AppShell:
         del self._notifications_log[25:]
         count = len(self._notifications_log)
         if hasattr(self, "notif_btn"):
-            self.notif_btn.configure(text=f"🔔 {count}" if count else "🔔")
+            self.notif_btn.configure(text=f"◎ Alerts ({count})" if count else "◎ Alerts")
 
     def _toggle_notif_popover(self):
         if self._notif_popover is not None and self._notif_popover.winfo_exists():
@@ -644,7 +652,7 @@ class AppShell:
 
         def _clr():
             self._notifications_log.clear()
-            self.notif_btn.configure(text="🔔")
+            self.notif_btn.configure(text="◎ Alerts")
             pop.destroy()
 
         SecondaryButton(hdr, "Clear", _clr, padx=8, pady=3, size=8).pack(side="right")
@@ -679,7 +687,7 @@ class AppShell:
         call_st = (hub.call_state or {}).get("state", "idle")
         compact = bool(self._sidebar_compact)
         for key, item in self._nav_items.items():
-            icon = "📲" if (key == "calls" and call_st == "ringing") else item["base_icon"]
+            icon = "✆" if (key == "calls" and call_st == "ringing") else item["base_icon"]
             title = item["title"]
             badge_txt = ""
             if key == "messages" and unread > 0:
@@ -693,15 +701,16 @@ class AppShell:
             active = key == self.active_view
             ringing = key == "calls" and call_st == "ringing" and not active
 
-            bg = p.GOOD_BG if ringing else (p.CARD if active else p.SURFACE)
-            bar_bg = p.GOOD if ringing else (p.ACCENT if active else p.SURFACE)
-            fg = p.GOOD if ringing else (p.FG if active else p.MUTED)
+            bg = p.GOOD_BG if ringing else (p.ACCENT_SOFT if active else p.SURFACE)
+            fg = p.GOOD if ringing else (p.ACCENT if active else p.MUTED)
+            txt_fg = p.GOOD if ringing else (p.FG if active else p.MUTED)
+            border_c = p.GOOD if ringing else (p.BORDER_STRONG if active else p.SURFACE)
 
-            item["row"].configure(bg=bg)
-            item["bar"].configure(bg=bar_bg)
+            item["row"].configure(bg=bg, highlightbackground=border_c, highlightthickness=1)
+            item["bar"].configure(bg=bg)
             item["content"].configure(bg=bg)
             item["icon"].configure(text=icon, bg=bg, fg=fg, width=3 if compact else 2)
-            item["text"].configure(bg=bg, fg=fg)
+            item["text"].configure(bg=bg, fg=txt_fg)
 
             if compact:
                 item["text"].pack_forget()
@@ -726,19 +735,13 @@ class AppShell:
         info = self.ctrl.get_pairing_info()
         conn = self.ctrl.get_connection_details() if hasattr(self.ctrl, "get_connection_details") else {}
         t_stats = self.ctrl.get_transfer_stats() if hasattr(self.ctrl, "get_transfer_stats") else {"active": 0, "total": 0}
-        compact = bool(self._sidebar_compact)
 
         if connected:
-            who = ", ".join(names) if names else conn.get("name") or "Phone"
+            raw_who = ", ".join(names) if names else conn.get("name") or "Phone"
+            who, _sub = friendly_device_name(raw_who)
             via = conn.get("via") or "LAN"
-            self.side_status_dot.configure(text="●" if compact else "●  Connected", fg=p.GOOD)
-            self.side_status_sub.configure(text=f"{who} ({via})")
-            self._side_status_tip.set_text(f"Connected: {who} via {via}")
             self.bot_conn_lbl.configure(text=f"● Connected — {who} ({via})", fg=p.GOOD)
         else:
-            self.side_status_dot.configure(text="○" if compact else "○  Idle", fg=p.MUTED)
-            self.side_status_sub.configure(text=f"Relay: {info.get('relay_state', 'Disabled')}")
-            self._side_status_tip.set_text(f"Idle • Relay: {info.get('relay_state', 'Disabled')}")
             self.bot_conn_lbl.configure(text=f"○ Disconnected • Relay: {info.get('relay_state', 'Disabled')}", fg=p.MUTED)
 
         active_t = int(t_stats.get("active", 0) or 0)
@@ -790,6 +793,12 @@ class AppShell:
                 parts = ev.split(":", 3)
                 if len(parts) == 4:
                     self._record_notification(parts[1], parts[2], parts[3])
+
+        if "open_quick_bar" in events and hasattr(self, "quick_bar"):
+            self.quick_bar.open_bar(trigger_voice=True)
+
+        if any(e.startswith("ai:") for e in events) and hasattr(self, "quick_bar") and self.quick_bar.is_open():
+            self.quick_bar.refresh()
 
         if open_req:
             if pending_view:

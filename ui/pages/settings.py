@@ -41,9 +41,22 @@ from ui.components import (
 from ui.theme import ACCENT_PRESETS, SPACE_MD, SPACE_SM, theme_mgr
 
 
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_NAME = "PCHelper"
+
+
 def _query_startup_task() -> bool:
     if sys.platform != "win32":
         return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_READ) as k:
+            val, _ = winreg.QueryValueEx(k, _RUN_NAME)
+            if str(val).strip():
+                return True
+    except OSError:
+        pass
     try:
         res = subprocess.run(
             ["schtasks", "/Query", "/TN", "RemotePCAgent"],
@@ -60,13 +73,27 @@ def _query_startup_task() -> bool:
 def _set_startup_task(enabled: bool) -> bool:
     if sys.platform != "win32":
         return False
+    import winreg
+
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if not enabled:
+        ok = False
         try:
-            subprocess.run(["schtasks", "/Delete", "/TN", "RemotePCAgent", "/F"], capture_output=True, timeout=5, creationflags=flags)
-            return True
-        except Exception:
-            return False
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+                try:
+                    winreg.DeleteValue(k, _RUN_NAME)
+                except FileNotFoundError:
+                    pass
+                ok = True
+        except OSError:
+            pass
+        for tname in ("RemotePCAgent", "PCHelperStartup"):
+            try:
+                subprocess.run(["schtasks", "/Delete", "/TN", tname, "/F"], capture_output=True, timeout=5, creationflags=flags)
+            except Exception:
+                pass
+        return ok
+
     if getattr(sys, "frozen", False):
         tr = f'"{Path(sys.executable).resolve()}" --tray --no-replace'
     else:
@@ -75,6 +102,16 @@ def _set_startup_task(enabled: bool) -> bool:
         runner = str(pyw if pyw.is_file() else py)
         agent_py = str(Path(__file__).resolve().parent.parent.parent / "agent.py")
         tr = f'"{runner}" "{agent_py}" --tray --no-replace'
+
+    reg_ok = False
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as k:
+            winreg.SetValueEx(k, _RUN_NAME, 0, winreg.REG_SZ, tr)
+            reg_ok = True
+    except OSError:
+        reg_ok = False
+
+    # Also update user scheduled task cleanly (fallback / repair)
     try:
         res = subprocess.run(
             ["schtasks", "/Create", "/TN", "RemotePCAgent", "/SC", "ONLOGON", "/TR", tr, "/F"],
@@ -83,9 +120,17 @@ def _set_startup_task(enabled: bool) -> bool:
             timeout=6,
             creationflags=flags,
         )
-        return res.returncode == 0
+        if res.returncode != 0:
+            subprocess.run(
+                ["schtasks", "/Create", "/TN", "PCHelperStartup", "/SC", "ONLOGON", "/TR", tr, "/F"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                creationflags=flags,
+            )
     except Exception:
-        return False
+        pass
+    return reg_ok
 
 
 class SettingsPage:
@@ -140,12 +185,12 @@ class SettingsPage:
             return card
 
         # 1. Appearance
-        c_app = add_cat("🎨  Appearance", "Theme, accent color, and layout density", "dark light mode color accent fluent")
+        c_app = add_cat("◐  Appearance", "Theme, accent color, and layout density", "dark light mode color accent fluent")
         r_th = tk.Frame(c_app, bg=p.SURFACE)
         r_th.pack(fill="x", pady=(0, SPACE_SM))
         tk.Label(r_th, text="Theme:", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(10), width=14, anchor="w").pack(side="left")
         cur_theme = prefs.get("theme", theme_mgr.theme_name)
-        for tkey, tlbl in (("dark", "🌙 Dark"), ("light", "☀️ Light")):
+        for tkey, tlbl in (("dark", "◐ Dark"), ("light", "◑ Light")):
             FluentButton(
                 r_th,
                 tlbl,
@@ -163,7 +208,8 @@ class SettingsPage:
         self._acc_wrap.pack(side="left", fill="x", expand=True)
         self._acc_btns = []
         cur_acc = prefs.get("accent", theme_mgr.accent_name)
-        for akey, (_acc, pri, _ph) in ACCENT_PRESETS.items():
+        for akey, vals in ACCENT_PRESETS.items():
+            pri = vals[1]
             mark = "✓ " if cur_acc == akey else ""
             btn = tk.Button(
                 self._acc_wrap,
@@ -198,7 +244,7 @@ class SettingsPage:
             ).pack(side="left", padx=(0, 6))
 
         # 2. General
-        c_gen = add_cat("⚙️  General", "Default startup screen, auto-start on Windows sign-in, and language", "startup boot language page")
+        c_gen = add_cat("⚙  General", "Default startup screen, auto-start on Windows sign-in, and language", "startup boot language page")
         self.sw_startup = ToggleSwitch(
             c_gen,
             "Start PC Agent quietly in system tray when Windows signs in",
@@ -213,27 +259,53 @@ class SettingsPage:
         self._gen_p_grp = tk.Frame(r_def, bg=p.SURFACE)
         self._gen_p_grp.pack(side="left", padx=(0, SPACE_MD), pady=2)
         tk.Label(self._gen_p_grp, text="Default Landing Page:", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9)).pack(side="left", padx=(0, 8))
-        self.def_page_var = tk.StringVar(value=str(prefs.get("default_page", "smart")))
+        self._page_label_to_key = {
+            "Smart (last used)": "smart",
+            "Dashboard": "dashboard",
+            "Phone Status": "phone",
+            "Messages": "messages",
+            "Calls": "calls",
+            "Photos": "photos",
+        }
+        self._page_key_to_label = {v: k for k, v in self._page_label_to_key.items()}
+        cur_dp = str(prefs.get("default_page", "smart"))
+        self.def_page_var = tk.StringVar(value=self._page_key_to_label.get(cur_dp, "Smart (last used)"))
         dp_cb = ttk.Combobox(
             self._gen_p_grp,
             textvariable=self.def_page_var,
-            values=["smart", "dashboard", "phone", "messages", "calls", "photos"],
+            values=list(self._page_label_to_key.keys()),
             state="readonly",
-            width=14,
+            width=17,
         )
         dp_cb.pack(side="left")
-        dp_cb.bind("<<ComboboxSelected>>", lambda _e: (self._save_prefs(default_page=self.def_page_var.get()), self.on_toast("Saved default page", "good")))
+        dp_cb.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: (
+                self._save_prefs(default_page=self._page_label_to_key.get(self.def_page_var.get(), "smart")),
+                self.on_toast("Saved default page", "good"),
+            ),
+        )
 
         self._gen_l_grp = tk.Frame(r_def, bg=p.SURFACE)
         self._gen_l_grp.pack(side="left", pady=2)
         tk.Label(self._gen_l_grp, text="Language:", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9)).pack(side="left", padx=(0, 8))
-        self.lang_var = tk.StringVar(value=str(prefs.get("language", "English")))
-        lg_cb = ttk.Combobox(self._gen_l_grp, textvariable=self.lang_var, values=["English"], state="readonly", width=10)
+        self._lang_label_to_key = {"English": "en", "Hindi": "hi", "Hinglish": "hinglish"}
+        self._lang_key_to_label = {v: k for k, v in self._lang_label_to_key.items()}
+        cur_lang = str(prefs.get("language", "en")).strip()
+        self.lang_var = tk.StringVar(value=self._lang_key_to_label.get(cur_lang, "English" if cur_lang.lower() == "english" else cur_lang))
+        lg_cb = ttk.Combobox(self._gen_l_grp, textvariable=self.lang_var, values=list(self._lang_label_to_key.keys()), state="readonly", width=11)
         lg_cb.pack(side="left")
+        lg_cb.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: (
+                self._save_prefs(language=self._lang_label_to_key.get(self.lang_var.get(), "en")),
+                self.on_toast("Saved language preference", "good"),
+            ),
+        )
 
         # 3. Window
         c_win = add_cat(
-            "🪟  Window & Tray Behaviour",
+            "◫  Window & Tray Behaviour",
             "Minimize to taskbar natively while Close (X) hides to system tray cleanly",
             "minimize maximize close tray restore remember size position",
         )
@@ -268,7 +340,7 @@ class SettingsPage:
         self.sw_rem_geom.pack(fill="x")
 
         # 4. Connection
-        c_con = add_cat("🌐  Connection & Internet Relay", "Configure remote relay server, hosting, keep-awake & Windows right-click menu", "relay url hosting awake context menu lan")
+        c_con = add_cat("◈  Connection & Internet Relay", "Configure remote relay server, hosting, keep-awake & Windows right-click menu", "relay url hosting awake context menu lan")
         self._rel_sub_lbl = tk.Label(
             c_con,
             text="Allows your phone to connect over mobile data outside home Wi-Fi (e.g. wss://your-relay.onrender.com).",
@@ -328,7 +400,7 @@ class SettingsPage:
         self.sw_classic.pack(fill="x")
 
         # 5. Devices shortcut
-        c_dev = add_cat("🛡️  Devices & Security", "Manage paired phones, token expiries, and folder access restrictions", "devices security permissions folders")
+        c_dev = add_cat("⛨  Devices & Security", "Manage paired phones, token expiries, and folder access restrictions", "devices security permissions folders")
         dev_bar = tk.Frame(c_dev, bg=p.SURFACE)
         dev_bar.pack(fill="x")
         self.dev_summary_lbl = tk.Label(dev_bar, text="", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9), anchor="w")
@@ -336,11 +408,10 @@ class SettingsPage:
         SecondaryButton(dev_bar, "Open Devices & Security →", lambda: self.on_navigate("devices"), padx=12, pady=6).pack(side="right")
 
         # 6. Notifications
-        c_not = add_cat("🔔  Notifications", "Choose which background Windows desktop alerts are shown", "notifications alerts messages calls files")
+        c_not = add_cat("◎  Notifications", "Choose which background Windows desktop alerts are shown", "notifications alerts messages calls files")
         notifs = prefs.get("notifications", {})
         self._notif_switches: dict[str, ToggleSwitch] = {}
         notif_defs = [
-            ("disconnected", "Device disconnected", "Alert when active session closes"),
             ("file_received", "File received", "Alert when a file upload from phone finishes saving"),
             ("file_sent", "File transfer completed", "Alert when a file sent from PC finishes"),
             ("sms", "Incoming message (SMS)", "Show Windows notification for incoming text messages"),
@@ -360,7 +431,7 @@ class SettingsPage:
             self._notif_switches[nkey] = sw
         SecondaryButton(
             c_not,
-            "🔔 Send Test Notification",
+            "◎ Send Test Notification",
             lambda: (self.ctrl.test_notification() if hasattr(self.ctrl, "test_notification") else None),
             padx=12,
             pady=5,
@@ -368,7 +439,7 @@ class SettingsPage:
         ).pack(anchor="w", pady=(SPACE_SM, 0))
 
         # 7. File Transfer
-        c_ft = add_cat("📁  File Transfer", "Choose default folder for files and photos sent from phone", "download folder save path")
+        c_ft = add_cat("▤  File Transfer", "Choose default folder for files and photos sent from phone", "download folder save path")
         ft_row = tk.Frame(c_ft, bg=p.SURFACE)
         ft_row.pack(fill="x")
         self.dl_var = tk.StringVar(value=str(self.ctrl.get_downloads_dir()))
@@ -386,7 +457,7 @@ class SettingsPage:
         SecondaryButton(self._ft_btns, "Open Folder", self._open_dl_folder, padx=12, pady=5).pack(side="left")
 
         # 8. Privacy & Security
-        c_sec = add_cat("🔐  Privacy & Auth", "Pairing PIN lifecycle, TLS certificate pinning, and device revocation", "privacy auth pin tls revoke")
+        c_sec = add_cat("◈  Privacy & Auth", "Pairing PIN lifecycle, TLS certificate pinning, and device revocation", "privacy auth pin tls revoke")
         self._sec_sub_lbl = tk.Label(
             c_sec,
             text="Tokens are stored locally as SHA-256 hashes only. Relay connections add AES-256-GCM end-to-end encryption.",
@@ -399,24 +470,24 @@ class SettingsPage:
         self._sec_sub_lbl.pack(fill="x", pady=(0, SPACE_SM))
         sec_btns = tk.Frame(c_sec, bg=p.SURFACE)
         sec_btns.pack(fill="x")
-        self._sec_b1 = SecondaryButton(sec_btns, "🔗 Pairing & Security Keys", lambda: self.on_navigate("pairing"), padx=12, pady=6)
+        self._sec_b1 = SecondaryButton(sec_btns, "⇄ Pairing & Security Keys", lambda: self.on_navigate("pairing"), padx=12, pady=6)
         self._sec_b2 = DangerButton(sec_btns, "Revoke All Paired Devices", self._revoke_all, padx=12, pady=6)
         self._sec_b1.pack(side="left", padx=(0, 8), pady=2)
         self._sec_b2.pack(side="left", pady=2)
 
         # 9. Advanced
-        c_adv = add_cat("🛠️  Advanced & Diagnostics", "Logs, system diagnostics, background service restart, and clean exit", "logs diagnostics restart quit debug")
+        c_adv = add_cat("⚙  Advanced & Diagnostics", "Logs, system diagnostics, background service restart, and clean exit", "logs diagnostics restart quit debug")
         self._adv_row = tk.Frame(c_adv, bg=p.SURFACE)
         self._adv_row.pack(fill="x")
         self._adv_btns = [
-            SecondaryButton(self._adv_row, "📄 Open Agent Log", self._open_log, padx=10, pady=6, size=8),
-            SecondaryButton(self._adv_row, "📋 Copy Diagnostics", self._copy_diagnostics, padx=10, pady=6, size=8),
+            SecondaryButton(self._adv_row, "≡ Open Agent Log", self._open_log, padx=10, pady=6, size=8),
+            SecondaryButton(self._adv_row, "▤ Copy Diagnostics", self._copy_diagnostics, padx=10, pady=6, size=8),
             SecondaryButton(self._adv_row, "↻ Restart Service", self.ctrl.restart_agent, padx=10, pady=6, size=8),
             DangerButton(self._adv_row, "Quit PC Agent", self._quit_confirmed, padx=10, pady=6, size=8),
         ]
 
         # 10. About
-        c_abt = add_cat("ℹ️  About PC Agent", "Windows 11 Phone Companion & Remote Controller", "about version github license")
+        c_abt = add_cat("ⓘ  About PC Agent", "Windows 11 Phone Companion & Remote Controller", "about version github license")
         self._abt_lbl1 = tk.Label(
             c_abt,
             text=f"PC Helper / PC Agent v1.1.0  •  Python {platform.python_version()}  •  Windows {platform.release()}",
@@ -439,7 +510,7 @@ class SettingsPage:
         self._abt_lbl2.pack(fill="x", pady=(2, SPACE_SM))
         SecondaryButton(
             c_abt,
-            "🌐 Open GitHub (jst-someone/pc-agent)",
+            "↗ Open GitHub (jst-someone/pc-agent)",
             lambda: webbrowser.open("https://github.com/jst-someone/pc-agent"),
             padx=12,
             pady=5,

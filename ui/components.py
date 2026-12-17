@@ -118,9 +118,8 @@ class ScrollableFrame:
 
         self.inner.bind("<Configure>", self._sync_scrollregion)
         self.canvas.bind("<Configure>", self._on_canvas_configure)
-        self.canvas.bind("<Enter>", self._bind_wheel)
-        self.canvas.bind("<Leave>", self._unbind_wheel)
-        self.inner.bind("<Enter>", self._bind_wheel)
+        self.outer.bind("<Enter>", self._bind_wheel)
+        self.outer.bind("<Leave>", self._unbind_wheel)
         self.outer.bind("<Destroy>", self._on_destroy)
 
     def pack(self, **kw):
@@ -296,13 +295,13 @@ def FluentButton(
 ) -> tk.Button:
     p = _pal()
     styles = {
-        "primary": (p.PRIMARY, p.PRIMARY_FG, p.PRIMARY_HOVER),
-        "secondary": (p.CARD_HOVER if not p.is_dark else p.CARD, p.FG, p.BORDER),
-        "danger": (p.BAD_BG, p.BAD_FG, "#B91C1C" if p.is_dark else "#FECACA"),
-        "good": (p.GOOD, "#FFFFFF", p.GOOD_HOVER),
-        "ghost": (p.SURFACE, p.MUTED, p.CARD),
+        "primary": (p.PRIMARY, p.PRIMARY_FG, p.PRIMARY_HOVER, p.PRIMARY),
+        "secondary": (p.CARD_HOVER if not p.is_dark else p.CARD, p.FG, p.CARD_HOVER, p.BORDER_STRONG),
+        "danger": (p.BAD_BG, p.BAD_FG, "#991B1B" if p.is_dark else "#FECACA", p.BAD),
+        "good": (p.GOOD_BG, p.GOOD, p.GOOD_BG, p.GOOD),
+        "ghost": (p.SURFACE, p.MUTED, p.CARD, p.SURFACE),
     }
-    bg, fg, hover = styles.get(variant, styles["secondary"])
+    bg, fg, hover, base_border = styles.get(variant, styles["secondary"])
     btn = tk.Button(
         parent,
         text=text,
@@ -315,7 +314,7 @@ def FluentButton(
         relief="flat",
         bd=0,
         highlightthickness=1,
-        highlightbackground=p.BORDER if variant == "secondary" else bg,
+        highlightbackground=base_border,
         highlightcolor=p.ACCENT,
         padx=theme_mgr.pad(padx),
         pady=theme_mgr.pad(pady),
@@ -326,8 +325,31 @@ def FluentButton(
     )
     btn._base_bg = btn.cget("bg")
     btn._hover_bg = hover
+    btn._base_border = base_border
+    btn._variant_styles = styles
+
+    def _set_text(new_text: str):
+        btn.configure(text=new_text)
+
+    def _set_variant(new_variant: str):
+        v_bg, v_fg, v_hov, v_border = btn._variant_styles.get(new_variant, btn._variant_styles["secondary"])
+        btn._base_bg = v_bg
+        btn._hover_bg = v_hov
+        btn._base_border = v_border
+        btn.configure(
+            bg=v_bg,
+            fg=v_fg,
+            activebackground=v_hov,
+            activeforeground=v_fg,
+            highlightbackground=v_border,
+        )
+
+    btn.set_text = _set_text  # type: ignore[attr-defined]
+    btn.set_variant = _set_variant  # type: ignore[attr-defined]
     btn.bind("<Enter>", lambda _e: btn.configure(bg=btn._hover_bg) if str(btn.cget("state")) != "disabled" else None, add="+")
     btn.bind("<Leave>", lambda _e: btn.configure(bg=btn._base_bg), add="+")
+    btn.bind("<FocusIn>", lambda _e: btn.configure(highlightbackground=p.ACCENT), add="+")
+    btn.bind("<FocusOut>", lambda _e: btn.configure(highlightbackground=btn._base_border), add="+")
     btn.bind("<Return>", lambda _e: btn.invoke() if str(btn.cget("state")) != "disabled" else None, add="+")
     if tooltip:
         Tooltip(btn, tooltip)
@@ -458,7 +480,7 @@ class SearchBar(tk.Frame):
         self._on_change = on_change
         self.var = tk.StringVar()
 
-        tk.Label(self, text="🔍", bg=box_bg, fg=p.MUTED, font=theme_mgr.font(9)).pack(side="left", padx=(0, 4))
+        tk.Label(self, text="⌕", bg=box_bg, fg=p.MUTED, font=theme_mgr.font(10)).pack(side="left", padx=(0, 5))
         self.entry = tk.Entry(
             self,
             textvariable=self.var,
@@ -553,7 +575,7 @@ class LoadingState(tk.Frame):
         p = _pal()
         use_bg = bg or p.SURFACE
         super().__init__(parent, bg=use_bg, padx=SPACE_MD, pady=SPACE_MD)
-        self.lbl = tk.Label(self, text=f"⏳  {text}", bg=use_bg, fg=p.MUTED, font=theme_mgr.font(10))
+        self.lbl = tk.Label(self, text=f"◌  {text}", bg=use_bg, fg=p.MUTED, font=theme_mgr.font(10))
         self.lbl.pack()
 
     def set_text(self, text: str):
@@ -671,6 +693,93 @@ class ToastNotification(tk.Frame):
         self.msg.configure(text="")
 
 
+def friendly_device_name(raw_name: str, alias: str = "") -> tuple[str, str]:
+    """Converts OEM model identifiers (e.g. 'Xiaomi 2311DRN14I') into (friendly_title, model_subtitle)."""
+    clean_alias = str(alias or "").strip()
+    raw = str(raw_name or "").strip()
+    if clean_alias and clean_alias.lower() != raw.lower():
+        return clean_alias, (f"Model: {raw}" if raw else "")
+    if not raw:
+        return "Android Phone", ""
+
+    import re as _re
+
+    looks_like_model = bool(_re.search(r"\b(?:[A-Z]{2,5}-?[A-Z0-9]{4,}|[0-9]{4,}[A-Z0-9]{2,})\b", raw))
+    if looks_like_model:
+        low = raw.lower()
+        brand_map = (
+            ("xiaomi", "Xiaomi Phone"),
+            ("redmi", "Redmi Phone"),
+            ("poco", "POCO Phone"),
+            ("samsung", "Samsung Galaxy"),
+            ("sm-", "Samsung Galaxy"),
+            ("oneplus", "OnePlus Phone"),
+            ("pixel", "Google Pixel"),
+            ("vivo", "vivo Phone"),
+            ("oppo", "OPPO Phone"),
+            ("realme", "realme Phone"),
+            ("motorola", "Motorola Phone"),
+            ("moto", "Motorola Phone"),
+            ("nothing", "Nothing Phone"),
+        )
+        for prefix, friendly in brand_map:
+            if prefix in low:
+                return friendly, f"Model: {raw}"
+        return "Android Phone", f"Model: {raw}"
+    return raw, ""
+
+
+def attach_placeholder(entry: tk.Entry, placeholder: str, var: tk.StringVar | None = None) -> Callable[[], str]:
+    """Attaches focus-aware placeholder behavior to a tk.Entry and returns a getter for non-placeholder text."""
+    entry._ph_text = placeholder  # type: ignore[attr-defined]
+    entry._ph_active = False  # type: ignore[attr-defined]
+
+    def _show_ph():
+        cur_p = _pal()
+        if not entry.get().strip():
+            entry._ph_active = True  # type: ignore[attr-defined]
+            entry.delete(0, "end")
+            entry.insert(0, placeholder)
+            entry.configure(fg=cur_p.SUBTLE)
+
+    def _hide_ph(_e=None):
+        cur_p = _pal()
+        if getattr(entry, "_ph_active", False):
+            entry._ph_active = False  # type: ignore[attr-defined]
+            entry.delete(0, "end")
+            entry.configure(fg=cur_p.FG)
+
+    def _on_out(_e=None):
+        cur_p = _pal()
+        entry.configure(highlightbackground=cur_p.BORDER)
+        _show_ph()
+
+    def _on_in(_e=None):
+        cur_p = _pal()
+        entry.configure(highlightbackground=cur_p.ACCENT)
+        _hide_ph()
+
+    if var is not None:
+        def _on_var(*_args):
+            val = var.get()
+            if val and val != placeholder:
+                entry._ph_active = False  # type: ignore[attr-defined]
+                entry.configure(fg=_pal().FG)
+        var.trace_add("write", _on_var)
+
+    entry.bind("<FocusIn>", _on_in, add="+")
+    entry.bind("<FocusOut>", _on_out, add="+")
+    _show_ph()
+
+    def _get_clean() -> str:
+        raw = entry.get()
+        if raw == placeholder:
+            return ""
+        return raw.strip()
+
+    return _get_clean
+
+
 class DeviceCard(ModernCard):
     """Paired device management card with preset pills, expandable permissions, and Revoke."""
 
@@ -688,9 +797,11 @@ class DeviceCard(ModernCard):
         super().__init__(parent, padx=16, pady=12, **kw)
         p = _pal()
         did = str(device.get("id", ""))
-        dname = str(device.get("name", "Phone"))
+        raw_name = str(device.get("name", "Phone"))
+        dname, model_sub = friendly_device_name(raw_name, str(device.get("alias", "")))
         preset = str(device.get("preset", "Standard"))
         perms = dict(device.get("permissions") or {})
+        exp_label = str(device.get("expires_label", "Never") or "Never")
 
         top = tk.Frame(self, bg=p.CARD)
         top.pack(fill="x")
@@ -698,10 +809,13 @@ class DeviceCard(ModernCard):
         info = tk.Frame(top, bg=p.CARD)
         head_line = tk.Frame(info, bg=p.CARD)
         head_line.pack(fill="x")
-        tk.Label(head_line, text=f"📱  {dname}", bg=p.CARD, fg=p.FG, font=theme_mgr.font(11, bold=True)).pack(side="left")
+        tk.Label(head_line, text=f"▤  {dname}", bg=p.CARD, fg=p.FG, font=theme_mgr.font(11, bold=True)).pack(side="left")
         StatusBadge(head_line, preset, tone="info", size=8).pack(side="left", padx=(SPACE_SM, 0))
+        if exp_label.lower() == "never":
+            StatusBadge(head_line, "Token Expiry: Never", tone="warn", size=8).pack(side="left", padx=(6, 0))
 
-        meta = f"ID: {did}  •  Last seen: {device.get('last_seen') or device.get('paired_at') or '-'}  •  Expiry: {device.get('expires_label', 'Never')}"
+        model_part = f"{model_sub}  •  " if model_sub else ""
+        meta = f"{model_part}ID: {did}  •  Last seen: {device.get('last_seen') or device.get('paired_at') or '-'}  •  Expiry: {exp_label}"
         tk.Label(info, text=meta, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="w").pack(fill="x", pady=(3, 0))
 
         btns = tk.Frame(top, bg=p.CARD)

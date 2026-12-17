@@ -22,6 +22,7 @@ from ui.components import (
     SecondaryButton,
     SectionHeader,
     StatusBadge,
+    friendly_device_name,
 )
 from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
 import win_ui as ui
@@ -97,7 +98,7 @@ class DashboardPage:
         self.hero_right.pack(side="right", padx=(SPACE_MD, 0))
         self.connect_btn = PrimaryButton(
             self.hero_right,
-            "🔗  Connection Details",
+            "⇄  Connection Details",
             self._on_connect_or_disconnect,
             padx=14,
             pady=7,
@@ -108,10 +109,10 @@ class DashboardPage:
         btn_r2 = tk.Frame(self.hero_right, bg=p.CARD)
         btn_r2.pack(fill="x")
         SecondaryButton(
-            btn_r2, "📱 Phone", lambda: self.on_navigate("phone"), padx=10, pady=5, size=8
+            btn_r2, "▤ Phone", lambda: self.on_navigate("phone"), padx=10, pady=5, size=8
         ).pack(side="left", fill="x", expand=True, padx=(0, 4))
         SecondaryButton(
-            btn_r2, "🔗 Pair Info", lambda: self.on_navigate("pairing"), padx=10, pady=5, size=8
+            btn_r2, "⇄ Pair Info", lambda: self.on_navigate("pairing"), padx=10, pady=5, size=8
         ).pack(side="left", fill="x", expand=True, padx=(0, 4))
         SecondaryButton(
             btn_r2, "↻", self._on_refresh_click, padx=9, pady=5, size=9, tooltip="Refresh status"
@@ -125,19 +126,19 @@ class DashboardPage:
 
         self._ov_cards: dict[str, tuple[tk.Frame, tk.Label, tk.Label]] = {}
         ov_defs = [
-            ("device", "📱", "Device"),
-            ("battery", "🔋", "Battery"),
-            ("network", "📶", "Network"),
-            ("messages", "💬", "Messages"),
-            ("calls", "📞", "Calls"),
-            ("transfers", "📦", "Transfers"),
+            ("device", "▤", "Device"),
+            ("battery", "⚡", "Battery"),
+            ("network", "◈", "Network"),
+            ("messages", "✦", "Messages"),
+            ("calls", "✆", "Calls"),
+            ("transfers", "↗", "Transfers"),
         ]
         for key, ico, label in ov_defs:
-            card = ModernCard(self.ov_grid, bg=p.SURFACE, padx=12, pady=10, hover=True)
+            card = ModernCard(self.ov_grid, bg=p.SURFACE, padx=14, pady=12, hover=True)
             tk.Label(card, text=f"{ico}  {label}", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(8, bold=True), anchor="w").pack(fill="x")
-            val_lbl = tk.Label(card, text="--", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(12, bold=True), anchor="w")
-            val_lbl.pack(fill="x", pady=(2, 0))
-            sub_lbl = tk.Label(card, text="", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(8), anchor="w")
+            val_lbl = tk.Label(card, text="--", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(13, bold=True), anchor="w")
+            val_lbl.pack(fill="x", pady=(3, 0))
+            sub_lbl = tk.Label(card, text="", bg=p.SURFACE, fg=p.SUBTLE, font=theme_mgr.font(8), anchor="w")
             sub_lbl.pack(fill="x")
             self._ov_cards[key] = (card, val_lbl, sub_lbl)
 
@@ -148,17 +149,17 @@ class DashboardPage:
         self.qa_grid.pack(fill="x", pady=(0, SPACE_MD))
 
         self._qa_cards = [
-            self._make_qa_card("📤  Send Files", "Pick files or folders to push to phone", self.on_send_files),
-            self._make_qa_card("📥  Receive Files", "Open saved Documents\\Remote PC folder", self.on_open_folder),
-            self._make_qa_card("📺  Remote Screen", "View & control mobile screen in real time", self.on_open_viewer),
-            self._make_qa_card("🔔  Ring My Phone", "Play alarm loudly to locate your device", self._ring_phone),
-            self._make_qa_card("💬  Open Messages", "Read and reply to SMS conversations", lambda: self.on_navigate("messages")),
-            self._make_qa_card("🖼️  Open Photos", "Browse phone photos and save originals", lambda: self.on_navigate("photos")),
+            self._make_qa_card("↗  Send Files", "Pick files or folders to push to phone", self.on_send_files),
+            self._make_qa_card("↘  Receive Files", "Open saved Documents\\Remote PC folder", self.on_open_folder),
+            self._make_qa_card("◰  Remote Screen", "View & control mobile screen in real time", self.on_open_viewer),
+            self._make_qa_card("◎  Ring My Phone", "Play alarm loudly to locate your device", self._ring_phone),
+            self._make_qa_card("◈  Open Messages", "Read and reply to SMS conversations", lambda: self.on_navigate("messages")),
+            self._make_qa_card("◫  Open Photos", "Browse phone photos and save originals", lambda: self.on_navigate("photos")),
         ]
 
         # D. Recent Activity
         act_card = ModernCard(root, bg=p.SURFACE, padx=16, pady=14)
-        act_card.pack(fill="x", pady=(0, SPACE_SM))
+        act_card.pack(fill="x", pady=(0, 28))
         act_hdr = SectionHeader(act_card, "Recent Activity", "Transfers, sessions, calls & alerts", bg=p.SURFACE, size=11)
         act_hdr.pack(fill="x", pady=(0, SPACE_SM))
         SecondaryButton(
@@ -176,7 +177,7 @@ class DashboardPage:
             self.qa_grid,
             bg=p.CARD,
             padx=14,
-            pady=12,
+            pady=10,
             cursor="hand2",
             highlightbackground=p.BORDER,
             highlightthickness=1,
@@ -263,15 +264,17 @@ class DashboardPage:
         batt_str = f"{batt}%{' ⚡' if st.get('charging') else ''}" if isinstance(batt, int) and batt >= 0 else "--"
 
         if connected:
-            who = ", ".join(names) if names else conn.get("name") or st.get("model") or "Phone"
+            raw_who = ", ".join(names) if names else conn.get("name") or st.get("model") or "Phone"
+            who, model_sub = friendly_device_name(raw_who)
             via = conn.get("via") or "LAN"
-            ip = conn.get("ip") or "-"
-            since = conn.get("connected_at") or "Active"
+            via_friendly = "Internet Relay" if "relay" in via.lower() else "Home Wi-Fi (LAN)"
+            enc_label = "TLS Encrypted" if info.get("tls_enabled") or "relay" in via.lower() else "Local"
             self.conn_badge.set_status("●  Connected", "good")
-            self.conn_type_badge.set_status(f"{via}  •  {'TLS' if info.get('tls_enabled') else 'Plain'}", "info")
+            self.conn_type_badge.set_status(f"{via_friendly}  •  {enc_label}", "info")
             self.hero_title.configure(text=who, fg=p.FG)
+            sub_prefix = f"{model_sub}  •  " if model_sub else ""
             self.hero_meta.configure(
-                text=f"IP: {ip}   •   Connected at: {since}   •   Battery: {batt_str}   •   Relay: {info.get('relay_state', 'Disabled')}"
+                text=f"{sub_prefix}{via_friendly}  •  {enc_label}  •  Session active  •  Battery: {batt_str}"
             )
             self.connect_btn.configure(text="⏏  Disconnect Session", bg=p.BAD_BG, fg=p.BAD_FG)
             self.connect_btn._base_bg = p.BAD_BG
@@ -284,26 +287,34 @@ class DashboardPage:
                 text=f"Ready — {len(devices)} paired device(s)" if devices else "No phone paired yet",
                 fg=p.FG,
             )
-            ips = info.get("ips") or []
-            ip_disp = ips[0] if ips else "-"
             self.hero_meta.configure(
-                text=f"PC IP: {ip_disp}:{info.get('port', 8765)}   •   Last connected: {last_seen}   •   {len(devices)} paired"
+                text=f"Last connected: {last_seen}   •   {len(devices)} paired   •   Open Pairing for network details"
             )
-            self.connect_btn.configure(text="🔗  Connection Details", bg=p.PRIMARY, fg=p.PRIMARY_FG)
+            self.connect_btn.configure(text="⇄  Connection Details", bg=p.PRIMARY, fg=p.PRIMARY_FG)
             self.connect_btn._base_bg = p.PRIMARY
 
-        # Update Overview cards with strictly real values
+        # Update Overview cards with strictly real values (no raw IPs/model codes)
         d_card, d_val, d_sub = self._ov_cards["device"]
-        d_val.configure(text=(names[0] if connected and names else ("Standby" if devices else "Unpaired")))
-        d_sub.configure(text=(st.get("model") or "Live session" if connected else f"{len(devices)} saved"))
+        if connected and names:
+            f_dev, f_mod = friendly_device_name(names[0])
+            d_val.configure(text=f_dev)
+            d_sub.configure(text=f_mod or st.get("model") or "Live session")
+        else:
+            d_val.configure(text="Standby" if devices else "Unpaired")
+            d_sub.configure(text=f"{len(devices)} saved")
 
         _bc, b_val, b_sub = self._ov_cards["battery"]
         b_val.configure(text=batt_str)
         b_sub.configure(text=("Charging" if st.get("charging") else ("On battery" if batt_str != "--" else "Offline")))
 
         _nc, n_val, n_sub = self._ov_cards["network"]
-        n_val.configure(text=(conn.get("via") or "LAN" if connected else info.get("relay_state", "Offline")))
-        n_sub.configure(text=(conn.get("ip") or st.get("network", "").capitalize() or f"Port {info.get('port', 8765)}"))
+        if connected:
+            via = conn.get("via") or "LAN"
+            n_val.configure(text="Internet Relay" if "relay" in via.lower() else "Wi-Fi (LAN)")
+            n_sub.configure(text="TLS • Session active")
+        else:
+            n_val.configure(text=info.get("relay_state", "Offline"))
+            n_sub.configure(text="Ready to connect")
 
         unread = sum(int(t.get("unread", 0) or 0) for t in hub.threads)
         _mc, m_val, m_sub = self._ov_cards["messages"]
@@ -328,7 +339,7 @@ class DashboardPage:
         if not items:
             EmptyState(
                 self.act_list,
-                "📜",
+                "≡",
                 "No recent activity yet",
                 "Connections, file transfers, calls, and security actions appear here.",
                 bg=p.SURFACE,
