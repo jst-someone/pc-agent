@@ -35,12 +35,12 @@ from discovery import DiscoveryResponder
 from files import (
     DOWNLOAD_MAGIC,
     FileReceiver,
-    delete_path,
     is_path_allowed,
-    list_directory,
-    mkdir_path,
-    rename_path,
-    resolve_upload_directory,
+)
+from assistant.tools import (
+    LegacyContext,
+    build_default_tool_registry,
+    build_legacy_command_registry,
 )
 from input_control import InputController
 from pairing import PairingManager
@@ -598,6 +598,112 @@ _INPUT_CMDS = {
 }
 
 
+class _AgentCommandEnv:
+    """Binds agent module globals dynamically so tests/patches stay transparent."""
+
+    @property
+    def pairing(self):
+        return pairing
+
+    @property
+    def capture(self):
+        return capture
+
+    @property
+    def input_ctrl(self):
+        return input_ctrl
+
+    @property
+    def pc_monitor(self):
+        return pc_monitor
+
+    @property
+    def activity(self):
+        return activity
+
+    @property
+    def laser(self):
+        return laser
+
+    @property
+    def phone_link_hub(self):
+        return phone_link_hub
+
+    @property
+    def tray(self):
+        return tray
+
+    @property
+    def input_cmds(self):
+        return _INPUT_CMDS
+
+    @property
+    def winlogon_forwarded(self):
+        return _WINLOGON_FORWARDED
+
+    @property
+    def power_commands(self):
+        return _POWER_COMMANDS
+
+    @property
+    def saved_snippets(self):
+        return pc_monitor.SAVED_SNIPPETS
+
+    async def run_input(self, fn, *args):
+        return await run_input(fn, *args)
+
+    def run_power_cmd(self, action: str):
+        _run_power_cmd(action)
+
+    def read_tail_logs(self, max_lines: int = 100) -> str:
+        return _read_tail_logs(max_lines)
+
+    def get_downloads_dir(self):
+        return _get_downloads_dir()
+
+    def show_desktop_notification(self, title: str, body: str, category: str | None = None):
+        _show_desktop_notification(title, body, category=category)
+
+    def notify_ui_event(self, event: str):
+        main_app_ui.notify_event(event)
+
+    def on_transfer_event(self, kind: str):
+        global _active_transfers, _total_transfers
+        if kind == "ready":
+            _active_transfers += 1
+        elif kind == "done":
+            _total_transfers += 1
+
+    async def stream_shell_command(self, ws, command: str, shell: str = "powershell", device_id: str = ""):
+        await _stream_shell_command(ws, command, shell, device_id)
+
+    def get_volume_state(self):
+        return get_volume_state()
+
+    def set_volume_percent(self, percent: int):
+        return set_volume_percent(percent)
+
+    def set_volume_mute(self, muted: bool | None = None):
+        return set_volume_mute(muted)
+
+    def get_clipboard_text(self):
+        return get_clipboard_text()
+
+    def set_clipboard_text(self, text: str) -> bool:
+        return set_clipboard_text(text)
+
+    def get_clipboard_seq(self) -> int:
+        return get_clipboard_seq()
+
+    async def push_files_to_connected_device(self, paths: list[str]) -> dict:
+        return await _push_files_to_connected_device(paths)
+
+
+_agent_cmd_env = _AgentCommandEnv()
+legacy_registry = build_legacy_command_registry()
+tool_registry = build_default_tool_registry()
+
+
 async def handle_command(
     ws,
     receiver,
@@ -610,359 +716,18 @@ async def handle_command(
     device_id=None,
     audio_ctrl=None,
 ):
-    t = data.get("type")
-    perms = pairing.get_device_permissions(device_id)
-
-    async def _deny(perm_name: str):
-        await ws.send(json.dumps({"type": "permission_denied", "permission": perm_name, "command": t}))
-
-    if t in _INPUT_CMDS and not perms.get("input", True):
-        await _deny("input")
-        return
-
-    # Phone Link: data the phone shares with this PC (status, texts, calls, photos).
-    if isinstance(t, str) and t.startswith("link_"):
-        phone_link_hub.handle_message(data)
-        return
-
-    if t == "send_sas":
-        if bridge is not None:
-            await bridge.send_sas()
-        return
-    if bridge is not None and bridge.is_active and t in _WINLOGON_FORWARDED:
-        await bridge.forward(data)
-        return
-    if t == "mouse_move":
-        await run_input(
-            input_ctrl.move,
-            _unit(data["x"]),
-            _unit(data["y"]),
-            capture.width,
-            capture.height,
-            capture.left,
-            capture.top,
-        )
-    elif t == "mouse_rel":
-        dx = max(-500, min(500, int(round(float(data.get("dx", 0))))))
-        dy = max(-500, min(500, int(round(float(data.get("dy", 0))))))
-        if dx or dy:
-            await run_input(input_ctrl.move_rel, dx, dy)
-    elif t == "click":
-        b = _button(data.get("button"))
-        if b in held_buttons:
-            held_buttons.discard(b)
-            await run_input(input_ctrl.mouse_up, b)
-        await run_input(input_ctrl.click, b)
-    elif t == "double_click":
-        if "left" in held_buttons:
-            held_buttons.discard("left")
-            await run_input(input_ctrl.mouse_up, "left")
-        await run_input(input_ctrl.double_click)
-    elif t == "drag_start":
-        b = _button(data.get("button"))
-        held_buttons.add(b)
-        await run_input(input_ctrl.mouse_down, b)
-    elif t == "drag_end":
-        b = _button(data.get("button"))
-        held_buttons.discard(b)
-        await run_input(input_ctrl.mouse_up, b)
-    elif t == "scroll":
-        amount = max(-30, min(30, int(data.get("amount", 0))))
-        if amount:
-            await run_input(input_ctrl.scroll, amount)
-        h_amount = max(-30, min(30, int(data.get("h_amount", 0))))
-        if h_amount:
-            await run_input(input_ctrl.hscroll, h_amount)
-    elif t == "key_text":
-        text = data.get("text")
-        if isinstance(text, str) and text:
-            await run_input(input_ctrl.type_text, text[:2000])
-    elif t == "key_special":
-        await run_input(input_ctrl.press_key, data.get("key"))
-    elif t == "key_down":
-        key = data.get("key")
-        await run_input(input_ctrl.key_down, key)
-        held_keys.add(key)
-    elif t == "key_up":
-        key = data.get("key")
-        held_keys.discard(key)
-        await run_input(input_ctrl.key_up, key)
-    elif t == "hotkey":
-        await run_input(input_ctrl.hotkey, data.get("keys"))
-    elif t == "power":
-        if not perms.get("power", True):
-            await _deny("power")
-            return
-        action = data.get("action", "")
-        if action in ("lock", "sleep") or action in _POWER_COMMANDS:
-            log.info("Power command: %s", action)
-            activity.record("power", f"Power action: {action}", device_id or "")
-            await run_input(_run_power_cmd, action)
-    elif t == "ping":
-        # Latency probe — echo back with server timestamp
-        await ws.send(json.dumps({"type": "pong", "id": data.get("id")}))
-    elif t == "set_quality":
-        capture.set_quality(data.get("fps"), data.get("jpeg_quality"), data.get("scale"))
-    elif t == "set_stream":
-        enabled = bool(data.get("enabled", True)) and perms.get("view_screen", True)
-        if stream_gate is not None:
-            if enabled:
-                stream_gate.set()
-            else:
-                stream_gate.clear()
-        await ws.send(json.dumps({"type": "stream_state", "enabled": enabled}))
-    elif t == "set_monitor":
-        if capture.set_monitor(data.get("index")):
-            await ws.send(json.dumps({
-                "type": "monitor_changed",
-                "index": capture.monitor_index,
-                "screen_w": capture.width,
-                "screen_h": capture.height,
-            }))
-    elif t == "set_crop":
-        if capture.set_crop(data.get("x", 0.0), data.get("y", 0.0), data.get("w", 1.0), data.get("h", 1.0)):
-            await ws.send(json.dumps({
-                "type": "crop_changed",
-                "cropped": capture.is_cropped,
-                "screen_w": capture.width,
-                "screen_h": capture.height,
-            }))
-    elif t == "ls":
-        if not perms.get("files", True):
-            await _deny("files")
-            return
-        res = await asyncio.to_thread(list_directory, data.get("path"), 400, pairing.allowed_folders)
-        await ws.send(json.dumps(res))
-    elif t == "file_meta":
-        if not perms.get("files", True):
-            await _deny("files")
-            return
-        if pairing.file_read_only:
-            await ws.send(json.dumps({"type": "file_error", "reason": "Read-only file access is enabled on PC"}))
-            return
-        receiver.directory = resolve_upload_directory(_get_downloads_dir(), pairing.allowed_folders)
-        meta_res = receiver.start(data)
-        if meta_res.get("type") in ("file_ready", "file_done"):
-            global _active_transfers, _total_transfers
-            activity.record("file_upload", f"Receiving file {data.get('name', '')}", device_id or "")
-            if meta_res.get("type") == "file_ready":
-                _active_transfers += 1
-                main_app_ui.notify_event("transfers")
-            else:
-                _total_transfers += 1
-                _show_desktop_notification("File Received", f"Saved {data.get('name', 'file')} to {_get_downloads_dir()}", category="file_received")
-                main_app_ui.notify_event("transfers")
-        await ws.send(json.dumps(meta_res))
-    elif t == "file_delete":
-        if not perms.get("files", True):
-            await _deny("files")
-            return
-        ok, msg = await asyncio.to_thread(
-            delete_path, data.get("path", ""), pairing.allowed_folders, pairing.file_read_only
-        )
-        if ok:
-            activity.record("file_delete", msg, device_id or "")
-        await ws.send(json.dumps({"type": "file_op_result", "action": "delete", "ok": ok, "message": msg}))
-    elif t == "file_rename":
-        if not perms.get("files", True):
-            await _deny("files")
-            return
-        ok, msg = await asyncio.to_thread(
-            rename_path, data.get("path", ""), data.get("new_name", ""), pairing.allowed_folders, pairing.file_read_only
-        )
-        if ok:
-            activity.record("file_rename", msg, device_id or "")
-        await ws.send(json.dumps({"type": "file_op_result", "action": "rename", "ok": ok, "message": msg}))
-    elif t == "file_mkdir":
-        if not perms.get("files", True):
-            await _deny("files")
-            return
-        ok, msg = await asyncio.to_thread(
-            mkdir_path, data.get("path", ""), data.get("name", ""), pairing.allowed_folders, pairing.file_read_only
-        )
-        if ok:
-            activity.record("file_mkdir", msg, device_id or "")
-        await ws.send(json.dumps({"type": "file_op_result", "action": "mkdir", "ok": ok, "message": msg}))
-    elif t == "set_clipboard":
-        if not perms.get("clipboard", True):
-            await _deny("clipboard")
-            return
-        text = data.get("text")
-        if isinstance(text, str) and text:
-            clipped = text[:32768]
-            ok = await asyncio.to_thread(set_clipboard_text, clipped)
-            if clip_state is not None:
-                clip_state["last_text"] = clipped
-                clip_state["last_seq"] = get_clipboard_seq()
-            await ws.send(json.dumps({"type": "clipboard_set", "ok": bool(ok)}))
-    elif t == "get_logs":
-        text = _read_tail_logs(data.get("lines", 100))
-        await ws.send(json.dumps({"type": "logs", "text": text}))
-    elif t == "get_stats":
-        if not perms.get("system_info", True):
-            await _deny("system_info")
-            return
-        stats = await asyncio.to_thread(pc_monitor.get_stats, bool(data.get("include_sensors", True)))
-        await ws.send(json.dumps({"type": "stats_update", "stats": stats}))
-    elif t == "list_processes":
-        if not perms.get("system_info", True):
-            await _deny("system_info")
-            return
-        procs = await asyncio.to_thread(pc_monitor.list_processes, int(data.get("limit", 75)))
-        await ws.send(json.dumps({"type": "process_list", "processes": procs}))
-    elif t == "kill_process":
-        if not perms.get("power", True):
-            await _deny("power")
-            return
-        ok, msg = await asyncio.to_thread(pc_monitor.kill_process, data.get("pid"), device_id or "")
-        await ws.send(json.dumps({"type": "action_result", "action": "kill_process", "ok": ok, "message": msg}))
-    elif t == "list_apps":
-        if not perms.get("system_info", True):
-            await _deny("system_info")
-            return
-        apps = await asyncio.to_thread(pc_monitor.list_installed_apps, bool(data.get("force", False)))
-        await ws.send(json.dumps({"type": "app_list", "apps": apps}))
-    elif t == "launch_app":
-        if not perms.get("input", True):
-            await _deny("input")
-            return
-        ok, msg = await asyncio.to_thread(pc_monitor.launch_app, data.get("target", ""), device_id or "")
-        await ws.send(json.dumps({"type": "action_result", "action": "launch_app", "ok": ok, "message": msg}))
-    elif t == "list_startup":
-        if not perms.get("system_info", True):
-            await _deny("system_info")
-            return
-        items = await asyncio.to_thread(pc_monitor.list_startup_apps)
-        await ws.send(json.dumps({"type": "startup_list", "items": items}))
-    elif t == "set_keep_awake":
-        if not perms.get("power", True):
-            await _deny("power")
-            return
-        enabled = await asyncio.to_thread(pc_monitor.set_keep_awake, bool(data.get("enabled", True)), device_id or "")
-        if tray:
-            tray.update_menu()
-        await ws.send(json.dumps({"type": "keep_awake_state", "enabled": enabled}))
-    elif t == "get_activity":
-        if not perms.get("system_info", True):
-            await _deny("system_info")
-            return
-        items = activity.recent(int(data.get("limit", 80)))
-        await ws.send(json.dumps({"type": "activity_list", "items": items}))
-    elif t == "schedule_power":
-        if not perms.get("power", True):
-            await _deny("power")
-            return
-        ok, msg = pc_monitor.schedule_power(
-            data.get("action", "shutdown"),
-            int(data.get("delay_seconds", 60)),
-            _run_power_cmd,
-            device=device_id or "",
-        )
-        await ws.send(json.dumps({"type": "action_result", "action": "schedule_power", "ok": ok, "message": msg}))
-    elif t == "cancel_scheduled_power":
-        if not perms.get("power", True):
-            await _deny("power")
-            return
-        pc_monitor.cancel_scheduled_power()
-        await ws.send(json.dumps({"type": "action_result", "action": "cancel_scheduled_power", "ok": True, "message": "Cancelled scheduled power action"}))
-    elif t in ("assistant_query", "exec_command"):
-        if not perms.get("system_info", True):
-            await _deny("system_info")
-            return
-        q = data.get("query") if t == "assistant_query" else data.get("command", "")
-        allow_shell = bool(perms.get("terminal", False))
-        if t == "exec_command" and not allow_shell:
-            await _deny("terminal")
-            return
-        reply_text = await asyncio.to_thread(pc_monitor.run_assistant_query, str(q or ""), allow_shell, device_id or "")
-        await ws.send(json.dumps({"type": "assistant_reply", "query": str(q or ""), "text": reply_text}))
-    elif t == "exec_stream":
-        if not perms.get("terminal", False):
-            await _deny("terminal")
-            return
-        cmd = str(data.get("command", "")).strip()
-        shell = str(data.get("shell", "powershell")).lower()
-        if cmd:
-            asyncio.create_task(_stream_shell_command(ws, cmd, shell, device_id or ""))
-    elif t == "get_snippets":
-        await ws.send(json.dumps({"type": "snippets_list", "snippets": pc_monitor.SAVED_SNIPPETS}))
-    elif t == "open_url":
-        if not perms.get("input", True):
-            await _deny("input")
-            return
-        ok, msg = await asyncio.to_thread(pc_monitor.open_url_on_pc, str(data.get("url", "")), device_id or "")
-        await ws.send(json.dumps({"type": "action_result", "action": "open_url", "ok": ok, "message": msg}))
-    elif t == "get_volume":
-        st = await asyncio.to_thread(get_volume_state)
-        await ws.send(json.dumps({"type": "volume_state", **st}))
-    elif t == "set_volume":
-        if not perms.get("input", True):
-            await _deny("input")
-            return
-        st = await asyncio.to_thread(set_volume_percent, int(data.get("percent", 50)))
-        await ws.send(json.dumps({"type": "volume_state", **st}))
-    elif t == "toggle_mute":
-        if not perms.get("input", True):
-            await _deny("input")
-            return
-        st = await asyncio.to_thread(set_volume_mute, None)
-        await ws.send(json.dumps({"type": "volume_state", **st}))
-    elif t == "media_key":
-        if not perms.get("input", True):
-            await _deny("input")
-            return
-        mk = str(data.get("key", ""))
-        if mk in ("playpause", "nexttrack", "prevtrack", "volumemute", "volumeup", "volumedown"):
-            await run_input(input_ctrl.press_key, mk)
-            if mk in ("volumemute", "volumeup", "volumedown"):
-                st = await asyncio.to_thread(get_volume_state)
-                await ws.send(json.dumps({"type": "volume_state", **st}))
-    elif t == "laser_move":
-        if not perms.get("input", True):
-            await _deny("input")
-            return
-        laser.move(_unit(data["x"]), _unit(data["y"]), capture.width, capture.height, capture.left, capture.top)
-    elif t == "laser_off":
-        laser.hide()
-    elif t == "audio_start":
-        if not perms.get("audio", True):
-            await _deny("audio")
-            return
-        if audio_ctrl is not None:
-            info = await audio_ctrl["start"]()
-            await ws.send(json.dumps({"type": "audio_state", **info}))
-    elif t == "audio_stop":
-        if audio_ctrl is not None:
-            await audio_ctrl["stop"]()
-            await ws.send(json.dumps({"type": "audio_state", "enabled": False}))
-    elif t == "mobile_notification":
-        title = str(data.get("title", "Mobile"))
-        body = str(data.get("text", ""))
-        pkg = str(data.get("app", ""))
-        activity.record("mobile_notification", pkg or title or "Mobile notification", device_id or "")
-        _show_desktop_notification(title, body)
-    elif t == "get_permissions":
-        await ws.send(json.dumps({
-            "type": "permissions_info",
-            "permissions": perms,
-            "file_read_only": pairing.file_read_only,
-            "allowed_folders": pairing.allowed_folders,
-        }))
-    elif t == "rotate_token" and device_id:
-        new_tok = pairing.rotate_token(device_id)
-        if new_tok:
-            activity.record("token_rotate", "Rotated device token", device_id)
-            await ws.send(json.dumps({"type": "token_rotated", "token": new_tok}))
-    elif t == "get_location":
-        if not perms.get("system_info", True):
-            await _deny("system_info")
-            return
-        loc = await asyncio.to_thread(pc_monitor.get_location, bool(data.get("force", True)), True)
-        await ws.send(json.dumps({
-            "type": "location_update",
-            "location": loc,
-            "error": "" if loc is not None else "Location unavailable",
-        }))
+    ctx = LegacyContext(
+        ws=ws,
+        receiver=receiver,
+        held_buttons=held_buttons,
+        held_keys=held_keys,
+        clip_state=clip_state,
+        stream_gate=stream_gate,
+        bridge=bridge,
+        device_id=device_id,
+        audio_ctrl=audio_ctrl,
+    )
+    await legacy_registry.dispatch(_agent_cmd_env, ctx, data)
 
 
 async def _stream_shell_command(ws, command: str, shell: str = "powershell", device_id: str = ""):

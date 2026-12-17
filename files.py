@@ -365,3 +365,167 @@ def mkdir_path(parent_path: str, folder_name: str, allowed_roots: list[str] | No
         return True, f"Created folder {cleaned}"
     except OSError as e:
         return False, str(e)
+
+
+def get_path_meta(raw_path: str, allowed_roots: list[str] | None = None) -> tuple[bool, dict | str]:
+    """Returns safe file/directory metadata subject to allowed_roots."""
+    req = (raw_path or "").strip()
+    if not req:
+        return False, "Missing path"
+    try:
+        target = Path(req).resolve()
+    except OSError as e:
+        return False, str(e)
+    if not is_path_allowed(target, allowed_roots):
+        return False, "Path is outside allowed folders"
+    if not target.exists():
+        return False, "Path does not exist"
+    try:
+        st = target.stat()
+        return True, {
+            "name": target.name,
+            "path": str(target),
+            "is_dir": target.is_dir(),
+            "is_file": target.is_file(),
+            "size": 0 if target.is_dir() else int(st.st_size),
+            "modified": float(st.st_mtime),
+        }
+    except OSError as e:
+        return False, str(e)
+
+
+def search_files(
+    query: str,
+    root_path: str | None = None,
+    allowed_roots: list[str] | None = None,
+    max_results: int = 50,
+) -> tuple[bool, list[dict] | str]:
+    """Searches file and directory names matching query under root_path/allowed_roots."""
+    q = (query or "").strip().lower()
+    if not q:
+        return False, "Missing search query"
+    roots = normalize_allowed_roots(allowed_roots)
+    if root_path and root_path.strip():
+        try:
+            base = Path(root_path.strip()).resolve()
+        except OSError as e:
+            return False, str(e)
+        if not is_path_allowed(base, allowed_roots):
+            return False, "Path is outside allowed folders"
+        search_roots = [base]
+    else:
+        search_roots = roots or [Path.home()]
+
+    cap = max(1, min(200, int(max_results)))
+    hits: list[dict] = []
+    for base in search_roots:
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for name in sorted(dirnames) + sorted(filenames):
+                if q in name.lower():
+                    full = Path(dirpath) / name
+                    try:
+                        is_dir = full.is_dir()
+                        size = 0 if is_dir else int(full.stat().st_size)
+                        hits.append({"name": name, "path": str(full), "is_dir": is_dir, "size": size})
+                    except OSError:
+                        continue
+                    if len(hits) >= cap:
+                        return True, hits
+    return True, hits
+
+
+def read_text_file(
+    raw_path: str,
+    allowed_roots: list[str] | None = None,
+    max_chars: int = 3500,
+) -> tuple[bool, str]:
+    """Reads up to max_chars of a UTF-8 text file safely inside allowed_roots."""
+    req = (raw_path or "").strip()
+    if not req:
+        return False, "Missing path"
+    try:
+        target = Path(req).resolve()
+    except OSError as e:
+        return False, str(e)
+    if not is_path_allowed(target, allowed_roots):
+        return False, "Path is outside allowed folders"
+    if not target.is_file():
+        return False, f"Not a regular file: {target}"
+    cap = max(1, min(32768, int(max_chars)))
+    try:
+        with open(target, "r", encoding="utf-8", errors="replace") as f:
+            return True, f.read(cap)
+    except OSError as e:
+        return False, str(e)
+
+
+def _prepare_transfer_paths(
+    src_raw: str,
+    dst_raw: str,
+    allowed_roots: list[str] | None,
+    read_only: bool,
+) -> tuple[bool, tuple[Path, Path] | str]:
+    if read_only:
+        return False, "Read-only file access is enabled on PC"
+    src_s = (src_raw or "").strip()
+    dst_s = (dst_raw or "").strip()
+    if not src_s or not dst_s:
+        return False, "Missing source or destination path"
+    try:
+        src = Path(src_s).resolve()
+        dst = Path(dst_s).resolve()
+    except OSError as e:
+        return False, str(e)
+    if not is_path_allowed(src, allowed_roots) or not is_path_allowed(dst, allowed_roots):
+        return False, "Path is outside allowed folders"
+    if not src.exists():
+        return False, f"Source does not exist: {src}"
+    if dst.is_dir():
+        dst = dst / src.name
+    if dst.exists():
+        return False, f"Destination already exists: {dst}"
+    if not dst.parent.is_dir():
+        return False, f"Destination parent is not a directory: {dst.parent}"
+    return True, (src, dst)
+
+
+def move_path(
+    src_raw: str,
+    dst_raw: str,
+    allowed_roots: list[str] | None = None,
+    read_only: bool = False,
+) -> tuple[bool, str]:
+    ok, res = _prepare_transfer_paths(src_raw, dst_raw, allowed_roots, read_only)
+    if not ok:
+        return False, str(res)
+    src, dst = res  # type: ignore[misc]
+    if _is_protected_path(src):
+        return False, "Cannot move protected system or root folder"
+    try:
+        shutil.move(str(src), str(dst))
+        return True, f"Moved {src.name} to {dst}"
+    except OSError as e:
+        return False, str(e)
+
+
+def copy_path(
+    src_raw: str,
+    dst_raw: str,
+    allowed_roots: list[str] | None = None,
+    read_only: bool = False,
+) -> tuple[bool, str]:
+    ok, res = _prepare_transfer_paths(src_raw, dst_raw, allowed_roots, read_only)
+    if not ok:
+        return False, str(res)
+    src, dst = res  # type: ignore[misc]
+    try:
+        if src.is_dir():
+            shutil.copytree(str(src), str(dst))
+        else:
+            shutil.copy2(str(src), str(dst))
+        return True, f"Copied {src.name} to {dst}"
+    except OSError as e:
+        return False, str(e)
