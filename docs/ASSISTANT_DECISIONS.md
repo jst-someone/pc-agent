@@ -1,0 +1,38 @@
+# AI Voice & Screen Assistant — Architecture & Design Decisions
+
+Date: 2026-12-17  
+Status: Phase 0 baseline recorded before implementation.
+
+---
+
+## D01 — Workspace & Repository Layout
+- **Finding**: `pc-agent-windows-fixed/pc-agent` is the git repository (`origin = jst-someone/pc-agent`), while `android-controller-app-fixed/android-app` is a sibling directory outside git. `pc-agent` also contains 12 pre-existing uncommitted local modifications on top of `5702bd3`.
+- **Decision**: Place `docs/`, `protocol/`, and `assistant/` inside `pc-agent-windows-fixed/pc-agent/`. Preserve all pre-existing uncommitted WIP files untouched; stage and commit only Phase 0 changes cleanly. Android unit tests in later phases will reference `../../pc-agent-windows-fixed/pc-agent/protocol/assistant-protocol.v1.json` (or copy it via Gradle test task) so both sides validate against the exact same file.
+
+## D02 — Legacy WebSocket Parity vs. Assistant Tool Metadata
+- **Finding**: `agent.py`'s `handle_command()` applies permission checks that differ slightly from the Assistant Tool Registry table in spec section 7 (e.g. legacy `set_volume`/`toggle_mute`/`media_key` check `input`, `get_volume` has no check, `list_apps` checks `system_info`, and `exec_command` checks `system_info` before `terminal`), while `get_file` and raw upload binary chunks run in `handle_client()` before `handle_command()`. Also, volume/clipboard helpers reside in `win_helpers.py` rather than `pc_audio.py`.
+- **Decision**: Separate the two contracts cleanly inside `assistant/tools.py`:
+  1. **Legacy command dispatcher (`LegacyCommandRegistry`)**: Executes all existing `handle_command()` message types (plus `link_*` prefix routing and `_WinlogonBridge` forwarding) with **100% identical** permission checks, side effects, and JSON response shapes. Verified by parity tests.
+  2. **Assistant Tool Registry (`ToolRegistry`)**: Exposes the spec section 7 tools (`get_stats`, `list_processes`, `disk_info`, `battery`, `list_apps`, `launch_app`, `open_url`, `list_dir`, `file_meta`, `search_files`, `file_read_text`, `file_move`, `file_copy`, `file_rename`, `mkdir`, `file_delete`, `send_file_to_device`, `clipboard_get`, `clipboard_set`, `volume_get`, `volume_set`, `mute`, `media_key`, `screenshot`, `power`, `schedule_power`, `kill_process`, `run_terminal`, `sms_threads`, `sms_thread`, `sms_send`, `call_dial`, `call_action`, `photos_recent`, `photo_send`, `find_phone`, `set_dnd`, `phone_launch_app`, `phone_open_url`, `phone_set_volume`, `phone_notifications_read`, `set_alarm_or_timer`, `create_calendar_event`, `ui_act`) with their declared permissions (`audio` for volume, `input` for `list_apps`, etc.), risk tiers (`R0`–`R3`), node types (`pc` / `android`), JSON argument schemas, and 3500-character untrusted-output wrapping.
+
+## D03 — `ai_control` Permission Timing
+- **Finding**: Spec section 9.2 specifies adding `ai_control` (default `False`) to `DEFAULT_PERMISSIONS` in `pairing.py`, while section 14 schedules "master switch and `ai_control` permission" for **Phase 1**. Existing UI (`ui/components.py` `DeviceCard`) and `tests/test_pairing_and_permissions.py` expect the current 8 keys in Phase 0.
+- **Decision**: Leave `pairing.DEFAULT_PERMISSIONS` unchanged in Phase 0 so existing tests and UI remain untouched; add `ai_control: False` in Phase 1 along with the master switch and UI toggle.
+
+## D04 — Protocol `ai.v1` Schema Strictness & Binary Header Coexistence
+- **Finding**: Spec section 8 requires JSON Schema 2020-12 with `"additionalProperties": false` ("Reject unknown fields") and examples for every message type. `ai.audio.end` and `ai.settings.get` need clean definitions without inventing undocumented message types, and binary frames on the existing WebSocket currently carry raw JPEG (`0xFF 0xD8`), `RPCF`, or `RPCA`.
+- **Decision**:
+  1. Model `protocol/assistant-protocol.v1.json` as a strict Draft 2020-12 schema with top-level `oneOf` variants per `type`, `"additionalProperties": false` on both envelope and `data`, and `"examples"` covering all 22 message types (`ai.session.create`, `ai.task.start`, `ai.audio.end`, `ai.confirm.reply`, `ai.stop`, `ai.mode.set`, `ai.wake`, `ai.settings.get`, `ai.session.created`, `ai.task.updated`, `ai.say`, `ai.confirm.request`, `ai.wake.ignore`, `ai.error`, `node.hello`, `node.observe`, `node.elements`, `node.act`, `node.result`, `node.state`, `node.nack`, `node.frame.meta`).
+  2. In `ai.settings.get`, `key` is restricted to a whitelist enum and `value` is optional so both client queries (`{key}`) and hub responses (`{key, value}`) validate without unknown fields.
+  3. Binary frames for `ai.v1` use the exact 13-byte big-endian header `>BdI` (`kind` in `{1, 2, 3}`, `ts` float64, `seq` uint32); byte 0 (`0x01`, `0x02`, `0x03`) never collides with JPEG (`0xFF`), `RPCF` (`0x52`), or `RPCA` (`0x52`).
+
+## D05 — Android UI Toolkit & Accessibility Service Reuse
+- **Finding**: The Android app is View/XML-based (`AppCompatActivity` + `BottomNavigationView` with 4 tabs), not Jetpack Compose, and already includes `RemoteAccessibilityService` and `RemoteNotificationService`.
+- **Decision**:
+  - In Phase 1/4, add the Assistant UI using XML layouts + `AppCompatActivity` views (adding a 5th `BottomNavigationView` tab `nav_assistant` or replacing/linking seamlessly with existing Monitor tools).
+  - In Phase 4, extend `RemoteAccessibilityService` (adding `flagReportViewIds` and runtime-guarded API 30+ `canTakeScreenshot="true"` / `MediaProjection` fallback on API 24–29) instead of registering a second AccessibilityService.
+  - Reuse `RemoteNotificationService` for `phone_notifications_read`.
+
+## D06 — No Tkinter / Windows-Only Top-Level Imports in `assistant/`
+- **Finding**: Spec sections 3 and 17 require the Hub and Brain to run headless or move off-PC later.
+- **Decision**: All modules under `assistant/` (except future `ui/pages/assistant.py` and optional Windows-specific PC node helpers imported lazily inside functions/submodules) remain pure Python/asyncio without top-level `tkinter` or Windows-only imports.
