@@ -1,0 +1,155 @@
+"""PCM16 audio capture abstractions and 1-second pre-roll ring buffer."""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections import deque
+import threading
+from typing import Callable
+
+SAMPLE_RATE = 16000
+CHANNELS = 1
+BYTES_PER_SAMPLE = 2
+CHUNK_SAMPLES = 1280  # 80 ms @ 16 kHz (matches openWakeWord native frame size)
+CHUNK_BYTES = CHUNK_SAMPLES * CHANNELS * BYTES_PER_SAMPLE  # 2560 bytes
+PREROLL_SECONDS = 1.0
+MAX_UTTERANCE_SECONDS = 15.0
+SILENCE_STOP_MS = 800
+
+
+class RingAudioBuffer:
+    """Thread-safe fixed-duration PCM16 ring buffer holding pre-roll audio."""
+
+    def __init__(
+        self,
+        *,
+        max_seconds: float = PREROLL_SECONDS,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        self.max_bytes = max(CHUNK_BYTES, int(max_seconds * sample_rate * BYTES_PER_SAMPLE))
+        self._chunks: deque[bytes] = deque()
+        self._size_bytes = 0
+        self._lock = threading.Lock()
+
+    def append(self, pcm16: bytes) -> None:
+        if not pcm16:
+            return
+        with self._lock:
+            self._chunks.append(pcm16)
+            self._size_bytes += len(pcm16)
+            while self._size_bytes > self.max_bytes and self._chunks:
+                excess = self._size_bytes - self.max_bytes
+                head = self._chunks[0]
+                if len(head) <= excess:
+                    self._chunks.popleft()
+                    self._size_bytes -= len(head)
+                else:
+                    trim = excess if excess % BYTES_PER_SAMPLE == 0 else excess + 1
+                    trim = min(len(head), trim)
+                    self._chunks[0] = head[trim:]
+                    self._size_bytes -= trim
+
+    def snapshot(self) -> bytes:
+        with self._lock:
+            return b"".join(self._chunks)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._chunks.clear()
+            self._size_bytes = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return self._size_bytes
+
+
+class AudioSource(ABC):
+    """Abstract microphone chunk producer delivering 16 kHz mono PCM16 frames."""
+
+    @abstractmethod
+    def start(self, on_chunk: Callable[[bytes], None]) -> None:
+        """Starts delivering local audio chunks."""
+
+    @abstractmethod
+    def stop(self) -> None:
+        """Stops microphone capture cleanly."""
+
+
+class SoundDeviceSource(AudioSource):
+    """Optional real microphone capture backed by `sounddevice` (in requirements-assistant.txt)."""
+
+    def __init__(self, *, sample_rate: int = SAMPLE_RATE, chunk_samples: int = CHUNK_SAMPLES) -> None:
+        self.sample_rate = int(sample_rate)
+        self.chunk_samples = int(chunk_samples)
+        self._stream = None
+
+    def start(self, on_chunk: Callable[[bytes], None]) -> None:
+        try:
+            import sounddevice as sd  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "Microphone capture requires `sounddevice`. Run `pip install -r requirements-assistant.txt`."
+            ) from exc
+
+        def _callback(indata, _frames, _time_info, _status) -> None:
+            on_chunk(bytes(indata))
+
+        self._stream = sd.RawInputStream(
+            samplerate=self.sample_rate,
+            channels=CHANNELS,
+            dtype="int16",
+            blocksize=self.chunk_samples,
+            callback=_callback,
+        )
+        self._stream.start()
+
+    def stop(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+
+
+class FakeAudioSource(AudioSource):
+    """Deterministic in-memory audio chunk source for tests (never touches real mic hardware)."""
+
+    def __init__(self) -> None:
+        self._on_chunk: Callable[[bytes], None] | None = None
+        self.running = False
+
+    def start(self, on_chunk: Callable[[bytes], None]) -> None:
+        self._on_chunk = on_chunk
+        self.running = True
+
+    def stop(self) -> None:
+        self.running = False
+        self._on_chunk = None
+
+    def emit_chunk(self, pcm16: bytes) -> None:
+        if self.running and self._on_chunk is not None:
+            self._on_chunk(pcm16)
+
+    def emit_chunks(self, chunks: list[bytes] | tuple[bytes, ...]) -> None:
+        for ch in chunks:
+            self.emit_chunk(ch)
+
+
+def make_pcm16_silence(duration_ms: int, *, sample_rate: int = SAMPLE_RATE) -> bytes:
+    samples = int(sample_rate * duration_ms / 1000)
+    return b"\x00\x00" * max(0, samples)
+
+
+def make_pcm16_speech_like(duration_ms: int, *, amplitude: int = 4000, sample_rate: int = SAMPLE_RATE) -> bytes:
+    """Synthesizes deterministic non-zero speech-band square/triangle PCM16 for offline VAD tests."""
+    import array
+    import math
+
+    n = int(sample_rate * duration_ms / 1000)
+    buf = array.array("h")
+    amp = max(1, min(32767, int(amplitude)))
+    for i in range(n):
+        val = int(amp * math.sin(2.0 * math.pi * 280.0 * (i / sample_rate)))
+        buf.append(val)
+    return buf.tobytes()

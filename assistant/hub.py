@@ -15,11 +15,14 @@ from assistant.audit import AuditLogger
 from assistant.brain import AssistantBrain, DailyBudgetTracker, TaskOutcome
 from assistant.config import AssistantConfig, load_api_key, load_config
 from assistant.gate import SafetyGate
-from assistant.instant import extract_target_override
+from assistant.instant import extract_target_override, is_stop_phrase, strip_wake_prefix
 from assistant.nodes import BaseNode, NodeRegistry
 from assistant.protocol import (
+    KIND_AUDIO_IN,
+    MAX_AUDIO_IN_BYTES,
     ProtocolError,
     ReplayGuard,
+    decode_binary_frame,
     make_envelope,
     validate_envelope,
 )
@@ -135,6 +138,8 @@ class AssistantHub:
         self._task_rate: dict[str, deque[float]] = {}
         self._tasks: dict[str, TaskRecord] = {}
         self._pending_confirms: dict[str, _PendingConfirm] = {}
+        self._wake_candidates: list[dict[str, Any]] = []
+        self._audio_buffers: dict[str, bytearray] = {}
         self._state_listeners: list[Callable[[str, dict[str, Any]], Any]] = []
 
     def add_state_listener(self, cb: Callable[[str, dict[str, Any]], Any]) -> None:
@@ -491,6 +496,145 @@ class AssistantHub:
             self._pending_confirms.pop(cid, None)
             self._notify_ui_listeners("confirm_closed", {"confirm_id": cid})
 
+    # ---- Wake Arbitration & Audio Upload (Phase 2) ----
+
+    def append_audio_frame(self, session_id: str, raw_frame: bytes) -> bool:
+        """Buffers incoming binary KIND_AUDIO_IN PCM16 frames for a session."""
+        frame = decode_binary_frame(raw_frame)
+        if frame.kind != KIND_AUDIO_IN:
+            return False
+        buf = self._audio_buffers.setdefault(session_id, bytearray())
+        if len(buf) + len(frame.payload) > MAX_AUDIO_IN_BYTES:
+            raise ProtocolError("audio_too_large", "Audio clip exceeds 30s PCM16 16kHz limit")
+        buf.extend(frame.payload)
+        return True
+
+    @staticmethod
+    def _wake_rank(score: float, is_remote: bool) -> tuple[float, int]:
+        # Higher score wins; exact tie breaks in favor of local PC (not is_remote -> 1 > 0)
+        return (round(float(score), 6), 0 if is_remote else 1)
+
+    async def arbitrate_wake(self, sess: ClientSession, score: float, ts: float, phrase: str) -> dict[str, Any]:
+        """Resolves cross-device wake detections within 700 ms (highest score wins, tie: PC)."""
+        window_s = 0.700
+        self._wake_candidates = [c for c in self._wake_candidates if abs(ts - float(c["ts"])) <= window_s]
+        my_rank = self._wake_rank(score, sess.is_remote)
+
+        winner_other: dict[str, Any] | None = None
+        for other in self._wake_candidates:
+            if other["session_id"] == sess.session_id or other.get("superseded"):
+                continue
+            other_rank = self._wake_rank(other["score"], other["is_remote"])
+            if other_rank > my_rank:
+                winner_other = other
+                break
+
+        entry = {
+            "session_id": sess.session_id,
+            "device_id": sess.device_id,
+            "is_remote": sess.is_remote,
+            "score": float(score),
+            "ts": float(ts),
+            "phrase": phrase,
+            "superseded": winner_other is not None,
+        }
+        self._wake_candidates.append(entry)
+
+        if winner_other is not None:
+            reason = (
+                f"Wake tie won by PC ({winner_other['device_id']})"
+                if abs(winner_other["score"] - float(score)) <= 1e-6 and not winner_other["is_remote"]
+                else f"Higher wake score on {winner_other['device_id']}"
+            )
+            env = make_envelope(
+                "ai.wake.ignore",
+                f"wi-{uuid.uuid4().hex[:10]}",
+                {"reason": reason[:250]},
+                session=sess.session_id,
+                ts=float(self._clock()),
+            )
+            await self._safe_send(sess, env)
+            self._audio_buffers.pop(sess.session_id, None)
+            self.audit.log("wake_ignored", device_id=sess.device_id, decision="deny", summary=reason)
+            return {"won": False, "reason": reason, "envelope": env}
+
+        # Supersede any lower-scoring earlier device(s) in the 700 ms window
+        for other in list(self._wake_candidates):
+            if other is entry or other.get("superseded"):
+                continue
+            other["superseded"] = True
+            other_sess = self._sessions.get(other["session_id"])
+            reason = (
+                f"Wake tie won by PC ({sess.device_id})"
+                if abs(other["score"] - float(score)) <= 1e-6 and not sess.is_remote
+                else f"Superseded by higher wake score on {sess.device_id}"
+            )
+            if other_sess is not None:
+                env = make_envelope(
+                    "ai.wake.ignore",
+                    f"wi-{uuid.uuid4().hex[:10]}",
+                    {"reason": reason[:250]},
+                    session=other_sess.session_id,
+                    ts=float(self._clock()),
+                )
+                await self._safe_send(other_sess, env)
+            self._audio_buffers.pop(other["session_id"], None)
+
+        self.audit.log("wake_won", device_id=sess.device_id, decision="allow", summary=f"Wake won ({score:.2f})")
+        return {"won": True, "score": float(score)}
+
+    def is_wake_active(self, session_id: str) -> bool:
+        for c in reversed(self._wake_candidates):
+            if c["session_id"] == session_id:
+                return not bool(c.get("superseded", False))
+        return True
+
+    async def _handle_audio_end(self, sess: ClientSession, data: dict[str, Any]) -> dict[str, Any] | None:
+        buf = bytes(self._audio_buffers.pop(sess.session_id, b""))
+        if not self.is_wake_active(sess.session_id):
+            env = make_envelope(
+                "ai.wake.ignore",
+                f"wi-{uuid.uuid4().hex[:10]}",
+                {"reason": "Another device won the wake phrase window"},
+                session=sess.session_id,
+                ts=float(self._clock()),
+            )
+            await self._safe_send(sess, env)
+            return env
+        if not buf:
+            return await self._send_error(sess, "empty_audio", "No voice audio received.")
+
+        sr = int(data.get("sample_rate") or 16000)
+        res = await self.provider.transcribe(
+            audio_pcm16=buf,
+            sample_rate=sr,
+            language_hint=self.config.assistant.language,
+        )
+        transcript = strip_wake_prefix(res.text or "", self.config.assistant.wake_phrase).strip()
+        if not transcript:
+            return await self._send_error(sess, "empty_transcript", "Could not understand audio.")
+
+        # Echo transcript visually cleanly before acting
+        say_env = make_envelope(
+            "ai.say",
+            f"sy-{uuid.uuid4().hex[:10]}",
+            {"text": f"Heard: \"{transcript}\"", "speak": False, "lang": res.language or "auto"},
+            session=sess.session_id,
+            ts=float(self._clock()),
+        )
+        await self._safe_send(sess, say_env)
+
+        return await self._handle_task_start(
+            sess,
+            {
+                "text": transcript,
+                "origin": "voice",
+                "target": sess.device_id,
+                "mode": sess.mode,
+                "lang": res.language or self.config.assistant.language or "auto",
+            },
+        )
+
     # ---- Message handling ----
 
     async def handle_envelope(
@@ -578,6 +722,18 @@ class AssistantHub:
             )
             await self._safe_send(active_sess, resp)
             return resp
+
+        if msg_type == "ai.wake":
+            res = await self.arbitrate_wake(
+                active_sess,
+                float(data.get("score", 0.5)),
+                float(data.get("ts", self._clock())),
+                str(data.get("phrase") or self.config.assistant.wake_phrase),
+            )
+            return res.get("envelope")
+
+        if msg_type == "ai.audio.end":
+            return await self._handle_audio_end(active_sess, data)
 
         if msg_type == "ai.task.start":
             return await self._handle_task_start(active_sess, data)

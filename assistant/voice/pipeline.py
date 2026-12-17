@@ -1,0 +1,240 @@
+"""PC Voice pipeline: local audio + 1s pre-roll + wake detection -> VAD capture -> STT -> Hub task -> TTS."""
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, Awaitable, Callable
+
+from assistant.instant import is_stop_phrase, strip_wake_prefix
+from assistant.providers.base import AssistantProvider, TranscriptionResult
+from assistant.voice.audio import AudioSource, RingAudioBuffer, SAMPLE_RATE
+from assistant.voice.tts import FakeTTS, SpeechSynthesizer
+from assistant.voice.vad import UtteranceAccumulator, VadDetector
+from assistant.voice.wake import WakeEngine, play_wake_chime
+
+log = logging.getLogger("assistant.voice.pipeline")
+
+
+class VoicePipeline:
+    """Coordinates wake listening, push-to-talk, barge-in, 800ms-silence VAD capture, Gemini STT, and local TTS.
+
+    Guarantees ZERO audio leaves the device and zero STT/Gemini network calls happen before wake/PTT fires.
+    """
+
+    def __init__(
+        self,
+        *,
+        audio_source: AudioSource,
+        wake_engine: WakeEngine,
+        provider: AssistantProvider,
+        tts: SpeechSynthesizer | None = None,
+        vad: VadDetector | None = None,
+        wake_phrase: str = "hey agent",
+        language_hint: str = "auto",
+        speak_replies: str = "voice_only",
+        chime_enabled: bool = True,
+        on_wake_arbitrate: Callable[[float, float, str], Awaitable[bool]] | None = None,
+        on_transcript: Callable[[str, str, str], Awaitable[None]] | None = None,
+        on_local_stop: Callable[[], Awaitable[None]] | None = None,
+        on_state_change: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.audio = audio_source
+        self.wake = wake_engine
+        self.provider = provider
+        self.tts = tts or FakeTTS()
+        self.vad = vad or VadDetector(sample_rate=SAMPLE_RATE)
+        self.wake_phrase = wake_phrase
+        self.language_hint = language_hint
+        self.speak_replies = speak_replies
+        self.chime_enabled = chime_enabled
+        self.on_wake_arbitrate = on_wake_arbitrate
+        self.on_transcript = on_transcript
+        self.on_local_stop = on_local_stop
+        self.on_state_change = on_state_change
+
+        self._ring = RingAudioBuffer(max_seconds=1.0, sample_rate=SAMPLE_RATE)
+        self._accumulator: UtteranceAccumulator | None = None
+        self._pending_origin: str = "wake"
+        self._pending_score: float = 1.0
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._queue: asyncio.Queue[tuple[bytes, str, float]] = asyncio.Queue()
+        self._worker_task: asyncio.Task[None] | None = None
+        self.listening: bool = False
+        self.muted: bool = False
+        self.state: str = "idle"
+
+    def _set_state(self, state: str, detail: str = "") -> None:
+        self.state = state
+        if self.on_state_change is not None:
+            try:
+                self.on_state_change(state, detail)
+            except Exception:
+                pass
+
+    async def start(self) -> None:
+        if self.listening:
+            return
+        self._loop = asyncio.get_running_loop()
+        self._worker_task = asyncio.create_task(self._process_loop())
+        self.wake.start(lambda _score: None)
+        self.audio.start(self._on_audio_chunk)
+        self.listening = True
+        self._set_state("listening", "Wake word active")
+
+    async def stop(self) -> None:
+        self.listening = False
+        try:
+            self.audio.stop()
+        except Exception:
+            pass
+        try:
+            self.wake.stop()
+        except Exception:
+            pass
+        self._accumulator = None
+        self._ring.clear()
+        self.tts.stop()
+        if self._worker_task is not None:
+            self._worker_task.cancel()
+            await asyncio.gather(self._worker_task, return_exceptions=True)
+            self._worker_task = None
+        self._set_state("idle", "Stopped")
+
+    def set_muted(self, muted: bool) -> None:
+        self.muted = bool(muted)
+        if self.muted:
+            self._accumulator = None
+            self._ring.clear()
+            self._set_state("muted", "Microphone muted")
+        elif self.listening:
+            self._set_state("listening", "Wake word active")
+
+    def trigger_push_to_talk(self) -> None:
+        """Triggered by UI Mic button or global Ctrl+Alt+Space hotkey."""
+        # Barge-in: stop speech immediately when user triggers PTT
+        self.tts.stop()
+        if not self.listening:
+            return
+        self.muted = False
+        if self._accumulator is None:
+            preroll = self._ring.snapshot()
+            self._accumulator = UtteranceAccumulator(vad=self.vad, preroll_pcm=preroll)
+            self._pending_origin = "voice"
+            self._pending_score = 1.0
+            if self.chime_enabled:
+                play_wake_chime()
+            self._set_state("capturing", "Listening for command...")
+
+    def _on_audio_chunk(self, pcm16: bytes) -> None:
+        """Runs on audio capture thread (or sync test injector); NEVER touches network before wake."""
+        if not self.listening or self.muted or not pcm16:
+            return
+
+        if self._accumulator is not None:
+            done = self._accumulator.feed(pcm16)
+            if done:
+                clip = self._accumulator.audio_bytes()
+                origin = self._pending_origin
+                score = self._pending_score
+                self._accumulator = None
+                self._ring.clear()
+                self._enqueue_clip(clip, origin, score)
+            return
+
+        # Keep local 1s pre-roll buffer ONLY — never transmitted unless wake triggers!
+        self._ring.append(pcm16)
+        score = self.wake.process_chunk(pcm16)
+        if score is not None:
+            # Barge-in: stop speaking as soon as wake triggers!
+            self.tts.stop()
+            if self.chime_enabled:
+                play_wake_chime()
+            preroll = self._ring.snapshot()
+            self._accumulator = UtteranceAccumulator(vad=self.vad, preroll_pcm=preroll)
+            self._pending_origin = "wake"
+            self._pending_score = float(score)
+            self._set_state("capturing", "Wake word heard — listening...")
+
+    def _enqueue_clip(self, clip: bytes, origin: str, score: float) -> None:
+        loop = self._loop
+        if loop is None:
+            self._queue.put_nowait((clip, origin, score))
+        else:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                self._queue.put_nowait((clip, origin, score))
+            else:
+                loop.call_soon_threadsafe(self._queue.put_nowait, (clip, origin, score))
+
+    def flush_capture(self) -> bool:
+        """Forces finalization of an active capture buffer (e.g. PTT button release)."""
+        if self._accumulator is None:
+            return False
+        clip = self._accumulator.audio_bytes()
+        origin = self._pending_origin
+        score = self._pending_score
+        self._accumulator = None
+        self._ring.clear()
+        self._enqueue_clip(clip, origin, score)
+        return True
+
+    async def process_pending_once(self) -> bool:
+        """Drains and processes one queued captured clip (deterministic test helper)."""
+        if self._queue.empty():
+            return False
+        clip, origin, score = await self._queue.get()
+        await self._handle_captured_clip(clip, origin, score)
+        return True
+
+    async def _process_loop(self) -> None:
+        try:
+            while True:
+                clip, origin, score = await self._queue.get()
+                try:
+                    await self._handle_captured_clip(clip, origin, score)
+                except Exception:
+                    log.exception("Voice clip handling failed")
+        except asyncio.CancelledError:
+            pass
+
+    async def _handle_captured_clip(self, clip: bytes, origin: str, score: float) -> None:
+        if origin == "wake" and self.on_wake_arbitrate is not None:
+            won = await self.on_wake_arbitrate(score, asyncio.get_running_loop().time(), self.wake_phrase)
+            if not won:
+                self._set_state("listening", "Ignored wake (another device won)")
+                return
+
+        self._set_state("thinking", "Transcribing...")
+        res: TranscriptionResult = await self.provider.transcribe(
+            audio_pcm16=clip,
+            sample_rate=SAMPLE_RATE,
+            language_hint=self.language_hint,
+        )
+        raw_text = (res.text or "").strip()
+        clean_text = strip_wake_prefix(raw_text, self.wake_phrase) if origin == "wake" else raw_text
+        if not clean_text:
+            self._set_state("listening", "Heard empty utterance")
+            return
+
+        if is_stop_phrase(clean_text):
+            self.tts.stop()
+            if self.on_local_stop is not None:
+                await self.on_local_stop()
+            self._set_state("listening", "Stopped active task")
+            return
+
+        if self.on_transcript is not None:
+            await self.on_transcript(clean_text, origin, res.language or "en")
+
+        if self.listening and not self.muted:
+            self._set_state("listening", "Wake word active")
+
+    def handle_say(self, text: str, *, speak: bool, lang: str = "auto") -> None:
+        """Speaks hub replies according to speak_replies setting."""
+        mode = (self.speak_replies or "voice_only").lower()
+        should_speak = mode == "always" or (mode == "voice_only" and speak)
+        if should_speak and text:
+            self.tts.speak(text, lang=lang)

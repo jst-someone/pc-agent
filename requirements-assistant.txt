@@ -1,0 +1,9 @@
+# Optional dependencies for Assistant Phase 2 (Voice) and Phase 3 (PC GUI UIA).
+# Base remote-control features continue working without these packages.
+sounddevice>=0.4.6
+openwakeword>=0.6.0
+webrtcvad-wheels>=2.0.10
+pyttsx3>=2.90
+keyring>=25.0.0
+uiautomation>=2.0.20
+comtypes>=1.4.0

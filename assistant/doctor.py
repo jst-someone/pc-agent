@@ -193,10 +193,12 @@ async def run_doctor(
 
     # Optional dependency checks (plain install instructions)
     opt_deps = [
-        ("keyring", "Windows Credential Manager API key storage", "pip install keyring"),
-        ("sounddevice", "PC microphone capture (Phase 2)", "pip install sounddevice"),
-        ("openwakeword", "On-device 'Hey Agent' wake phrase (Phase 2)", "pip install openwakeword"),
-        ("uiautomation", "Windows UI Automation element control (Phase 3)", "pip install uiautomation"),
+        ("keyring", "Windows Credential Manager API key storage", "pip install -r requirements-assistant.txt"),
+        ("sounddevice", "PC microphone capture (Phase 2)", "pip install -r requirements-assistant.txt"),
+        ("openwakeword", "On-device 'Hey Agent' wake phrase (Phase 2)", "pip install -r requirements-assistant.txt"),
+        ("webrtcvad", "Hardware VAD (Phase 2)", "pip install -r requirements-assistant.txt"),
+        ("pyttsx3", "Offline PC speech synthesis (Phase 2)", "pip install -r requirements-assistant.txt"),
+        ("uiautomation", "Windows UI Automation element control (Phase 3)", "pip install -r requirements-assistant.txt"),
     ]
     for mod_name, purpose, cmd in opt_deps:
         present = importlib.util.find_spec(mod_name) is not None
