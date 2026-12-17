@@ -1,6 +1,7 @@
 param(
     [switch]$SkipFirewall,
     [switch]$SkipStartup,
+    [switch]$SkipAssistant,
     [switch]$NoLaunch
 )
 
@@ -35,6 +36,17 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 Write-Host "[OK] Python dependencies installed." -ForegroundColor Green
+
+$AsstReqFile = Join-Path $AgentDir "requirements-assistant.txt"
+if (-not $SkipAssistant -and (Test-Path $AsstReqFile)) {
+    Write-Host "Installing optional AI Assistant dependencies from requirements-assistant.txt..."
+    & $PyCmd.Source -m pip install --upgrade -r $AsstReqFile
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[WARN] Optional assistant dependencies had an issue; base remote control still works." -ForegroundColor Yellow
+    } else {
+        Write-Host "[OK] Assistant dependencies installed." -ForegroundColor Green
+    }
+}
 
 # 3. Configure Windows Firewall (requires Admin; warn cleanly if unelevated)
 if (-not $SkipFirewall) {

@@ -52,6 +52,43 @@ class OpenWakeWordEngine(WakeEngine):
         self._model = None
         self._started = False
 
+    def _resolve_wakeword_models(self) -> list[str]:
+        from pathlib import Path
+        import openwakeword  # type: ignore
+
+        if self.model_paths:
+            return list(self.model_paths)
+
+        # Custom .onnx override placed by user takes priority (e.g. ~/.remote_pc_wake_models/hey_agent.onnx)
+        slug = self.wake_phrase.strip().lower().replace(" ", "_")
+        custom_dir = Path.home() / ".remote_pc_wake_models"
+        for cand in (custom_dir / f"{slug}.onnx", custom_dir / f"{self.wake_phrase.strip()}.onnx"):
+            if cand.exists():
+                return [str(cand)]
+
+        if Path(self.wake_phrase).exists():
+            return [self.wake_phrase]
+
+        available = getattr(openwakeword, "MODELS", {}) or {}
+        if slug in available:
+            target = slug
+        elif "hey_jarvis" in available:
+            log.info("No built-in openWakeWord model named %r; using 'hey_jarvis' ONNX wake model.", self.wake_phrase)
+            target = "hey_jarvis"
+        else:
+            target = next(iter(available.keys()), "hey_jarvis")
+
+        try:
+            from openwakeword import utils as oww_utils  # type: ignore
+
+            model_info = available.get(target, {})
+            mpath = Path(str(model_info.get("model_path", "")))
+            if not mpath.exists():
+                oww_utils.download_models([target])
+        except Exception as exc:
+            log.debug("openWakeWord model pre-check/download skipped (%s)", exc)
+        return [target]
+
     def start(self, on_wake: Callable[[float], None]) -> None:
         self._on_wake = on_wake
         try:
@@ -62,12 +99,8 @@ class OpenWakeWordEngine(WakeEngine):
                 "Install optional extras via `pip install -r requirements-assistant.txt`."
             ) from exc
 
-        kwargs = {"inference_framework": "onnx"}
-        if self.model_paths:
-            kwargs["wakeword_models"] = self.model_paths
-        else:
-            kwargs["wakeword_models"] = [self.wake_phrase]
-        self._model = Model(**kwargs)
+        models = self._resolve_wakeword_models()
+        self._model = Model(wakeword_models=models, inference_framework="onnx")
         self._started = True
 
     def stop(self) -> None:

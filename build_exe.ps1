@@ -27,6 +27,8 @@ python -m PyInstaller `
     --icon app_logo.ico `
     --add-data "app_logo.png;." `
     --add-data "app_logo.ico;." `
+    --add-data "protocol\assistant-protocol.v1.json;protocol" `
+    --collect-submodules assistant `
     --hidden-import adb_bridge `
     --hidden-import capture `
     --hidden-import crypto_utils `
