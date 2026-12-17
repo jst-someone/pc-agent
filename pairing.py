@@ -25,6 +25,7 @@ DEFAULT_PERMISSIONS = {
     "system_info": True,
     "audio": True,
     "terminal": False,
+    "ai_control": False,
 }
 
 DEFAULT_UI_PREFS = {
@@ -58,6 +59,7 @@ PERMISSION_PRESETS = {
         "system_info": True,
         "audio": False,
         "terminal": False,
+        "ai_control": False,
     },
     "standard": dict(DEFAULT_PERMISSIONS),
     "full": {k: True for k in DEFAULT_PERMISSIONS},
@@ -510,6 +512,22 @@ class PairingManager:
                 dev["permissions"] = perms
                 self._save()
                 return perms
+        return None
+
+    def get_device_drive_allowed(self, device_id: str | None) -> bool:
+        if not device_id:
+            return False
+        for dev in self.data.get("devices", []):
+            if isinstance(dev, dict) and dev.get("id") == device_id:
+                return bool(dev.get("ai_drive", False))
+        return False
+
+    def set_device_drive_allowed(self, device_id: str, allowed: bool) -> bool | None:
+        for dev in self.data.get("devices", []):
+            if isinstance(dev, dict) and dev.get("id") == device_id:
+                dev["ai_drive"] = bool(allowed)
+                self._save()
+                return bool(allowed)
         return None
 
     def list_devices(self) -> list[dict]:
