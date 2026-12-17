@@ -132,6 +132,8 @@ class WindowsPCNode(BaseNode):
                 self._last_obs_seq += 1
 
         secure_rects = [e.rect for e in elem_records if e.secure]
+        if hasattr(self.overlay, "set_excluded_rects"):
+            self.overlay.set_excluded_rects(secure_rects)
         frame_jpeg: bytes | None = None
         if want in ("frame", "both"):
             frame, _changed, err = await asyncio.to_thread(
@@ -252,8 +254,17 @@ class WindowsPCNode(BaseNode):
                     detail=f"Element #{snap.n} check failed ({err})",
                 )
 
-        # Dry-run: validate everything, highlight on overlay, post ZERO OS input
+        # Dry-run: validate everything, highlight on overlay (never over password fields), post ZERO OS input
         if mode == "dry-run":
+            if hasattr(self.overlay, "set_excluded_rects"):
+                self.overlay.set_excluded_rects([e.rect for e in self._last_elements.values() if e.secure])
+            if snap is not None and snap.secure:
+                return ActionResult(
+                    cmd_id=cmd_id,
+                    ok=True,
+                    observed_via="dry-run",
+                    detail="Dry-run: skipped overlay over password/secure field",
+                )
             if snap is not None and any(snap.rect):
                 l, t, r, b = snap.rect
                 self.overlay.highlight(l, t, max(8, r - l), max(8, b - t), label=f"Would {cmd.verb} #{snap.n}")
@@ -301,6 +312,8 @@ class WindowsPCNode(BaseNode):
         return ActionResult(cmd_id=cmd_id, ok=False, observed_via="noop", error="bad_command", detail=f"Unknown mode {mode}")
 
     async def _handle_guide(self, cmd_id: str, cmd: Any, expect_frame_seq: int | None) -> ActionResult:
+        if hasattr(self.overlay, "set_excluded_rects"):
+            self.overlay.set_excluded_rects([e.rect for e in self._last_elements.values() if e.secure])
         if cmd.verb == "clear":
             self.overlay.clear()
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="overlay", detail="Cleared overlay")
@@ -309,6 +322,8 @@ class WindowsPCNode(BaseNode):
                 snap = self._last_elements.get(cmd.element)
                 if snap is None:
                     return ActionResult(cmd_id=cmd_id, ok=False, observed_via="noop", error="stale_target", detail=f"Element #{cmd.element} missing")
+                if snap.secure:
+                    return ActionResult(cmd_id=cmd_id, ok=True, observed_via="overlay", detail="Skipped overlay over password field")
                 cx = (snap.rect[0] + snap.rect[2]) // 2
                 cy = (snap.rect[1] + snap.rect[3]) // 2
                 self.overlay.point(cx, cy, label=cmd.text or snap.name)
@@ -318,19 +333,19 @@ class WindowsPCNode(BaseNode):
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="overlay", detail="Drew pointer annotation")
         if cmd.verb == "circle":
             sx, sy = self._frame_to_screen_xy(cmd.coords[0], cmd.coords[1], expect_frame_seq)
-            self.overlay.circle(sx, sy, int(cmd.coords[2]))
+            self.overlay.circle(sx, sy, int(cmd.coords[2]), label=cmd.text)
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="overlay", detail="Drew circle annotation")
         if cmd.verb == "arrow":
             x1, y1 = self._frame_to_screen_xy(cmd.coords[0], cmd.coords[1], expect_frame_seq)
             x2, y2 = self._frame_to_screen_xy(cmd.coords[2], cmd.coords[3], expect_frame_seq)
-            self.overlay.arrow(x1, y1, x2, y2)
+            self.overlay.arrow(x1, y1, x2, y2, label=cmd.text)
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="overlay", detail="Drew arrow annotation")
         if cmd.verb == "highlight":
             x, y = self._frame_to_screen_xy(cmd.coords[0], cmd.coords[1], expect_frame_seq)
             frame = self.observer.ring.latest()
             w = int(round(cmd.coords[2] * (frame.scale_x if frame else 1.0)))
             h = int(round(cmd.coords[3] * (frame.scale_y if frame else 1.0)))
-            self.overlay.highlight(x, y, w, h)
+            self.overlay.highlight(x, y, w, h, label=cmd.text)
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="overlay", detail="Drew highlight box")
         return ActionResult(
             cmd_id=cmd_id,

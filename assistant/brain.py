@@ -614,6 +614,15 @@ class AssistantBrain:
         if mode == "guide":
             overlay = getattr(node, "overlay", None)
             if overlay is not None:
+                if hasattr(overlay, "set_excluded_rects") and last_elements:
+                    sec_rects = [
+                        m.get("rect")
+                        for m in last_elements.values()
+                        if isinstance(m, dict) and m.get("secure") and m.get("rect") is not None
+                    ]
+                    overlay.set_excluded_rects(sec_rects)
+                if elem_meta and elem_meta.get("secure"):
+                    return {"ok": True, "guide": True, "message": "Guide mode: skipped password/secure field"}, False, ""
                 if elem_meta and isinstance(elem_meta.get("rect"), dict):
                     r = elem_meta["rect"]
                     rx, ry, rw, rh = int(r.get("x", 0)), int(r.get("y", 0)), max(8, int(r.get("w", 24))), max(8, int(r.get("h", 24)))
