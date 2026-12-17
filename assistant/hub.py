@@ -1,20 +1,876 @@
-"""Assistant Hub skeleton (full task lifecycle implemented in Phase 1)."""
+"""Headless asyncio Assistant Hub coordinating sessions, master switch, confirmation routing, and tasks.
+
+Strictly free of Tkinter and Windows-only top-level imports.
+"""
 from __future__ import annotations
 
-from assistant.config import AssistantConfig, load_config
-from assistant.nodes import NodeRegistry
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+import time
+from typing import Any, Awaitable, Callable
+import uuid
+
+from assistant.audit import AuditLogger
+from assistant.brain import AssistantBrain, DailyBudgetTracker, TaskOutcome
+from assistant.config import AssistantConfig, load_api_key, load_config
+from assistant.gate import SafetyGate
+from assistant.instant import extract_target_override
+from assistant.nodes import BaseNode, NodeRegistry
+from assistant.protocol import (
+    ProtocolError,
+    ReplayGuard,
+    make_envelope,
+    validate_envelope,
+)
+from assistant.providers.base import AssistantProvider
+from assistant.tools import ToolRegistry, build_default_tool_registry
+
+ALL_MODES = ("dry-run", "background", "drive", "guide")
+MAX_TASKS_PER_MINUTE = 6
+
+
+@dataclass
+class ClientSession:
+    session_id: str
+    client: str  # "pc_ui" | "phone_app" | "voice"
+    device_id: str
+    platform: str
+    capabilities: tuple[str, ...]
+    mode: str
+    scope: str
+    scope_app: str | None = None
+    is_remote: bool = False
+    send_fn: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+
+    @property
+    def has_ui(self) -> bool:
+        return self.client in ("pc_ui", "phone_app") and self.send_fn is not None
+
+
+@dataclass
+class _PendingConfirm:
+    confirm_id: str
+    task_id: str
+    initiating_device_id: str
+    summary: str
+    risk: str
+    countdown_s: int
+    node_id: str
+    future: asyncio.Future[bool]
+
+
+@dataclass
+class TaskRecord:
+    task_id: str
+    session_id: str
+    device_id: str
+    target: str
+    mode: str
+    title: str
+    state: str = "planning"
+    steps: list[str] = field(default_factory=list)
+    summary: str = ""
+    asyncio_task: asyncio.Task[Any] | None = None
 
 
 class AssistantHub:
-    """Headless asyncio hub coordinating sessions, brain, safety gate, and nodes."""
+    """Headless asyncio hub coordinating sessions, brain, safety gate, and node registry."""
 
-    def __init__(self, config: AssistantConfig | None = None, nodes: NodeRegistry | None = None) -> None:
+    def __init__(
+        self,
+        config: AssistantConfig | None = None,
+        *,
+        nodes: NodeRegistry | None = None,
+        provider: AssistantProvider | None = None,
+        tools: ToolRegistry | None = None,
+        gate: SafetyGate | None = None,
+        audit: AuditLogger | None = None,
+        pairing: Any = None,
+        tool_env: Any = None,
+        phone_link: Any = None,
+        android_dispatcher: Any = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         self.config = config or load_config()
         self.nodes = nodes or NodeRegistry(aliases=self.config.devices)
+        self.tools = tools or build_default_tool_registry()
+        self.pairing = pairing
+        self.tool_env = tool_env
+        self.phone_link = phone_link
+        self.android_dispatcher = android_dispatcher
+        self._clock = clock or time.time
+
+        api_key = load_api_key(self.config)
+        self.audit = audit or AuditLogger(
+            activity_recorder=getattr(tool_env, "activity", None),
+            redact_otp_codes=self.config.privacy.redact_otp,
+            api_key=api_key,
+        )
+        self.gate = gate or SafetyGate(use_decider=bool(self.config.gemini.decider_model))
+        if provider is None:
+            from assistant.providers.gemini import GeminiProvider
+
+            provider = GeminiProvider(self.config)
+        self.provider: AssistantProvider = provider
+        self.budget = DailyBudgetTracker(self.config.gemini.daily_request_budget)
+        self.brain = AssistantBrain(
+            config=self.config,
+            provider=self.provider,
+            tools=self.tools,
+            gate=self.gate,
+            audit=self.audit,
+            budget=self.budget,
+        )
+
         self.running = False
+        self.replay_guard = ReplayGuard(clock=self._clock)
+
+        self._master_enabled: bool = bool(self.config.assistant.enabled)
+        self._switch_expires_epoch: float | None = None
+        self._switch_timer: asyncio.Task[None] | None = None
+
+        self._sessions: dict[str, ClientSession] = {}
+        self._device_session_ids: dict[str, set[str]] = {}
+        self._task_rate: dict[str, deque[float]] = {}
+        self._tasks: dict[str, TaskRecord] = {}
+        self._pending_confirms: dict[str, _PendingConfirm] = {}
+        self._state_listeners: list[Callable[[str, dict[str, Any]], Any]] = []
+
+    def add_state_listener(self, cb: Callable[[str, dict[str, Any]], Any]) -> None:
+        if cb not in self._state_listeners:
+            self._state_listeners.append(cb)
+
+    def remove_state_listener(self, cb: Callable[[str, dict[str, Any]], Any]) -> None:
+        self._state_listeners = [x for x in self._state_listeners if x is not cb]
+
+    def _notify_ui_listeners(self, kind: str, payload: dict[str, Any]) -> None:
+        for cb in list(self._state_listeners):
+            try:
+                cb(kind, payload)
+            except Exception:
+                pass
 
     async def start(self) -> None:
         self.running = True
+        self.audit.log("hub_start", summary="Assistant hub started")
 
     async def stop(self) -> None:
         self.running = False
+        if self._switch_timer is not None:
+            self._switch_timer.cancel()
+            self._switch_timer = None
+        await self.stop_all(reason="hub_shutdown")
+        self.audit.log("hub_stop", summary="Assistant hub stopped")
+
+    # ---- Master switch ----
+
+    def is_master_enabled(self) -> bool:
+        if self._master_enabled and self._switch_expires_epoch is not None:
+            if float(self._clock()) >= self._switch_expires_epoch:
+                self._master_enabled = False
+                self._switch_expires_epoch = None
+        return self._master_enabled
+
+    def master_switch_state(self) -> dict[str, Any]:
+        enabled = self.is_master_enabled()
+        rem: int | None = None
+        if enabled and self._switch_expires_epoch is not None:
+            rem = max(0, int(round(self._switch_expires_epoch - float(self._clock()))))
+        return {
+            "enabled": enabled,
+            "expires_at": self._switch_expires_epoch if enabled else None,
+            "remaining_s": rem,
+        }
+
+    def set_master_switch(self, enabled: bool, duration_minutes: int | None = None) -> dict[str, Any]:
+        if self._switch_timer is not None:
+            self._switch_timer.cancel()
+            self._switch_timer = None
+
+        self._master_enabled = bool(enabled)
+        if not self._master_enabled:
+            self._switch_expires_epoch = None
+            # Deny pending confirmations when switch turns off
+            for pc in list(self._pending_confirms.values()):
+                if not pc.future.done():
+                    pc.future.set_result(False)
+            for rec in list(self._tasks.values()):
+                if rec.asyncio_task and not rec.asyncio_task.done():
+                    rec.asyncio_task.cancel()
+        else:
+            if duration_minutes and int(duration_minutes) > 0:
+                secs = int(duration_minutes) * 60
+                self._switch_expires_epoch = float(self._clock()) + secs
+                try:
+                    loop = asyncio.get_running_loop()
+                    self._switch_timer = loop.create_task(self._expire_master_switch(secs))
+                except RuntimeError:
+                    self._switch_timer = None
+            else:
+                self._switch_expires_epoch = None
+
+        st = self.master_switch_state()
+        self.audit.log(
+            "master_switch",
+            decision="allow",
+            summary=f"AI Control {'enabled' if st['enabled'] else 'disabled'}"
+            + (f" ({duration_minutes}m)" if st["enabled"] and duration_minutes else ""),
+        )
+        self._notify_ui_listeners("master_switch", st)
+        return st
+
+    async def _expire_master_switch(self, delay_s: float) -> None:
+        try:
+            await asyncio.sleep(delay_s)
+            self.set_master_switch(False)
+        except asyncio.CancelledError:
+            pass
+
+    # ---- Permissions & Device Registry ----
+
+    def register_node(self, node: BaseNode, *, aliases: tuple[str, ...] = ()) -> None:
+        self.nodes.register(node)
+        for alias in aliases:
+            if alias:
+                self.nodes.set_alias(alias, node.device_id)
+
+    def unregister_node(self, device_id: str) -> None:
+        self.nodes.unregister(device_id)
+
+    def _get_permissions(self, device_id: str, *, is_remote: bool) -> dict[str, bool]:
+        if not is_remote:
+            # Local PC session has owner permissions, still honoring allow_terminal_setting
+            return {
+                "view_screen": True,
+                "input": True,
+                "files": True,
+                "clipboard": True,
+                "power": True,
+                "system_info": True,
+                "audio": True,
+                "terminal": bool(self.config.assistant.allow_terminal_tool),
+                "ai_control": True,
+            }
+        if self.pairing is not None:
+            return dict(self.pairing.get_device_permissions(device_id))
+        return {
+            "view_screen": True,
+            "input": True,
+            "files": True,
+            "clipboard": True,
+            "power": True,
+            "system_info": True,
+            "audio": True,
+            "terminal": False,
+            "ai_control": False,
+        }
+
+    def _is_drive_allowed(self, device_id: str, *, is_remote: bool) -> bool:
+        if self.pairing is not None and hasattr(self.pairing, "get_device_drive_allowed"):
+            return bool(self.pairing.get_device_drive_allowed(device_id))
+        return not is_remote and self.config.assistant.default_mode == "drive"
+
+    def resolve_target_node(self, requested_target: str, text: str, origin_device_id: str) -> BaseNode | None:
+        """Resolves target node (explicit phrase override -> target field -> domain clue -> default)."""
+        alias_override, _ = extract_target_override(text)
+        if alias_override:
+            found = self.nodes.resolve(alias_override, default_device_id=origin_device_id)
+            if found is not None:
+                return found
+
+        low = (text or "").lower()
+        pc_node = self._first_node_of_platform("windows")
+        phone_node = self._first_node_of_platform("android")
+
+        # Strong natural-language cross-device cues (Scenarios 4, 5, 6, 9, 10, 16)
+        if phone_node is not None and (
+            any(k in low for k in ("find my phone", "ring my phone", "latest sms", "read my sms", "latest photo", "photos on my phone"))
+            or ("send" in low and "photo" in low and "laptop" in low)
+        ):
+            return phone_node
+
+        if pc_node is not None and any(
+            k in low for k in ("my laptop", "my pc", "on my pc", "on my laptop", "downloads folder", "ram", "battery")
+        ):
+            if "phone" not in low or "laptop" in low or "my pc" in low:
+                return pc_node
+
+        if requested_target:
+            found = self.nodes.resolve(requested_target, default_device_id=origin_device_id)
+            if found is not None:
+                return found
+            low_req = requested_target.lower()
+            if low_req in ("pc", "laptop", "computer", "windows") and pc_node is not None:
+                return pc_node
+            if low_req in ("phone", "mobile", "android") and phone_node is not None:
+                return phone_node
+
+        return self.nodes.resolve(None, default_device_id=origin_device_id) or pc_node or phone_node
+
+    def _first_node_of_platform(self, platform: str) -> BaseNode | None:
+        for node in self.nodes.list_nodes():
+            if node.platform == platform:
+                return node
+        return None
+
+    # ---- Sessions ----
+
+    async def create_session(
+        self,
+        *,
+        client: str,
+        device_id: str,
+        platform: str,
+        capabilities: list[str] | tuple[str, ...] = (),
+        mode: str = "",
+        scope: str = "",
+        scope_app: str | None = None,
+        is_remote: bool = False,
+        send_fn: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> tuple[ClientSession, dict[str, Any]]:
+        chosen_mode = mode or self.config.assistant.default_mode
+        if chosen_mode not in ALL_MODES:
+            chosen_mode = "dry-run"
+        if chosen_mode == "drive" and not self._is_drive_allowed(device_id, is_remote=is_remote):
+            chosen_mode = "background" if not is_remote else "dry-run"
+
+        chosen_scope = scope or self.config.privacy.scope
+        if chosen_scope not in ("private", "full"):
+            chosen_scope = "private"
+
+        sid = f"s-{uuid.uuid4().hex[:12]}"
+        sess = ClientSession(
+            session_id=sid,
+            client=client,
+            device_id=device_id,
+            platform=platform,
+            capabilities=tuple(capabilities),
+            mode=chosen_mode,
+            scope=chosen_scope,
+            scope_app=scope_app,
+            is_remote=is_remote,
+            send_fn=send_fn,
+        )
+        self._sessions[sid] = sess
+        self._device_session_ids.setdefault(device_id, set()).add(sid)
+
+        env = make_envelope(
+            "ai.session.created",
+            f"sc-{uuid.uuid4().hex[:10]}",
+            {
+                "session": sid,
+                "nodes": [n.to_session_summary() for n in self.nodes.list_nodes()],
+                "modes": list(ALL_MODES),
+                "master_switch": self.master_switch_state(),
+            },
+            session=sid,
+            ts=float(self._clock()),
+        )
+        if send_fn is not None:
+            await self._safe_send(sess, env)
+        return sess, env
+
+    def disconnect_device(self, device_id: str) -> None:
+        """Closes device sessions and immediately denies any waiting confirmations owned by it."""
+        sids = list(self._device_session_ids.pop(device_id, ()))
+        for sid in sids:
+            self._sessions.pop(sid, None)
+        for pc in list(self._pending_confirms.values()):
+            if pc.initiating_device_id == device_id and not pc.future.done():
+                pc.future.set_result(False)
+
+    async def _safe_send(self, sess: ClientSession, env: dict[str, Any]) -> bool:
+        if sess.send_fn is None:
+            return False
+        try:
+            await sess.send_fn(env)
+            return True
+        except Exception:
+            return False
+
+    async def _send_error(self, sess: ClientSession, code: str, message: str) -> dict[str, Any]:
+        env = make_envelope(
+            "ai.error",
+            f"err-{uuid.uuid4().hex[:10]}",
+            {"code": code, "message": message},
+            session=sess.session_id,
+            ts=float(self._clock()),
+        )
+        await self._safe_send(sess, env)
+        self._notify_ui_listeners("error", env["data"])
+        return env
+
+    # ---- Confirmations ----
+
+    def answer_confirmation(self, confirm_id: str, approve: bool) -> bool:
+        pc = self._pending_confirms.get(confirm_id)
+        if pc is None or pc.future.done():
+            return False
+        pc.future.set_result(bool(approve))
+        return True
+
+    async def _request_confirmation(
+        self,
+        origin_sess: ClientSession,
+        task_id: str,
+        summary: str,
+        risk: str,
+        node_id: str,
+    ) -> bool:
+        if not origin_sess.has_ui:
+            self.audit.log(
+                "confirm_denied_no_ui",
+                task_id=task_id,
+                device_id=origin_sess.device_id,
+                target=node_id,
+                decision="deny",
+                risk=risk,
+                summary=f"Client '{origin_sess.client}' has no UI; denied: {summary}",
+            )
+            return False
+
+        cid = f"cfm-{uuid.uuid4().hex[:10]}"
+        countdown_s = max(5, min(300, int(self.config.assistant.confirm_countdown_s)))
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bool] = loop.create_future()
+        self._pending_confirms[cid] = _PendingConfirm(
+            confirm_id=cid,
+            task_id=task_id,
+            initiating_device_id=origin_sess.device_id,
+            summary=summary,
+            risk=risk,
+            countdown_s=countdown_s,
+            node_id=node_id,
+            future=fut,
+        )
+
+        req_env = make_envelope(
+            "ai.confirm.request",
+            f"cr-{uuid.uuid4().hex[:10]}",
+            {
+                "confirm_id": cid,
+                "task_id": task_id,
+                "summary": summary,
+                "risk": risk if risk in ("R0", "R1", "R2", "R3") else "R2",
+                "countdown_s": countdown_s,
+                "node": node_id,
+            },
+            session=origin_sess.session_id,
+            ts=float(self._clock()),
+        )
+        self.audit.log(
+            "confirm_request",
+            task_id=task_id,
+            device_id=origin_sess.device_id,
+            target=node_id,
+            decision="confirm",
+            risk=risk,
+            summary=summary,
+        )
+
+        # Route to initiating device; if unreachable/send fails -> immediately deny
+        delivered = await self._safe_send(origin_sess, req_env)
+        if not delivered:
+            self._pending_confirms.pop(cid, None)
+            if not fut.done():
+                fut.set_result(False)
+            return False
+
+        # Also notify attended local PC UI sessions so PC user can see/respond
+        for s in list(self._sessions.values()):
+            if s.client == "pc_ui" and s.session_id != origin_sess.session_id and s.send_fn is not None:
+                await self._safe_send(s, req_env)
+        self._notify_ui_listeners("confirm_request", req_env["data"])
+
+        try:
+            return bool(await asyncio.wait_for(fut, timeout=float(countdown_s)))
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            return False
+        finally:
+            self._pending_confirms.pop(cid, None)
+            self._notify_ui_listeners("confirm_closed", {"confirm_id": cid})
+
+    # ---- Message handling ----
+
+    async def handle_envelope(
+        self,
+        envelope: dict[str, Any],
+        *,
+        session: ClientSession | None = None,
+        is_remote: bool = False,
+        send_fn: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        device_id: str = "local_pc",
+    ) -> dict[str, Any] | None:
+        try:
+            validate_envelope(envelope, replay_guard=self.replay_guard, is_remote=is_remote)
+        except ProtocolError as exc:
+            if session is not None:
+                return await self._send_error(session, exc.code, exc.message)
+            return make_envelope(
+                "ai.error",
+                f"err-{uuid.uuid4().hex[:10]}",
+                {"code": exc.code, "message": exc.message},
+                session=str(envelope.get("session") or ""),
+                ts=float(self._clock()),
+            )
+
+        msg_type = envelope["type"]
+        sid = envelope.get("session") or (session.session_id if session else "")
+        data = envelope.get("data") or {}
+
+        if msg_type == "ai.session.create":
+            _, created = await self.create_session(
+                client=data["client"],
+                device_id=device_id if is_remote else data["device_id"],
+                platform=data["platform"],
+                capabilities=data.get("capabilities", ()),
+                mode=data.get("mode", ""),
+                scope=data.get("scope", ""),
+                scope_app=data.get("scope_app"),
+                is_remote=is_remote,
+                send_fn=send_fn,
+            )
+            return created
+
+        active_sess = self._sessions.get(sid) or session
+        if active_sess is None:
+            # Auto-create ephemeral session if client didn't call ai.session.create first
+            active_sess, _ = await self.create_session(
+                client="phone_app" if is_remote else "pc_ui",
+                device_id=device_id,
+                platform="android" if is_remote else "windows",
+                is_remote=is_remote,
+                send_fn=send_fn,
+            )
+        elif send_fn is not None and active_sess.send_fn is None:
+            active_sess.send_fn = send_fn
+
+        if msg_type == "ai.confirm.reply":
+            self.answer_confirmation(str(data["confirm_id"]), bool(data["approve"]))
+            return None
+
+        if msg_type == "ai.stop":
+            await self.stop_all(reason=str(data.get("reason") or "client_stop"), scope=str(data.get("scope") or "all"))
+            return None
+
+        if msg_type == "ai.mode.set":
+            req_mode = str(data["mode"])
+            if req_mode == "drive" and not self._is_drive_allowed(active_sess.device_id, is_remote=active_sess.is_remote):
+                return await self._send_error(
+                    active_sess,
+                    "drive_not_enabled",
+                    "Drive mode requires explicit per-device opt-in on the PC.",
+                )
+            active_sess.mode = req_mode
+            self._notify_ui_listeners("mode", {"session": active_sess.session_id, "mode": req_mode})
+            return None
+
+        if msg_type == "ai.settings.get":
+            key = str(data.get("key") or "all")
+            val = self._read_whitelisted_setting(key)
+            resp = make_envelope(
+                "ai.settings.get",
+                f"sg-{uuid.uuid4().hex[:10]}",
+                {"key": key, "value": val},
+                session=active_sess.session_id,
+                ts=float(self._clock()),
+            )
+            await self._safe_send(active_sess, resp)
+            return resp
+
+        if msg_type == "ai.task.start":
+            return await self._handle_task_start(active_sess, data)
+
+        return None
+
+    def _read_whitelisted_setting(self, key: str) -> Any:
+        mapping = {
+            "enabled": self.is_master_enabled(),
+            "master_switch": self.master_switch_state(),
+            "language": self.config.assistant.language,
+            "wake_phrase": self.config.assistant.wake_phrase,
+            "wake_sensitivity": self.config.assistant.wake_sensitivity,
+            "speak_replies": self.config.assistant.speak_replies,
+            "default_mode": self.config.assistant.default_mode,
+            "scope": self.config.privacy.scope,
+            "daily_request_budget": self.config.gemini.daily_request_budget,
+        }
+        if key == "all":
+            return mapping
+        return mapping.get(key)
+
+    async def _handle_task_start(
+        self,
+        sess: ClientSession,
+        data: dict[str, Any],
+        *,
+        tools_only: bool = False,
+        await_completion: bool = False,
+    ) -> dict[str, Any]:
+        text = str(data.get("text") or "").strip()
+        origin = str(data.get("origin") or "text")
+        req_target = str(data.get("target") or "")
+        req_mode = str(data.get("mode") or sess.mode or self.config.assistant.default_mode)
+        lang = str(data.get("lang") or self.config.assistant.language or "auto")
+
+        perms = self._get_permissions(sess.device_id, is_remote=sess.is_remote)
+        if sess.is_remote and not perms.get("ai_control", False):
+            self.audit.log(
+                "task_rejected",
+                device_id=sess.device_id,
+                decision="deny",
+                risk="R2",
+                summary="Rejected ai.task.start: device missing ai_control permission",
+            )
+            return await self._send_error(
+                sess,
+                "permission_denied",
+                "AI Control permission is disabled for this phone. Enable it on the PC Devices page.",
+            )
+
+        if req_mode == "drive" and not self._is_drive_allowed(sess.device_id, is_remote=sess.is_remote):
+            return await self._send_error(
+                sess,
+                "drive_not_enabled",
+                "Drive mode is disabled until explicitly opted in on the PC.",
+            )
+
+        # Rate limit: max 6 tasks per minute per device (Section 9.7)
+        now = float(self._clock())
+        bucket = self._task_rate.setdefault(sess.device_id, deque())
+        while bucket and (now - bucket[0]) > 60.0:
+            bucket.popleft()
+        if len(bucket) >= MAX_TASKS_PER_MINUTE:
+            return await self._send_error(
+                sess,
+                "rate_limited",
+                f"Rate limit reached: max {MAX_TASKS_PER_MINUTE} tasks per minute per device.",
+            )
+        bucket.append(now)
+
+        target_node = self.resolve_target_node(req_target, text, sess.device_id)
+        if target_node is None:
+            return await self._send_error(sess, "no_target_node", "Target device is not connected.")
+
+        # Section 9.2 + Scenario 21: tasks touching PC require master switch ON
+        if (sess.is_remote or target_node.platform == "windows") and not self.is_master_enabled():
+            self.audit.log(
+                "task_rejected",
+                device_id=sess.device_id,
+                target=target_node.device_id,
+                decision="deny",
+                risk="R1",
+                summary="Rejected task because PC assistant master switch is OFF",
+            )
+            return await self._send_error(
+                sess,
+                "assistant_disabled",
+                "PC assistant is turned off. Enable AI Control on the PC first.",
+            )
+
+        # Stop phrases immediately cancel running tasks (Scenario 14)
+        from assistant.instant import is_stop_phrase
+
+        if is_stop_phrase(text):
+            await self.stop_all(reason="voice_stop_phrase")
+            tid = f"task-{uuid.uuid4().hex[:10]}"
+            stopped_env = make_envelope(
+                "ai.task.updated",
+                f"tu-{uuid.uuid4().hex[:10]}",
+                {
+                    "task_id": tid,
+                    "state": "stopped",
+                    "title": text[:120],
+                    "steps": ["Stopped active tasks"],
+                    "summary": "Stopped.",
+                },
+                session=sess.session_id,
+                ts=now,
+            )
+            await self._safe_send(sess, stopped_env)
+            self._notify_ui_listeners("task_updated", stopped_env["data"])
+            return stopped_env
+
+        tid = f"task-{uuid.uuid4().hex[:10]}"
+        rec = TaskRecord(
+            task_id=tid,
+            session_id=sess.session_id,
+            device_id=sess.device_id,
+            target=target_node.device_id,
+            mode=req_mode,
+            title=text[:120],
+        )
+        self._tasks[tid] = rec
+        self.audit.log(
+            "task_start",
+            task_id=tid,
+            device_id=sess.device_id,
+            target=target_node.device_id,
+            decision="allow",
+            summary=f"[{origin}->{target_node.device_id}/{req_mode}] {text[:160]}",
+        )
+
+        async def _on_update(state: str, steps: list[str], summary: str) -> None:
+            rec.state = state
+            rec.steps = list(steps)
+            rec.summary = summary
+            env = make_envelope(
+                "ai.task.updated",
+                f"tu-{uuid.uuid4().hex[:10]}",
+                {
+                    "task_id": tid,
+                    "state": state,
+                    "title": rec.title,
+                    "steps": [s[:500] for s in steps[:40]],
+                    "summary": summary[:3900],
+                },
+                session=sess.session_id,
+                ts=float(self._clock()),
+            )
+            await self._safe_send(sess, env)
+            self._notify_ui_listeners("task_updated", env["data"])
+
+        async def _on_say(say_txt: str) -> None:
+            speak_pref = self.config.assistant.speak_replies
+            speak = False
+            if speak_pref == "always":
+                speak = True
+            elif speak_pref == "voice_only":
+                speak = origin in ("voice", "wake")
+            env = make_envelope(
+                "ai.say",
+                f"sy-{uuid.uuid4().hex[:10]}",
+                {"text": say_txt[:3900], "speak": speak, "lang": lang or "auto"},
+                session=sess.session_id,
+                ts=float(self._clock()),
+            )
+            await self._safe_send(sess, env)
+            self._notify_ui_listeners("say", env["data"])
+
+        async def _runner() -> TaskOutcome:
+            try:
+                outcome = await self.brain.run_task(
+                    task_id=tid,
+                    text=text,
+                    origin=origin,
+                    lang=lang,
+                    mode=req_mode,
+                    scope=sess.scope,
+                    target_node=target_node,
+                    initiating_device_id=sess.device_id,
+                    device_permissions=perms,
+                    allow_terminal_setting=bool(self.config.assistant.allow_terminal_tool and perms.get("terminal", False)),
+                    tool_env=self.tool_env,
+                    phone_link=self.phone_link,
+                    android_dispatcher=self.android_dispatcher,
+                    tools_only=tools_only,
+                    on_update=_on_update,
+                    on_say=_on_say,
+                    request_confirm=lambda s, r, nid: self._request_confirmation(sess, tid, s, r, nid),
+                )
+                self.audit.log(
+                    f"task_{outcome.state}",
+                    task_id=tid,
+                    device_id=sess.device_id,
+                    target=target_node.device_id,
+                    decision="allow" if outcome.state == "done" else "deny",
+                    summary=outcome.summary[:240],
+                    detail={"error_code": outcome.error_code, "tier": outcome.tier_used},
+                )
+                return outcome
+            except Exception as exc:
+                self.audit.log(
+                    "task_error",
+                    task_id=tid,
+                    device_id=sess.device_id,
+                    target=target_node.device_id,
+                    decision="error",
+                    summary=str(exc)[:240],
+                )
+                await _on_update("error", rec.steps + [str(exc)], str(exc))
+                return TaskOutcome(task_id=tid, state="error", summary=str(exc), steps=rec.steps)
+
+        if await_completion:
+            outcome = await _runner()
+            return make_envelope(
+                "ai.task.updated",
+                f"tu-{uuid.uuid4().hex[:10]}",
+                {
+                    "task_id": tid,
+                    "state": outcome.state,
+                    "title": rec.title,
+                    "steps": outcome.steps,
+                    "summary": outcome.summary,
+                },
+                session=sess.session_id,
+                ts=float(self._clock()),
+            )
+
+        task_handle = asyncio.create_task(_runner())
+        rec.asyncio_task = task_handle
+        initial = make_envelope(
+            "ai.task.updated",
+            f"tu-{uuid.uuid4().hex[:10]}",
+            {
+                "task_id": tid,
+                "state": "planning",
+                "title": rec.title,
+                "steps": [],
+                "summary": "",
+            },
+            session=sess.session_id,
+            ts=now,
+        )
+        await self._safe_send(sess, initial)
+        self._notify_ui_listeners("task_updated", initial["data"])
+        return initial
+
+    async def start_task_and_wait(
+        self,
+        session: ClientSession,
+        *,
+        text: str,
+        origin: str = "text",
+        target: str = "",
+        mode: str = "",
+        lang: str = "auto",
+        tools_only: bool = False,
+    ) -> dict[str, Any]:
+        """Helper for tests and legacy `assistant_query` synchronous calls."""
+        return await self._handle_task_start(
+            session,
+            {
+                "text": text,
+                "origin": origin,
+                "target": target or session.device_id,
+                "mode": mode or session.mode,
+                "lang": lang,
+            },
+            tools_only=tools_only,
+            await_completion=True,
+        )
+
+    async def wait_for_task(self, task_id: str, timeout: float = 10.0) -> TaskOutcome | None:
+        rec = self._tasks.get(task_id)
+        if rec is None or rec.asyncio_task is None:
+            return None
+        return await asyncio.wait_for(rec.asyncio_task, timeout=timeout)
+
+    async def stop_all(self, *, reason: str = "user_stop", scope: str = "all") -> dict[str, list[str]]:
+        released_by_node: dict[str, list[str]] = {}
+        for pc in list(self._pending_confirms.values()):
+            if not pc.future.done():
+                pc.future.set_result(False)
+        for rec in list(self._tasks.values()):
+            if rec.asyncio_task is not None and not rec.asyncio_task.done():
+                rec.asyncio_task.cancel()
+        for node in self.nodes.list_nodes():
+            try:
+                rel = await node.stop(scope="escape")
+                released_by_node[node.device_id] = list(rel)
+            except Exception:
+                pass
+        self.audit.log("ai_stop", decision="allow", summary=f"Stopped tasks ({scope}): {reason}")
+        self._notify_ui_listeners("stopped", {"reason": reason, "released": released_by_node})
+        return released_by_node
