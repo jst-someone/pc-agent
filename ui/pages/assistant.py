@@ -108,6 +108,16 @@ class AssistantPage:
 
         v_right = tk.Frame(voice_card, bg=p.SURFACE)
         v_right.pack(side="right")
+        self.train_wake_btn = SecondaryButton(
+            v_right,
+            "Train Wake",
+            self._open_train_wake,
+            padx=10,
+            pady=5,
+            size=8,
+            tooltip="Set up 'Hey Onyx' voiceprint (3 quick samples, iPhone-style)",
+        )
+        self.train_wake_btn.pack(side="left", padx=(0, 6))
         self.wake_btn = SecondaryButton(v_right, "Wake: Off", self._toggle_voice, padx=11, pady=5, size=8)
         self.wake_btn.pack(side="left", padx=(0, 6))
         self.mute_btn = SecondaryButton(v_right, "Mute", self._toggle_mute, padx=11, pady=5, size=8)
@@ -417,6 +427,79 @@ class AssistantPage:
             self.ctrl.stop_assistant()
         self.on_toast("Stop signal sent to assistant", "warn")
         self._safe_after_refresh(120)
+
+    def _open_train_wake(self) -> None:
+        if not hasattr(self.ctrl, "train_wake_sample"):
+            self.on_toast("Voice training unavailable in preview mode", "warn")
+            return
+        p = theme_mgr.palette
+        dlg = tk.Toplevel(self.parent)
+        dlg.title("Set Up 'Hey Onyx'")
+        dlg.configure(bg=p.SURFACE)
+        dlg.geometry("420x230")
+        dlg.resizable(False, False)
+        dlg.transient(self.parent.winfo_toplevel())
+
+        tk.Label(
+            dlg,
+            text="Train Your Voice ('Hey Onyx' / 'Onyx')",
+            bg=p.SURFACE,
+            fg=p.FG,
+            font=theme_mgr.font(12, bold=True),
+        ).pack(anchor="w", padx=18, pady=(16, 4))
+        existing = int(self.ctrl.get_wake_training_count()) if hasattr(self.ctrl, "get_wake_training_count") else 0
+        info_lbl = tk.Label(
+            dlg,
+            text=(
+                f"Just like iPhone 'Set Up Hey Siri', say \"Hey Onyx\" 3 times so wake "
+                f"detection recognizes your voice offline.\nCurrent trained samples: {existing}"
+            ),
+            bg=p.SURFACE,
+            fg=p.MUTED,
+            font=theme_mgr.font(9),
+            justify="left",
+            wraplength=380,
+        )
+        info_lbl.pack(anchor="w", padx=18, pady=(0, 12))
+        prog_lbl = tk.Label(dlg, text="Click Start, then speak clearly after each prompt.", bg=p.SURFACE, fg=p.ACCENT, font=theme_mgr.font(10, bold=True))
+        prog_lbl.pack(anchor="w", padx=18, pady=(0, 14))
+
+        bar = tk.Frame(dlg, bg=p.SURFACE)
+        bar.pack(fill="x", padx=18)
+
+        def _reset() -> None:
+            if hasattr(self.ctrl, "clear_wake_training"):
+                self.ctrl.clear_wake_training()
+            prog_lbl.configure(text="Cleared saved voiceprints (0/3).", fg=p.MUTED)
+
+        def _start() -> None:
+            start_btn.configure(state="disabled")
+
+            def _worker() -> None:
+                done_cnt = 0
+                for step_i in range(1, 4):
+                    if not dlg.winfo_exists():
+                        return
+                    dlg.after(0, lambda i=step_i: prog_lbl.configure(text=f"Listening ({i}/3)... Say \"Hey Onyx\"", fg=p.GOOD))
+                    res = self.ctrl.train_wake_sample(1.4)
+                    if res.get("ok"):
+                        done_cnt = int(res.get("count", step_i))
+                    else:
+                        msg = str(res.get("error") or "No clear speech detected — try again.")
+                        dlg.after(0, lambda m=msg: (prog_lbl.configure(text=m, fg=p.WARN), start_btn.configure(state="normal")))
+                        return
+                dlg.after(0, lambda c=done_cnt: (
+                    prog_lbl.configure(text=f"All set! {c} voice samples enrolled locally.", fg=p.GOOD),
+                    start_btn.configure(state="normal", text="Re-train"),
+                    self.on_toast("Hey Onyx voice training complete!", "good"),
+                ))
+
+            threading.Thread(target=_worker, daemon=True, name="train-wake").start()
+
+        start_btn = PrimaryButton(bar, "Start (3×)", _start, padx=14, pady=6, size=9)
+        start_btn.pack(side="left", padx=(0, 8))
+        SecondaryButton(bar, "Reset", _reset, padx=12, pady=6, size=9).pack(side="left")
+        SecondaryButton(bar, "Done", dlg.destroy, padx=12, pady=6, size=9).pack(side="right")
 
     def _toggle_voice(self) -> None:
         if not hasattr(self.ctrl, "set_voice_listening"):

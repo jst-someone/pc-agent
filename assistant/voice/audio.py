@@ -90,17 +90,51 @@ class SoundDeviceSource(AudioSource):
                 "Microphone capture requires `sounddevice`. Run `pip install -r requirements-assistant.txt`."
             ) from exc
 
-        def _callback(indata, _frames, _time_info, _status) -> None:
-            on_chunk(bytes(indata))
+        import numpy as np
 
-        self._stream = sd.RawInputStream(
-            samplerate=self.sample_rate,
-            channels=CHANNELS,
-            dtype="int16",
-            blocksize=self.chunk_samples,
-            callback=_callback,
-        )
-        self._stream.start()
+        try:
+            dev = sd.query_devices(kind="input")
+            native_rate = int(round(float((dev or {}).get("default_samplerate") or self.sample_rate)))
+        except Exception:
+            native_rate = self.sample_rate
+
+        def _make_cb(in_rate: int):
+            if in_rate == self.sample_rate:
+                def _cb(indata, _frames, _time_info, _status) -> None:
+                    on_chunk(bytes(indata))
+                return _cb
+
+            def _cb_resample(indata, _frames, _time_info, _status) -> None:
+                arr = np.frombuffer(bytes(indata), dtype=np.int16).astype(np.float32)
+                if arr.size < 4:
+                    return
+                out_len = max(1, int(round(arr.size * self.sample_rate / float(in_rate))))
+                xp = np.linspace(0.0, 1.0, arr.size)
+                x = np.linspace(0.0, 1.0, out_len)
+                res = np.clip(np.interp(x, xp, arr), -32768.0, 32767.0).astype(np.int16)
+                on_chunk(res.tobytes())
+
+            return _cb_resample
+
+        try:
+            self._stream = sd.RawInputStream(
+                samplerate=self.sample_rate,
+                channels=CHANNELS,
+                dtype="int16",
+                blocksize=self.chunk_samples,
+                callback=_make_cb(self.sample_rate),
+            )
+            self._stream.start()
+        except Exception:
+            native_block = max(256, int(round(self.chunk_samples * (native_rate / float(self.sample_rate)))))
+            self._stream = sd.RawInputStream(
+                samplerate=native_rate,
+                channels=CHANNELS,
+                dtype="int16",
+                blocksize=native_block,
+                callback=_make_cb(native_rate),
+            )
+            self._stream.start()
 
     def stop(self) -> None:
         if self._stream is not None:

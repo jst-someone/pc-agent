@@ -98,7 +98,7 @@ def strip_wake_prefix(text: str, wake_phrase: str = "hey agent") -> str:
             candidates.append(bare)
     for cand in candidates:
         escaped = re.escape(cand)
-        m = re.match(rf"^{escaped}\s*[,:-]?\s*(.+)$", clean, re.IGNORECASE)
+        m = re.match(rf"^{escaped}(?:\s*[,:.!?-]+\s*|\s+|$)(.*)$", clean, re.IGNORECASE)
         if m:
             return m.group(1).strip()
     return clean

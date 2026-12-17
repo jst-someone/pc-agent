@@ -213,38 +213,8 @@ using System.Speech.AudioFormat;
 using System.Speech.Recognition;
 using System.Threading;
 
-public sealed class PcmPipeStream : Stream {
-    private readonly Stream _inner;
-    private long _pos = 0;
-
-    public PcmPipeStream(Stream input) { _inner = input; }
-    public override bool CanRead { get { return true; } }
-    public override bool CanSeek { get { return false; } }
-    public override bool CanWrite { get { return false; } }
-    public override long Length { get { return 0x7FFFFFFF0000L; } }
-    public override long Position { get { return _pos; } set { } }
-    public override void Flush() { }
-    public override long Seek(long offset, SeekOrigin origin) { return _pos; }
-    public override void SetLength(long value) { }
-    public override void Write(byte[] buffer, int offset, int count) { }
-
-    public override int Read(byte[] buffer, int offset, int count) {
-        int total = 0;
-        while (total < count) {
-            int n = _inner.Read(buffer, offset + total, count - total);
-            if (n <= 0) break;
-            total += n;
-        }
-        _pos += total;
-        return total;
-    }
-}
-
 public static class WakeRunner {
-    private static DateTime _lastEmit = DateTime.MinValue;
-    private static readonly object _emitLock = new object();
-
-    private static bool ContainsPhrase(string text, string[] phrases) {
+    private static bool MatchesPhrase(string text, string[] phrases) {
         if (string.IsNullOrWhiteSpace(text)) return false;
         string t = text.Trim().ToLowerInvariant();
         foreach (string p in phrases) {
@@ -256,26 +226,14 @@ public static class WakeRunner {
         return false;
     }
 
-    private static bool StartsWithPhrase(string text, string[] phrases) {
-        if (string.IsNullOrWhiteSpace(text)) return false;
-        string t = text.Trim().ToLowerInvariant();
-        foreach (string p in phrases) {
-            if (string.IsNullOrEmpty(p)) continue;
-            if (t == p || t.StartsWith(p + " ") || t.StartsWith(p + ",")) {
-                return true;
-            }
+    private static int ReadExact(Stream s, byte[] buf, int count) {
+        int total = 0;
+        while (total < count) {
+            int n = s.Read(buf, total, count - total);
+            if (n <= 0) return total;
+            total += n;
         }
-        return false;
-    }
-
-    private static void EmitWake(double score, string gram, string text) {
-        lock (_emitLock) {
-            DateTime now = DateTime.UtcNow;
-            if ((now - _lastEmit).TotalMilliseconds < 1100.0) return;
-            _lastEmit = now;
-        }
-        Console.Out.WriteLine(string.Format(CultureInfo.InvariantCulture, "WAKE {0:F3} {1} {2}", score, gram, text));
-        Console.Out.Flush();
+        return total;
     }
 
     public static void Run(string[] phrases, double minConf) {
@@ -289,49 +247,60 @@ public static class WakeRunner {
             rec = new SpeechRecognitionEngine(all[0]);
         }
 
+        // Focused wake + phonetic grammar ONLY (no DictationGrammar interfering with short words).
         var choices = new Choices(phrases);
         var g1 = new Grammar(new GrammarBuilder(choices)) { Name = "wake" };
         var gb2 = new GrammarBuilder(choices);
         gb2.AppendWildcard();
         var g2 = new Grammar(gb2) { Name = "wake_cmd" };
-        var dict = new DictationGrammar() { Name = "dict" };
         rec.LoadGrammar(g1);
         rec.LoadGrammar(g2);
-        rec.LoadGrammar(dict);
+        try { rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 35); } catch { }
+        rec.InitialSilenceTimeout = TimeSpan.Zero;
+        rec.BabbleTimeout = TimeSpan.Zero;
+        rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(120);
+        rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(160);
 
-        rec.SpeechHypothesized += (s, e) => {
-            var r = e.Result;
-            if (r == null || r.Grammar == null) return;
-            string gn = r.Grammar.Name;
-            string txt = r.Text ?? "";
-            if ((gn == "wake" || gn == "wake_cmd") && r.Confidence >= Math.Max(0.75, minConf) && ContainsPhrase(txt, phrases)) {
-                EmitWake(r.Confidence, gn, txt);
-            }
-        };
-
-        rec.SpeechRecognized += (s, e) => {
-            var r = e.Result;
-            if (r == null || r.Grammar == null) return;
-            string gn = r.Grammar.Name;
-            string txt = r.Text ?? "";
-            if ((gn == "wake" || gn == "wake_cmd") && r.Confidence >= minConf && StartsWithPhrase(txt, phrases)) {
-                EmitWake(r.Confidence, gn, txt);
-                return;
-            }
-            if (r.Confidence >= 0.42 && StartsWithPhrase(txt, phrases)) {
-                EmitWake(Math.Max(r.Confidence, 0.80), "dict_prefix", txt);
-            }
-        };
-
-        var done = new ManualResetEventSlim(false);
-        rec.RecognizeCompleted += (s, e) => { done.Set(); };
         var fmt = new SpeechAudioFormatInfo(16000, AudioBitsPerSample.Sixteen, AudioChannel.Mono);
-        using (var pipe = new PcmPipeStream(Console.OpenStandardInput())) {
-            rec.SetInputToAudioStream(pipe, fmt);
-            rec.RecognizeAsync(RecognizeMode.Multiple);
-            Console.Out.WriteLine("READY");
+        var stdin = Console.OpenStandardInput();
+        byte[] hdr = new byte[4];
+        byte[] tailPad = new byte[9600]; // 300ms silence tail so SAPI finalizes cleanly
+
+        Console.Out.WriteLine("READY");
+        Console.Out.Flush();
+
+        while (true) {
+            int hn = ReadExact(stdin, hdr, 4);
+            if (hn < 4) break;
+            int len = BitConverter.ToInt32(hdr, 0);
+            if (len <= 0 || len > 512000) {
+                if (len < 0) break;
+                Console.Out.WriteLine("MISS");
+                Console.Out.Flush();
+                continue;
+            }
+            byte[] buf = new byte[len + tailPad.Length];
+            int got = ReadExact(stdin, buf, len);
+            if (got < len) break;
+
+            string reply = "MISS";
+            try {
+                using (var ms = new MemoryStream(buf, 0, len + tailPad.Length, false)) {
+                    rec.SetInputToAudioStream(ms, fmt);
+                    var r = rec.Recognize();
+                    if (r != null && r.Confidence >= minConf && MatchesPhrase(r.Text ?? "", phrases)) {
+                        reply = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "WAKE {0:F3} {1} {2}",
+                            r.Confidence,
+                            r.Grammar != null ? r.Grammar.Name : "wake",
+                            r.Text ?? ""
+                        );
+                    }
+                }
+            } catch { }
+            Console.Out.WriteLine(reply);
             Console.Out.Flush();
-            done.Wait();
         }
         rec.Dispose();
     }
@@ -342,8 +311,21 @@ public static class WakeRunner {
 """
 
 
+def _phonetic_variants_for_sapi(phrases: list[str]) -> list[str]:
+    out = list(phrases)
+    joined = " ".join(phrases)
+    if "onyx" in joined:
+        for v in ("hey onix", "onix", "hey onex", "onex", "oh nix", "on x", "hi onyx", "ok onyx", "a onyx"):
+            if v not in out:
+                out.append(v)
+    return out
+
+
 class WindowsSpeechWakeEngine(WakeEngine):
-    """Offline Windows System.Speech keyword spotter supporting custom phrases like 'hey onyx' / 'onyx'."""
+    """iPhone-style two-pass offline wake engine on Windows:
+    Stage 1: Local adaptive noise-floor VAD + rolling ring buffer (0 network, low CPU).
+    Stage 2: User Log-Mel DTW VoicePrint (if trained) + fast phonetic SAPI recognizer.
+    """
 
     def __init__(
         self,
@@ -352,22 +334,46 @@ class WindowsSpeechWakeEngine(WakeEngine):
         sensitivity: float = 0.5,
         cooldown_s: float = 2.0,
         clock: Callable[[], float] | None = None,
+        voiceprint_store: object | None = None,
     ) -> None:
         self.wake_phrase = wake_phrase
-        self.phrases = expand_wake_phrases(wake_phrase)
+        self.phrases = _phonetic_variants_for_sapi(expand_wake_phrases(wake_phrase))
         self.sensitivity = max(0.05, min(0.99, float(sensitivity)))
         self.cooldown_s = max(0.2, float(cooldown_s))
         self._clock = clock or time.monotonic
         self._last_trigger_ts: float = -1e9
         self._on_wake: Callable[[float], None] | None = None
         self._proc: subprocess.Popen[bytes] | None = None
-        self._audio_q: queue.Queue[bytes | None] = queue.Queue(maxsize=48)
-        self._writer_t: threading.Thread | None = None
-        self._reader_t: threading.Thread | None = None
+        self._cand_q: queue.Queue[bytes | None] = queue.Queue(maxsize=12)
+        self._worker_t: threading.Thread | None = None
         self._ready_ev = threading.Event()
         self._lock = threading.Lock()
         self._pending_score: float | None = None
         self._started = False
+
+        # Stage-1 adaptive speech onset segmenter state
+        self._ring: deque[bytes] = deque(maxlen=22)  # ~1.76s rolling history
+        self._noise_floor: float = 120.0
+        self._in_speech: bool = False
+        self._speech_buf: bytearray = bytearray()
+        self._speech_chunks: int = 0
+        self._quiet_chunks: int = 0
+        self._eval_marks = (5, 9, 13, 17)
+
+        if voiceprint_store is None:
+            try:
+                from assistant.voice.voiceprint import VoicePrintStore
+
+                self._vp_store = VoicePrintStore(threshold=max(0.64, 0.80 - self.sensitivity * 0.14))
+            except Exception:
+                self._vp_store = None
+        else:
+            self._vp_store = voiceprint_store
+
+    def reload_voiceprint(self) -> int:
+        if self._vp_store is not None and hasattr(self._vp_store, "load"):
+            return int(self._vp_store.load())
+        return 0
 
     def start(self, on_wake: Callable[[float], None]) -> None:
         if sys.platform != "win32":
@@ -376,10 +382,15 @@ class WindowsSpeechWakeEngine(WakeEngine):
         self._ready_ev.clear()
         with self._lock:
             self._pending_score = None
+        self._ring.clear()
+        self._in_speech = False
+        self._speech_buf.clear()
+        self._speech_chunks = 0
+        self._quiet_chunks = 0
 
         ps_phrases = ", ".join('"' + p.replace('"', "") + '"' for p in self.phrases)
-        # Map sensitivity (0.5 default) to strict speech confidence threshold (~0.68 at 0.5, ~0.55 at 0.8)
-        min_conf = max(0.45, min(0.88, 0.90 - (self.sensitivity * 0.44)))
+        # Allow wildcard wake phrases ("Hey Onyx ...") down to ~0.42 while rejecting normal chat
+        min_conf = max(0.36, min(0.70, 0.56 - (self.sensitivity * 0.24)))
         script = (
             _SAPI_WAKE_PS_TEMPLATE.replace("__PHRASES__", ps_phrases).replace("__MIN_CONF__", f"{min_conf:.2f}")
         )
@@ -394,11 +405,9 @@ class WindowsSpeechWakeEngine(WakeEngine):
             creationflags=flags,
         )
         self._started = True
-        self._writer_t = threading.Thread(target=self._writer_loop, daemon=True, name="sapi-wake-writer")
-        self._reader_t = threading.Thread(target=self._reader_loop, daemon=True, name="sapi-wake-reader")
-        self._writer_t.start()
-        self._reader_t.start()
-        self._ready_ev.wait(timeout=8.0)
+        self._worker_t = threading.Thread(target=self._eval_loop, daemon=True, name="sapi-wake-eval")
+        self._worker_t.start()
+        self._ready_ev.wait(timeout=10.0)
         if self._proc.poll() is not None:
             err = b""
             try:
@@ -409,69 +418,130 @@ class WindowsSpeechWakeEngine(WakeEngine):
             self.stop()
             raise RuntimeError(f"Windows Speech wake engine exited early: {err.decode('utf-8', errors='replace').strip()}")
 
-    def _writer_loop(self) -> None:
+    def _emit_wake(self, score: float) -> None:
+        now = float(self._clock())
+        with self._lock:
+            if (now - self._last_trigger_ts) < self.cooldown_s:
+                return
+            self._last_trigger_ts = now
+            self._pending_score = score
+            self._in_speech = False
+            self._speech_buf.clear()
+            self._speech_chunks = 0
+            self._quiet_chunks = 0
+        if self._on_wake is not None:
+            try:
+                self._on_wake(score)
+            except Exception:
+                pass
+
+    def _eval_loop(self) -> None:
+        import struct
+
         proc = self._proc
-        if proc is None or proc.stdin is None:
+        if proc is None or proc.stdout is None or proc.stdin is None:
             return
+        try:
+            ready_line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
+            if ready_line == "READY":
+                self._ready_ev.set()
+        except Exception:
+            return
+
         while self._started and proc.poll() is None:
             try:
-                chunk = self._audio_q.get(timeout=0.25)
+                cand = self._cand_q.get(timeout=0.25)
             except queue.Empty:
                 continue
-            if chunk is None:
-                break
-            try:
-                proc.stdin.write(chunk)
-                proc.stdin.flush()
-            except Exception:
+            if cand is None:
                 break
 
-    def _reader_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
-            return
-        while self._started and proc.poll() is None:
+            # Fast path 1: personal iPhone-style Log-Mel DTW voiceprint if trained
+            if self._vp_store is not None and getattr(self._vp_store, "count", lambda: 0)() > 0:
+                try:
+                    sim = float(self._vp_store.match(cand))
+                    thresh = float(getattr(self._vp_store, "threshold", 0.72))
+                    if sim >= thresh:
+                        self._emit_wake(min(0.99, sim + 0.08))
+                        continue
+                except Exception:
+                    pass
+
+            # Path 2: fast phonetic SAPI window check
             try:
+                proc.stdin.write(struct.pack("<I", len(cand)) + cand)
+                proc.stdin.flush()
                 raw = proc.stdout.readline()
             except Exception:
                 break
             if not raw:
                 break
             line = raw.decode("utf-8", errors="replace").strip()
-            if line == "READY":
-                self._ready_ev.set()
-                continue
             if line.startswith("WAKE "):
                 parts = line.split(" ", 3)
                 try:
                     score = float(parts[1])
                 except Exception:
-                    score = 0.85
-                now = float(self._clock())
-                with self._lock:
-                    if (now - self._last_trigger_ts) >= self.cooldown_s:
-                        self._last_trigger_ts = now
-                        self._pending_score = score
-                    else:
-                        continue
-                if self._on_wake is not None:
-                    try:
-                        self._on_wake(score)
-                    except Exception:
-                        pass
+                    score = 0.75
+                self._emit_wake(max(score, 0.70))
+
+    def _submit_candidate(self, cand: bytes) -> None:
+        if len(cand) < 4800:
+            return
+        try:
+            if self._cand_q.full():
+                try:
+                    self._cand_q.get_nowait()
+                except queue.Empty:
+                    pass
+            self._cand_q.put_nowait(cand)
+        except Exception:
+            pass
 
     def process_chunk(self, pcm16: bytes) -> float | None:
         if not self._started or not pcm16:
             return None
-        try:
-            if self._audio_q.full():
-                try:
-                    self._audio_q.get_nowait()
-                except queue.Empty:
-                    pass
-            self._audio_q.put_nowait(pcm16)
-        except Exception:
-            pass
+
+        # Stage 1: adaptive RMS noise floor & speech onset segmentation
+        samples = np.frombuffer(pcm16[: len(pcm16) - (len(pcm16) % 2)], dtype=np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+
+        pre_roll = b"".join(list(self._ring)[-3:])  # up to 240ms before onset
+        self._ring.append(pcm16)
+
+        trig_thresh = max(165.0, self._noise_floor * 2.35)
+        if not self._in_speech:
+            if rms < max(350.0, self._noise_floor * 1.7):
+                self._noise_floor = max(60.0, min(650.0, self._noise_floor * 0.94 + rms * 0.06))
+            if rms >= trig_thresh:
+                self._in_speech = True
+                self._speech_buf = bytearray(pre_roll + pcm16)
+                self._speech_chunks = 1
+                self._quiet_chunks = 0
+        else:
+            self._speech_buf.extend(pcm16)
+            if rms >= max(130.0, self._noise_floor * 1.7):
+                self._speech_chunks += 1
+                self._quiet_chunks = 0
+                if self._speech_chunks in self._eval_marks:
+                    # Submit sliding prefix so long continuous commands ("Hey Onyx open...") trigger early!
+                    self._submit_candidate(bytes(self._speech_buf[:36000]))
+            else:
+                self._quiet_chunks += 1
+                if self._quiet_chunks >= 2:
+                    if self._speech_chunks >= 3:
+                        self._submit_candidate(bytes(self._speech_buf[:44000]))
+                    self._in_speech = False
+                    self._speech_buf.clear()
+                    self._speech_chunks = 0
+                    self._quiet_chunks = 0
+            if len(self._speech_buf) > 56000:
+                # Reset stale runaway segment (>1.75s)
+                self._in_speech = False
+                self._speech_buf.clear()
+                self._speech_chunks = 0
+                self._quiet_chunks = 0
+
         with self._lock:
             sc = self._pending_score
             self._pending_score = None
@@ -480,17 +550,18 @@ class WindowsSpeechWakeEngine(WakeEngine):
     def stop(self) -> None:
         self._started = False
         try:
-            self._audio_q.put_nowait(None)
+            self._cand_q.put_nowait(None)
         except Exception:
             pass
         proc = self._proc
         self._proc = None
         if proc is not None:
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except Exception:
-                pass
+            for strm in (proc.stdin, proc.stdout, proc.stderr):
+                if strm is not None:
+                    try:
+                        strm.close()
+                    except Exception:
+                        pass
             try:
                 proc.terminate()
                 proc.wait(timeout=1.5)

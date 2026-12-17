@@ -24,6 +24,12 @@ from assistant.voice.tts import (
     sanitize_for_speech,
 )
 from assistant.voice.vad import UtteranceAccumulator, VadDetector
+from assistant.voice.voiceprint import (
+    DEFAULT_VOICEPRINT_PATH,
+    VoicePrintStore,
+    dtw_cosine_similarity,
+    extract_log_mel_features,
+)
 from assistant.voice.wake import (
     FakeWakeEngine,
     OpenWakeWordEngine,
@@ -36,6 +42,7 @@ from assistant.voice.wake import (
 __all__ = [
     "CHUNK_BYTES",
     "CHUNK_SAMPLES",
+    "DEFAULT_VOICEPRINT_PATH",
     "SAMPLE_RATE",
     "FakeAudioSource",
     "FakeHotkeyListener",
@@ -51,11 +58,14 @@ __all__ = [
     "UtteranceAccumulator",
     "VadDetector",
     "VoicePipeline",
+    "VoicePrintStore",
     "WakeEngine",
     "WindowsSpeechWakeEngine",
     "create_default_tts",
     "discover_kokoro_python",
+    "dtw_cosine_similarity",
     "expand_wake_phrases",
+    "extract_log_mel_features",
     "parse_hotkey",
     "pick_kokoro_voice_and_lang",
     "play_wake_chime",

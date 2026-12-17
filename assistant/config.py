@@ -36,6 +36,7 @@ class ConfigError(ValueError):
 @dataclass
 class AssistantSettings:
     enabled: bool = False
+    wake_enabled: bool = False
     language: str = "auto"
     wake_phrase: str = "hey onyx"
     wake_engine: str = "sapi"
@@ -181,6 +182,7 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
 
     assistant_cfg = AssistantSettings(
         enabled=bool(a_raw.get("enabled", False)),
+        wake_enabled=bool(a_raw.get("wake_enabled", False)),
         language=lang,
         wake_phrase=str(a_raw.get("wake_phrase", "hey onyx")).strip() or "hey onyx",
         wake_engine=str(a_raw.get("wake_engine", "sapi")).strip() or "sapi",

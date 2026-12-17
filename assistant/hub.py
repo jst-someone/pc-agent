@@ -684,8 +684,20 @@ class AssistantHub:
             language_hint=self.config.assistant.language,
         )
         transcript_ready_ts = float(self._clock())
-        transcript = strip_wake_prefix(res.text or "", self.config.assistant.wake_phrase).strip()
+        raw_spoken = (res.text or "").strip()
+        transcript = strip_wake_prefix(raw_spoken, self.config.assistant.wake_phrase).strip()
         if not transcript:
+            if raw_spoken:
+                say_env = make_envelope(
+                    "ai.say",
+                    f"sy-{uuid.uuid4().hex[:10]}",
+                    {"text": "Yes? Listening for your command.", "speak": True, "lang": res.language or "auto"},
+                    session=sess.session_id,
+                    ts=transcript_ready_ts,
+                )
+                await self._safe_send(sess, say_env)
+                self._notify_ui_listeners("say", say_env["data"])
+                return say_env
             return await self._send_error(sess, "empty_transcript", "Could not understand audio.")
 
         # Echo transcript visually cleanly before acting

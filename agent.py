@@ -37,7 +37,7 @@ from files import (
     FileReceiver,
     is_path_allowed,
 )
-from assistant.config import DEFAULT_CONFIG_PATH, load_config as load_assistant_config
+from assistant.config import DEFAULT_CONFIG_PATH, load_config as load_assistant_config, save_config as save_assistant_config
 from assistant.doctor import run_doctor as run_assistant_doctor_async
 from assistant.android_adb import AdbPhoneNode
 from assistant.hub import AssistantHub, ClientSession
@@ -2269,12 +2269,21 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         def set_voice_listening(self, enabled: bool) -> dict:
             async def _go():
                 try:
+                    hub = get_or_create_assistant_hub()
                     if enabled:
                         pipe = _build_pc_voice_pipeline(require_wake_model=True)
                         await pipe.start()
-                        return {"ok": True}
-                    if _voice_pipeline is not None:
-                        await _voice_pipeline.stop()
+                        want = True
+                    else:
+                        if _voice_pipeline is not None:
+                            await _voice_pipeline.stop()
+                        want = False
+                    if bool(hub.config.assistant.wake_enabled) != want:
+                        hub.config.assistant.wake_enabled = want
+                        try:
+                            save_assistant_config(hub.config, DEFAULT_CONFIG_PATH)
+                        except Exception:
+                            pass
                     return {"ok": True}
                 except Exception as exc:
                     _voice_ui_cache.update({"listening": False, "state": "error", "detail": str(exc)})
@@ -2283,6 +2292,44 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
 
             fut = asyncio.run_coroutine_threadsafe(_go(), loop)
             return fut.result(timeout=20.0)
+
+        def get_wake_training_count(self) -> int:
+            try:
+                from assistant.voice.voiceprint import VoicePrintStore
+
+                return VoicePrintStore().count()
+            except Exception:
+                return 0
+
+        def clear_wake_training(self) -> None:
+            try:
+                from assistant.voice.voiceprint import VoicePrintStore
+
+                VoicePrintStore().clear()
+                if _voice_pipeline is not None and hasattr(_voice_pipeline.wake, "reload_voiceprint"):
+                    _voice_pipeline.wake.reload_voiceprint()
+            except Exception:
+                pass
+
+        def train_wake_sample(self, seconds: float = 1.4) -> dict:
+            """Records a short local mic sample and enrolls it into the iPhone-style DTW voiceprint."""
+            try:
+                from assistant.voice.audio import SoundDeviceSource
+                from assistant.voice.voiceprint import VoicePrintStore
+
+                chunks: list[bytes] = []
+                src = SoundDeviceSource()
+                src.start(chunks.append)
+                time.sleep(max(0.8, min(2.5, float(seconds))))
+                src.stop()
+                pcm = b"".join(chunks)
+                store = VoicePrintStore()
+                ok = store.add_sample_pcm16(pcm)
+                if ok and _voice_pipeline is not None and hasattr(_voice_pipeline.wake, "reload_voiceprint"):
+                    _voice_pipeline.wake.reload_voiceprint()
+                return {"ok": ok, "count": store.count(), "error": "" if ok else "No clear speech heard — speak 'Hey Onyx' closer to mic."}
+            except Exception as exc:
+                return {"ok": False, "count": 0, "error": str(exc)}
 
         def set_voice_muted(self, muted: bool) -> None:
             if _voice_pipeline is not None:
@@ -2351,6 +2398,14 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
     )
     _start_voice_hotkey(hub.config.assistant.hotkey, lambda: app_controller.open_quick_command())
     _start_kill_switch(loop, hub)
+    if getattr(hub.config.assistant, "wake_enabled", False):
+        async def _auto_wake():
+            try:
+                pipe = _build_pc_voice_pipeline(require_wake_model=False)
+                await pipe.start()
+            except Exception as exc:
+                log.warning("Auto-starting wake listener failed: %s", exc)
+        asyncio.create_task(_auto_wake())
     activity.record("agent_start", f"Agent started on port {PORT} ({'wss' if TLS_ENABLED else 'ws'})")
     await asyncio.to_thread(ensure_shell_send_menu)
     ipc_key = secrets.token_hex(24)

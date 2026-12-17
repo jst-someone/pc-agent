@@ -268,8 +268,22 @@ class VoicePipeline:
         )
         raw_text = (res.text or "").strip()
         clean_text = strip_wake_prefix(raw_text, self.wake_phrase) if origin == "wake" else raw_text
+        if origin == "wake" and raw_text and not clean_text:
+            # Two-turn iPhone Siri flow: user said "Hey Onyx" alone and paused — chime & listen for command!
+            if self.listening and not self.muted:
+                if self.chime_enabled:
+                    play_wake_chime()
+                self._accumulator = UtteranceAccumulator(vad=self.vad, preroll_pcm=b"")
+                self._pending_origin = "voice"
+                self._pending_score = float(score)
+                self._set_state("capturing", "Listening for command...")
+            return
         if not clean_text:
-            self._set_state("listening", "Heard empty utterance")
+            if self._single_ptt_mode:
+                self._single_ptt_mode = False
+                await self.stop()
+            elif self.listening and not self.muted:
+                self._set_state("listening", "Heard empty utterance")
             return
 
         if is_stop_phrase(clean_text):
