@@ -1,0 +1,821 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jst-someone/pc-agent/protocol/assistant-protocol.v1.json",
+  "title": "pc-agent Assistant Protocol ai.v1",
+  "description": "Strict envelope and payload schema for pc-agent AI Voice & Screen Assistant (ai.v1).",
+  "type": "object",
+  "required": ["type", "id", "session", "ts", "data"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "type": "string",
+      "enum": [
+        "ai.session.create",
+        "ai.task.start",
+        "ai.audio.end",
+        "ai.confirm.reply",
+        "ai.stop",
+        "ai.mode.set",
+        "ai.wake",
+        "ai.settings.get",
+        "ai.session.created",
+        "ai.task.updated",
+        "ai.say",
+        "ai.confirm.request",
+        "ai.wake.ignore",
+        "ai.error",
+        "node.hello",
+        "node.observe",
+        "node.elements",
+        "node.act",
+        "node.result",
+        "node.state",
+        "node.nack",
+        "node.frame.meta"
+      ]
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "session": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 128
+    },
+    "ts": {
+      "type": "number",
+      "minimum": 0
+    },
+    "data": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "ai.session.create" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.session.create" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.task.start" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.task.start" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.audio.end" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.audio.end" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.confirm.reply" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.confirm.reply" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.stop" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.stop" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.mode.set" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.mode.set" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.wake" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.wake" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.settings.get" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.settings.get" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.session.created" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.session.created" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.task.updated" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.task.updated" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.say" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.say" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.confirm.request" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.confirm.request" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.wake.ignore" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.wake.ignore" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.error" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.error" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.hello" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/node.hello" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.observe" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/node.observe" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.elements" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/node.elements" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.act" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/node.act" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.result" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/node.result" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.state" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/node.state" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.nack" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/node.nack" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.frame.meta" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/node.frame.meta" } } }
+    }
+  ],
+  "$defs": {
+    "mode": {
+      "type": "string",
+      "enum": ["dry-run", "background", "drive", "guide"]
+    },
+    "platform": {
+      "type": "string",
+      "enum": ["windows", "android"]
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["private", "full"]
+    },
+    "rect": {
+      "type": "object",
+      "required": ["x", "y", "w", "h"],
+      "additionalProperties": false,
+      "properties": {
+        "x": { "type": "integer" },
+        "y": { "type": "integer" },
+        "w": { "type": "integer", "minimum": 1 },
+        "h": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "element_item": {
+      "type": "object",
+      "required": ["n", "role", "name", "rect", "enabled", "secure"],
+      "additionalProperties": false,
+      "properties": {
+        "n": { "type": "integer", "minimum": 1 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 512 },
+        "rect": { "$ref": "#/$defs/rect" },
+        "enabled": { "type": "boolean" },
+        "secure": { "type": "boolean" }
+      }
+    },
+    "ai.session.create": {
+      "type": "object",
+      "required": ["client", "device_id", "platform", "capabilities", "mode", "scope"],
+      "additionalProperties": false,
+      "properties": {
+        "client": { "type": "string", "enum": ["pc_ui", "phone_app", "voice"] },
+        "device_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "platform": { "$ref": "#/$defs/platform" },
+        "capabilities": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["wake", "tts", "ax", "screenshot", "overlay"] }
+        },
+        "mode": { "$ref": "#/$defs/mode" },
+        "scope": { "$ref": "#/$defs/scope" },
+        "scope_app": { "type": ["string", "null"], "maxLength": 256 }
+      }
+    },
+    "ai.task.start": {
+      "type": "object",
+      "required": ["text", "origin", "target", "mode", "lang"],
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "string", "maxLength": 4000 },
+        "origin": { "type": "string", "enum": ["text", "voice", "wake"] },
+        "target": { "type": "string", "maxLength": 128 },
+        "mode": { "$ref": "#/$defs/mode" },
+        "lang": { "type": "string", "enum": ["auto", "en", "hi", "hinglish"] },
+        "audio_ref": { "type": ["string", "null"], "maxLength": 128 }
+      }
+    },
+    "ai.audio.end": {
+      "type": "object",
+      "required": [],
+      "additionalProperties": false,
+      "properties": {
+        "audio_ref": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "seq_end": { "type": "integer", "minimum": 0 },
+        "duration_ms": { "type": "integer", "minimum": 0, "maximum": 30000 },
+        "sample_rate": { "type": "integer", "enum": [16000] }
+      }
+    },
+    "ai.confirm.reply": {
+      "type": "object",
+      "required": ["confirm_id", "approve"],
+      "additionalProperties": false,
+      "properties": {
+        "confirm_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "approve": { "type": "boolean" }
+      }
+    },
+    "ai.stop": {
+      "type": "object",
+      "required": ["scope", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "scope": { "type": "string", "enum": ["task", "all"] },
+        "reason": { "type": "string", "maxLength": 256 }
+      }
+    },
+    "ai.mode.set": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "$ref": "#/$defs/mode" }
+      }
+    },
+    "ai.wake": {
+      "type": "object",
+      "required": ["score", "ts", "phrase"],
+      "additionalProperties": false,
+      "properties": {
+        "score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "ts": { "type": "number", "minimum": 0 },
+        "phrase": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "ai.settings.get": {
+      "type": "object",
+      "required": ["key"],
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string",
+          "enum": [
+            "enabled",
+            "master_switch",
+            "language",
+            "wake_phrase",
+            "wake_sensitivity",
+            "speak_replies",
+            "default_mode",
+            "scope",
+            "daily_request_budget",
+            "all"
+          ]
+        },
+        "value": {
+          "type": ["string", "number", "boolean", "object", "null"]
+        }
+      }
+    },
+    "ai.session.created": {
+      "type": "object",
+      "required": ["session", "nodes", "modes", "master_switch"],
+      "additionalProperties": false,
+      "properties": {
+        "session": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["device_id", "platform", "online", "capabilities"],
+            "additionalProperties": false,
+            "properties": {
+              "device_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "platform": { "$ref": "#/$defs/platform" },
+              "online": { "type": "boolean" },
+              "capabilities": {
+                "type": "array",
+                "items": { "type": "string", "maxLength": 64 }
+              },
+              "adb_fallback": { "type": "boolean" },
+              "label": { "type": "string", "maxLength": 128 }
+            }
+          }
+        },
+        "modes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/mode" }
+        },
+        "master_switch": {
+          "type": "object",
+          "required": ["enabled", "expires_at"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "expires_at": { "type": ["number", "null"], "minimum": 0 },
+            "remaining_s": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        }
+      }
+    },
+    "ai.task.updated": {
+      "type": "object",
+      "required": ["task_id", "state", "title", "steps", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "state": {
+          "type": "string",
+          "enum": ["planning", "running", "waiting_confirm", "done", "stopped", "error"]
+        },
+        "title": { "type": "string", "maxLength": 256 },
+        "steps": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 512 }
+        },
+        "summary": { "type": "string", "maxLength": 4000 }
+      }
+    },
+    "ai.say": {
+      "type": "object",
+      "required": ["text", "speak", "lang"],
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "string", "maxLength": 4000 },
+        "speak": { "type": "boolean" },
+        "lang": { "type": "string", "minLength": 1, "maxLength": 32 }
+      }
+    },
+    "ai.confirm.request": {
+      "type": "object",
+      "required": ["confirm_id", "task_id", "summary", "risk", "countdown_s", "node"],
+      "additionalProperties": false,
+      "properties": {
+        "confirm_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "risk": { "type": "string", "enum": ["R0", "R1", "R2", "R3"] },
+        "countdown_s": { "type": "integer", "minimum": 1, "maximum": 300 },
+        "node": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "ai.wake.ignore": {
+      "type": "object",
+      "required": ["reason"],
+      "additionalProperties": false,
+      "properties": {
+        "reason": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "ai.error": {
+      "type": "object",
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "message": { "type": "string", "maxLength": 1000 }
+      }
+    },
+    "node.hello": {
+      "type": "object",
+      "required": ["device_id", "platform", "capabilities", "screen", "secure_ok"],
+      "additionalProperties": false,
+      "properties": {
+        "device_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "platform": { "$ref": "#/$defs/platform" },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["ax", "screenshot", "gestures", "input", "overlay", "adb"]
+          }
+        },
+        "screen": {
+          "type": "object",
+          "required": ["w", "h", "scale"],
+          "additionalProperties": false,
+          "properties": {
+            "w": { "type": "integer", "minimum": 1 },
+            "h": { "type": "integer", "minimum": 1 },
+            "scale": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        "secure_ok": { "type": "boolean" }
+      }
+    },
+    "node.observe": {
+      "type": "object",
+      "required": ["want", "scope", "region"],
+      "additionalProperties": false,
+      "properties": {
+        "want": { "type": "string", "enum": ["frame", "elements", "both"] },
+        "scope": { "$ref": "#/$defs/scope" },
+        "app": { "type": ["string", "null"], "maxLength": 256 },
+        "region": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/rect" }
+          ]
+        }
+      }
+    },
+    "node.elements": {
+      "type": "object",
+      "required": ["seq", "items"],
+      "additionalProperties": false,
+      "properties": {
+        "seq": { "type": "integer", "minimum": 0 },
+        "items": {
+          "type": "array",
+          "maxItems": 300,
+          "items": { "$ref": "#/$defs/element_item" }
+        }
+      }
+    },
+    "node.act": {
+      "type": "object",
+      "required": ["cmd_id", "line", "mode", "element", "expect_frame_seq"],
+      "additionalProperties": false,
+      "properties": {
+        "cmd_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "line": { "type": "string", "minLength": 1, "maxLength": 2200 },
+        "mode": { "$ref": "#/$defs/mode" },
+        "element": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/element_item" }
+          ]
+        },
+        "expect_frame_seq": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "node.result": {
+      "type": "object",
+      "required": ["cmd_id", "ok", "observed_via", "error", "detail"],
+      "additionalProperties": false,
+      "properties": {
+        "cmd_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ok": { "type": "boolean" },
+        "observed_via": {
+          "type": "string",
+          "enum": ["ax-press", "ax-focus", "ax-insert", "ax-value", "input-events", "dry-run", "noop"]
+        },
+        "error": {
+          "type": ["string", "null"],
+          "enum": [
+            null,
+            "stale_target",
+            "no_target",
+            "off_target",
+            "secure_field",
+            "element_disabled",
+            "bad_command",
+            "paused",
+            "denied",
+            "secure_desktop"
+          ]
+        },
+        "detail": { "type": "string", "maxLength": 1000 }
+      }
+    },
+    "node.state": {
+      "type": "object",
+      "required": ["foreground_app", "held", "locked"],
+      "additionalProperties": false,
+      "properties": {
+        "foreground_app": { "type": "string", "maxLength": 256 },
+        "held": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 64 }
+        },
+        "locked": { "type": "boolean" }
+      }
+    },
+    "node.nack": {
+      "type": "object",
+      "required": ["scope", "released"],
+      "additionalProperties": false,
+      "properties": {
+        "scope": { "type": "string", "enum": ["escape", "user_input", "revoked"] },
+        "released": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 64 }
+        }
+      }
+    },
+    "node.frame.meta": {
+      "type": "object",
+      "required": ["seq", "width", "height", "changed_rect", "captured", "scope"],
+      "additionalProperties": false,
+      "properties": {
+        "seq": { "type": "integer", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "changed_rect": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/rect" }
+          ]
+        },
+        "captured": { "type": "boolean" },
+        "scope": { "$ref": "#/$defs/scope" }
+      }
+    }
+  },
+  "examples": [
+    {
+      "type": "ai.session.create",
+      "id": "ex-session-create-1",
+      "session": "",
+      "ts": 1766000000.5,
+      "data": {
+        "client": "phone_app",
+        "device_id": "pixel-8",
+        "platform": "android",
+        "capabilities": ["wake", "tts", "ax", "screenshot"],
+        "mode": "dry-run",
+        "scope": "private"
+      }
+    },
+    {
+      "type": "ai.task.start",
+      "id": "ex-task-start-1",
+      "session": "s1",
+      "ts": 1766000001.25,
+      "data": {
+        "text": "What is my laptop battery?",
+        "origin": "voice",
+        "target": "laptop",
+        "mode": "dry-run",
+        "lang": "en",
+        "audio_ref": "aud-1"
+      }
+    },
+    {
+      "type": "ai.audio.end",
+      "id": "ex-audio-end-1",
+      "session": "s1",
+      "ts": 1766000002.0,
+      "data": {
+        "audio_ref": "aud-1",
+        "seq_end": 12,
+        "duration_ms": 2400,
+        "sample_rate": 16000
+      }
+    },
+    {
+      "type": "ai.confirm.reply",
+      "id": "ex-confirm-reply-1",
+      "session": "s1",
+      "ts": 1766000005.0,
+      "data": {
+        "confirm_id": "cfm-1",
+        "approve": true
+      }
+    },
+    {
+      "type": "ai.stop",
+      "id": "ex-stop-1",
+      "session": "s1",
+      "ts": 1766000006.0,
+      "data": {
+        "scope": "task",
+        "reason": "user_pressed_stop"
+      }
+    },
+    {
+      "type": "ai.mode.set",
+      "id": "ex-mode-set-1",
+      "session": "s1",
+      "ts": 1766000007.0,
+      "data": {
+        "mode": "background"
+      }
+    },
+    {
+      "type": "ai.wake",
+      "id": "ex-wake-1",
+      "session": "s1",
+      "ts": 1766000008.1,
+      "data": {
+        "score": 0.87,
+        "ts": 1766000008.05,
+        "phrase": "hey agent"
+      }
+    },
+    {
+      "type": "ai.settings.get",
+      "id": "ex-settings-get-1",
+      "session": "s1",
+      "ts": 1766000009.0,
+      "data": {
+        "key": "master_switch",
+        "value": { "enabled": true, "remaining_s": 3540 }
+      }
+    },
+    {
+      "type": "ai.session.created",
+      "id": "ex-session-created-1",
+      "session": "s1",
+      "ts": 1766000000.6,
+      "data": {
+        "session": "s1",
+        "nodes": [
+          {
+            "device_id": "pc-local",
+            "platform": "windows",
+            "online": true,
+            "capabilities": ["ax", "screenshot", "input", "overlay"]
+          },
+          {
+            "device_id": "pixel-8-adb",
+            "platform": "android",
+            "online": true,
+            "capabilities": ["screenshot", "adb"],
+            "adb_fallback": true
+          }
+        ],
+        "modes": ["dry-run", "background", "drive", "guide"],
+        "master_switch": {
+          "enabled": false,
+          "expires_at": null,
+          "remaining_s": null
+        }
+      }
+    },
+    {
+      "type": "ai.task.updated",
+      "id": "ex-task-updated-1",
+      "session": "s1",
+      "ts": 1766000003.0,
+      "data": {
+        "task_id": "t1",
+        "state": "done",
+        "title": "Check laptop battery",
+        "steps": ["Checked battery telemetry on pc-local"],
+        "summary": "Battery is at 82%, plugged in."
+      }
+    },
+    {
+      "type": "ai.say",
+      "id": "ex-say-1",
+      "session": "s1",
+      "ts": 1766000003.1,
+      "data": {
+        "text": "Your laptop battery is at 82% and charging.",
+        "speak": true,
+        "lang": "en"
+      }
+    },
+    {
+      "type": "ai.confirm.request",
+      "id": "ex-confirm-req-1",
+      "session": "s1",
+      "ts": 1766000004.0,
+      "data": {
+        "confirm_id": "cfm-1",
+        "task_id": "t2",
+        "summary": "Lock laptop pc-local now?",
+        "risk": "R2",
+        "countdown_s": 30,
+        "node": "pc-local"
+      }
+    },
+    {
+      "type": "ai.wake.ignore",
+      "id": "ex-wake-ignore-1",
+      "session": "s1",
+      "ts": 1766000008.2,
+      "data": {
+        "reason": "higher_score_on_pc"
+      }
+    },
+    {
+      "type": "ai.error",
+      "id": "ex-error-1",
+      "session": "s1",
+      "ts": 1766000010.0,
+      "data": {
+        "code": "assistant_disabled",
+        "message": "Assistant master switch is OFF on PC. Enable it on PC to control the laptop."
+      }
+    },
+    {
+      "type": "node.hello",
+      "id": "ex-node-hello-1",
+      "session": "",
+      "ts": 1766000000.1,
+      "data": {
+        "device_id": "pixel-8",
+        "platform": "android",
+        "capabilities": ["ax", "screenshot", "gestures"],
+        "screen": { "w": 1080, "h": 2400, "scale": 2.75 },
+        "secure_ok": true
+      }
+    },
+    {
+      "type": "node.observe",
+      "id": "ex-node-observe-1",
+      "session": "s1",
+      "ts": 1766000011.0,
+      "data": {
+        "want": "both",
+        "scope": "private",
+        "app": "com.android.settings",
+        "region": null
+      }
+    },
+    {
+      "type": "node.elements",
+      "id": "ex-node-elements-1",
+      "session": "s1",
+      "ts": 1766000011.1,
+      "data": {
+        "seq": 4,
+        "items": [
+          {
+            "n": 1,
+            "role": "button",
+            "name": "Wi-Fi",
+            "rect": { "x": 24, "y": 320, "w": 1032, "h": 140 },
+            "enabled": true,
+            "secure": false
+          }
+        ]
+      }
+    },
+    {
+      "type": "node.act",
+      "id": "ex-node-act-1",
+      "session": "s1",
+      "ts": 1766000011.2,
+      "data": {
+        "cmd_id": "cmd-1",
+        "line": "tap #1",
+        "mode": "background",
+        "element": {
+          "n": 1,
+          "role": "button",
+          "name": "Wi-Fi",
+          "rect": { "x": 24, "y": 320, "w": 1032, "h": 140 },
+          "enabled": true,
+          "secure": false
+        },
+        "expect_frame_seq": 4
+      }
+    },
+    {
+      "type": "node.result",
+      "id": "ex-node-result-1",
+      "session": "s1",
+      "ts": 1766000011.3,
+      "data": {
+        "cmd_id": "cmd-1",
+        "ok": true,
+        "observed_via": "ax-press",
+        "error": null,
+        "detail": "Tapped #1 Wi-Fi"
+      }
+    },
+    {
+      "type": "node.state",
+      "id": "ex-node-state-1",
+      "session": "s1",
+      "ts": 1766000011.4,
+      "data": {
+        "foreground_app": "com.android.settings",
+        "held": [],
+        "locked": false
+      }
+    },
+    {
+      "type": "node.nack",
+      "id": "ex-node-nack-1",
+      "session": "s1",
+      "ts": 1766000012.0,
+      "data": {
+        "scope": "escape",
+        "released": ["ctrl", "left"]
+      }
+    },
+    {
+      "type": "node.frame.meta",
+      "id": "ex-node-frame-meta-1",
+      "session": "s1",
+      "ts": 1766000011.05,
+      "data": {
+        "seq": 4,
+        "width": 576,
+        "height": 1280,
+        "changed_rect": { "x": 0, "y": 200, "w": 576, "h": 300 },
+        "captured": true,
+        "scope": "private"
+      }
+    }
+  ]
+}
