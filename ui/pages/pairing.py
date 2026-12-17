@@ -9,7 +9,7 @@ from typing import Callable
 import urllib.parse
 
 from crypto_utils import format_fingerprint, make_qr_image
-from ui.components import ModernCard, PrimaryButton, ScrollableFrame, SecondaryButton
+from ui.components import ConfirmDialog, ModernCard, PrimaryButton, ScrollableFrame, SecondaryButton, Tooltip
 from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
 
 
@@ -22,6 +22,9 @@ class PairingPage:
         self._qr_tk = None
         self._last_uri = ""
         self._stacked: bool | None = None
+        self._revealed = False
+        self._last_pin = ""
+        self._last_device_count = len(self.ctrl.get_devices() or []) if hasattr(self.ctrl, "get_devices") else 0
         self._build()
 
     def _build(self):
@@ -54,19 +57,21 @@ class PairingPage:
         pin_box = ModernCard(self.left, bg=p.CARD, border=p.ACCENT, padx=16, pady=12)
         pin_box.pack(fill="x", pady=(0, SPACE_MD))
         tk.Label(pin_box, text="PAIRING PIN", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8, bold=True)).pack(anchor="center")
-        self.pin_lbl = tk.Label(pin_box, text="------", bg=p.CARD, fg=p.ACCENT, font=theme_mgr.font(26, bold=True, mono=True))
+        self.pin_lbl = tk.Label(pin_box, text="••••••", bg=p.CARD, fg=p.ACCENT, font=theme_mgr.font(26, bold=True, mono=True))
         self.pin_lbl.pack(pady=(2, 2))
-        self.win_lbl = tk.Label(pin_box, text="Always ready", bg=p.CARD, fg=p.GOOD, font=theme_mgr.font(9))
+        self.win_lbl = tk.Label(pin_box, text="Hidden for security", bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(9))
         self.win_lbl.pack()
 
         btn_row = tk.Frame(self.left, bg=p.SURFACE)
         btn_row.pack(fill="x", pady=(0, SPACE_MD))
         self._btn_row = btn_row
-        self._pair_btns = [
-            PrimaryButton(btn_row, "🔓 2-Min Window", self._open_window, padx=10, pady=6, size=9),
-            SecondaryButton(btn_row, "📋 Copy Link", self._copy_link, padx=10, pady=6, size=9),
-            SecondaryButton(btn_row, "📄 Copy PIN", self._copy_pin, padx=10, pady=6, size=9),
-        ]
+        self._reveal_btn = PrimaryButton(btn_row, "◎ Reveal (2 Min)", self._open_window, padx=10, pady=6, size=9)
+        self._copy_link_btn = SecondaryButton(btn_row, "▤ Copy Link", self._copy_link, padx=10, pady=6, size=9)
+        self._copy_pin_btn = SecondaryButton(btn_row, "◈ Copy PIN", self._copy_pin, padx=10, pady=6, size=9)
+        Tooltip(self._reveal_btn, "Open a 2-minute pairing window and reveal PIN + QR")
+        Tooltip(self._copy_link_btn, "Copy pairing URI (requires revealed 2-minute window)")
+        Tooltip(self._copy_pin_btn, "Copy 6-digit pairing PIN (requires revealed 2-minute window)")
+        self._pair_btns = [self._reveal_btn, self._copy_link_btn, self._copy_pin_btn]
         for b in self._pair_btns:
             b.pack(side="left", padx=(0, SPACE_SM), pady=2)
 
@@ -148,15 +153,53 @@ class PairingPage:
             params.append(("r", relay))
         return "rpc://pair?" + urllib.parse.urlencode(params)
 
-    def refresh_countdown(self):
+    def _sync_secret_visibility(self, info: dict) -> bool:
         p = theme_mgr.palette
-        info = self.ctrl.get_pairing_info()
+        cur_pin = str(info.get("pin") or "")
         left = int(info.get("pairing_left", 0) or 0)
-        self.pin_lbl.configure(text=info.get("pin") or "------")
-        self.win_lbl.configure(
-            text=f"Pairing window open: {left}s remaining" if left > 0 else "Always ready to pair",
-            fg=p.GOOD if left > 0 else p.MUTED,
-        )
+        cur_count = len(self.ctrl.get_devices() or []) if hasattr(self.ctrl, "get_devices") else self._last_device_count
+        # Auto-hide whenever a pairing succeeds (device added or PIN rotated) or the 2-min window expires.
+        if cur_count > self._last_device_count or (self._last_pin and cur_pin and cur_pin != self._last_pin):
+            self._revealed = False
+        self._last_device_count = cur_count
+        if left <= 0:
+            self._revealed = False
+
+        visible = bool(self._revealed and left > 0)
+        if visible:
+            self._last_pin = cur_pin
+            self.pin_lbl.configure(text=cur_pin or "------", fg=p.ACCENT)
+            self.win_lbl.configure(text=f"Pairing window open: {left}s remaining", fg=p.GOOD)
+            self._reveal_btn.configure(text="↻ Reset 2-Min Window")
+            self._copy_link_btn.configure(state="normal")
+            self._copy_pin_btn.configure(state="normal")
+        else:
+            self._last_pin = cur_pin
+            self._last_uri = ""
+            self._qr_tk = None
+            self.pin_lbl.configure(text="••••••", fg=p.MUTED)
+            self.win_lbl.configure(
+                text="Hidden — click Reveal to open a 2-minute pairing window",
+                fg=p.MUTED,
+            )
+            self._reveal_btn.configure(text="◎ Reveal (2 Min)")
+            self._copy_link_btn.configure(state="disabled")
+            self._copy_pin_btn.configure(state="disabled")
+            self.qr_lbl.configure(
+                image="",
+                text="🔒 Pairing QR Hidden\n\nClick 'Reveal (2 Min)' on the left\nto display QR & PIN safely.",
+                fg=p.MUTED,
+                font=theme_mgr.font(9),
+                pady=24,
+            )
+        return visible
+
+    def refresh_countdown(self):
+        info = self.ctrl.get_pairing_info()
+        was_revealed = self._revealed
+        visible = self._sync_secret_visibility(info)
+        if was_revealed and not visible:
+            self._last_uri = ""
 
     def refresh(self):
         info = self.ctrl.get_pairing_info()
@@ -169,7 +212,7 @@ class PairingPage:
             self.banner_title.configure(text="No Phone Paired Yet — Let's Connect Your Device")
             self.back_btn.pack_forget()
 
-        self.refresh_countdown()
+        visible = self._sync_secret_visibility(info)
         ips = info.get("ips") or []
         ip_line = ", ".join(ips) if ips else "Check Wi-Fi / ipconfig"
         fp = (info.get("cert_fp") or "").strip()
@@ -181,6 +224,8 @@ class PairingPage:
         self.detail_labels["tls_fp"].configure(text=fp_line)
         self.detail_labels["relay"].configure(text=f"{relay} ({info.get('relay_state', 'Disabled')})")
 
+        if not visible:
+            return
         pair_uri = self._build_pair_uri(info)
         if pair_uri != self._last_uri:
             self._last_uri = pair_uri
@@ -190,22 +235,42 @@ class PairingPage:
                 qr_img = make_qr_image(pair_uri, box_size=5, border=2)
                 if qr_img is not None:
                     self._qr_tk = ImageTk.PhotoImage(qr_img)
-                    self.qr_lbl.configure(image=self._qr_tk, text="")
+                    self.qr_lbl.configure(image=self._qr_tk, text="", pady=0)
             except Exception:
                 pass
 
     def _open_window(self):
         self.ctrl.open_pairing_window()
+        self._revealed = True
+        self._last_uri = ""
         self.refresh()
-        self.on_toast("Pairing window opened for 2 minutes", "good")
+        self.on_toast("Pairing PIN & QR revealed for 2 minutes", "good")
+
+    def _confirm_copy(self, kind: str) -> bool:
+        if not self._revealed:
+            self.on_toast("Click Reveal (2 Min) before copying pairing credentials", "warn")
+            return False
+        if self.parent.winfo_viewable():
+            return bool(ConfirmDialog.ask(
+                self.parent,
+                f"Copy Pairing {kind}?",
+                f"The pairing {kind} grants remote device pairing access to this PC. "
+                "Only copy or share it with a device you trust.",
+                confirm_text=f"Copy {kind}",
+            ))
+        return True
 
     def _copy_link(self):
+        if not self._confirm_copy("Link"):
+            return
         uri = self._last_uri or self._build_pair_uri(self.ctrl.get_pairing_info())
         self.parent.clipboard_clear()
         self.parent.clipboard_append(uri)
         self.on_toast("Pairing link copied to clipboard", "good")
 
     def _copy_pin(self):
+        if not self._confirm_copy("PIN"):
+            return
         pin = str(self.ctrl.get_pairing_info().get("pin") or "")
         if pin:
             self.parent.clipboard_clear()

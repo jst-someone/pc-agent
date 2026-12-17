@@ -40,7 +40,6 @@ DEFAULT_UI_PREFS = {
     "window_bounds": {"w": 1140, "h": 740, "x": None, "y": None, "maximized": False},
     "downloads_dir": "",
     "notifications": {
-        "disconnected": True,
         "file_received": True,
         "file_sent": True,
         "sms": True,
@@ -88,7 +87,9 @@ class PairingManager:
         self._fails = int(self.data.get("failed_pins", 0) or 0)
         self._locked_until = float(self.data.get("locked_until", 0.0) or 0.0)
         self.current_pin = self._new_pin()
-        self._pairing_open_until = time.time() + PAIRING_WINDOW_SECONDS
+        # Keep pairing open briefly only before first device is paired; once paired,
+        # require an explicit 2-minute window trigger from the UI.
+        self._pairing_open_until = 0.0 if self.data.get("devices") else (time.time() + PAIRING_WINDOW_SECONDS)
         self._last_seen_write: dict[str, float] = {}
 
     def open_pairing_window(self, seconds: int = PAIRING_WINDOW_SECONDS) -> int:

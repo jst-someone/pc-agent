@@ -4,6 +4,7 @@ folder access limits, duplicate cleanup, and ConfirmDialog protection.
 """
 from __future__ import annotations
 
+import os
 import tkinter as tk
 from tkinter import filedialog, ttk
 from typing import Callable
@@ -21,8 +22,25 @@ from ui.components import (
     SectionHeader,
     StatusBadge,
     ToggleSwitch,
+    Tooltip,
+    friendly_device_name,
 )
 from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
+
+
+_PRESET_LABELS = {
+    "view_only": "View-Only",
+    "standard": "Standard",
+    "full": "Full Access",
+}
+_LABEL_TO_PRESET = {v: k for k, v in _PRESET_LABELS.items()}
+_EXPIRY_LABELS = {
+    0: "Never (no expiry)",
+    7: "7 days",
+    30: "30 days",
+    90: "90 days",
+}
+_LABEL_TO_EXPIRY = {v: k for k, v in _EXPIRY_LABELS.items()}
 
 
 class DevicesPage:
@@ -33,6 +51,7 @@ class DevicesPage:
         self.on_toast = on_toast
         self.on_changed = on_changed
         self._narrow = False
+        self._search_q = ""
         self._build()
 
     def _build(self):
@@ -72,18 +91,32 @@ class DevicesPage:
         self._p_grp = tk.Frame(row2, bg=p.SURFACE)
         self._p_grp.pack(side="left", padx=(0, SPACE_MD), pady=2)
         tk.Label(self._p_grp, text="Default Preset:", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9)).pack(side="left", padx=(0, 6))
-        self.preset_var = tk.StringVar(value="standard")
-        p_cb = ttk.Combobox(self._p_grp, textvariable=self.preset_var, values=["view_only", "standard", "full"], state="readonly", width=12)
+        self.preset_var = tk.StringVar(value="Standard")
+        p_cb = ttk.Combobox(
+            self._p_grp,
+            textvariable=self.preset_var,
+            values=list(_PRESET_LABELS.values()),
+            state="readonly",
+            width=14,
+        )
         p_cb.pack(side="left")
-        p_cb.bind("<<ComboboxSelected>>", lambda _e: self.ctrl.update_security(default_preset=self.preset_var.get()))
+        p_cb.bind("<<ComboboxSelected>>", self._on_preset_policy_change)
+        Tooltip(p_cb, "Permission level assigned to newly paired phones")
 
         self._e_grp = tk.Frame(row2, bg=p.SURFACE)
         self._e_grp.pack(side="left", pady=2)
-        tk.Label(self._e_grp, text="Token Expiry (days, 0=Never):", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9)).pack(side="left", padx=(0, 6))
-        self.exp_var = tk.StringVar(value="0")
-        e_cb = ttk.Combobox(self._e_grp, textvariable=self.exp_var, values=["0", "7", "30", "90"], state="readonly", width=7)
+        tk.Label(self._e_grp, text="Token Expiry:", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9)).pack(side="left", padx=(0, 6))
+        self.exp_var = tk.StringVar(value="Never (no expiry)")
+        e_cb = ttk.Combobox(
+            self._e_grp,
+            textvariable=self.exp_var,
+            values=list(_EXPIRY_LABELS.values()),
+            state="readonly",
+            width=17,
+        )
         e_cb.pack(side="left")
-        e_cb.bind("<<ComboboxSelected>>", lambda _e: self.ctrl.update_security(default_expiry_days=int(self.exp_var.get())))
+        e_cb.bind("<<ComboboxSelected>>", self._on_expiry_policy_change)
+        Tooltip(e_cb, "Automatically expire pairing tokens after N days")
 
         f_row = tk.Frame(sec_card, bg=p.SURFACE)
         f_row.pack(fill="x", pady=(4, 0))
@@ -91,7 +124,38 @@ class DevicesPage:
             f_row, text="Allowed Folders: All drives", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9), anchor="w"
         )
         self.folders_lbl.pack(side="left", fill="x", expand=True)
-        SecondaryButton(f_row, "Allowed Folders...", self._open_folders_dialog, padx=12, pady=5, size=9).pack(side="right", padx=(SPACE_SM, 0))
+        folders_btn = SecondaryButton(f_row, "Allowed Folders...", self._open_folders_dialog, padx=12, pady=5, size=9)
+        folders_btn.pack(side="right", padx=(SPACE_SM, 0))
+        Tooltip(folders_btn, "Choose which folders paired phones can browse")
+
+        self._risk_banner = tk.Frame(
+            sec_card,
+            bg=p.WARN_BG,
+            padx=10,
+            pady=8,
+            highlightbackground=p.WARN,
+            highlightthickness=1,
+        )
+        self._risk_lbl = tk.Label(
+            self._risk_banner,
+            text="",
+            bg=p.WARN_BG,
+            fg=p.WARN,
+            font=theme_mgr.font(9, bold=True),
+            anchor="w",
+            justify="left",
+        )
+        self._risk_lbl.pack(side="left", fill="x", expand=True, padx=(0, SPACE_SM))
+        safer_btn = SecondaryButton(
+            self._risk_banner,
+            "Apply Safer Policy",
+            self._apply_safer_policy,
+            padx=10,
+            pady=4,
+            size=9,
+        )
+        safer_btn.pack(side="right")
+        Tooltip(safer_btn, "Set 30-day token expiry and restrict mobile browsing to Downloads")
 
         # Paired Devices Container
         dev_card = ModernCard(root, bg=p.SURFACE, padx=18, pady=14)
@@ -121,6 +185,26 @@ class DevicesPage:
                 self._e_grp.pack(side="left", pady=2)
             self.refresh()
 
+    def _on_preset_policy_change(self, _e=None):
+        key = _LABEL_TO_PRESET.get(self.preset_var.get(), "standard")
+        self.ctrl.update_security(default_preset=key)
+        self.on_toast(f"Default preset set to {_PRESET_LABELS.get(key, key)}", "good")
+
+    def _on_expiry_policy_change(self, _e=None):
+        days = _LABEL_TO_EXPIRY.get(self.exp_var.get(), 0)
+        self.ctrl.update_security(default_expiry_days=int(days))
+        self.refresh()
+
+    def _apply_safer_policy(self):
+        dl_dir = str(self.ctrl.get_downloads_dir() or os.path.join(os.path.expanduser("~"), "Downloads"))
+        self.ctrl.update_security(default_expiry_days=30, allowed_folders=[dl_dir])
+        self.on_toast("Applied safer policy (30-day token expiry + Downloads only)", "good")
+        self.refresh()
+
+    def filter_devices(self, query: str):
+        self._search_q = (query or "").strip().lower()
+        self.refresh()
+
     def refresh(self):
         p = theme_mgr.palette
         sec = self.ctrl.get_security()
@@ -131,25 +215,48 @@ class DevicesPage:
         )
         self.sw_approval.set(bool(sec.get("require_approval", True)))
         self.sw_readonly.set(bool(sec.get("file_read_only", False)))
-        self.preset_var.set(str(sec.get("default_preset", "standard")))
-        self.exp_var.set(str(int(sec.get("default_expiry_days", 0) or 0)))
+        raw_preset = str(sec.get("default_preset", "standard") or "standard").lower()
+        self.preset_var.set(_PRESET_LABELS.get(raw_preset, raw_preset.replace("_", " ").title()))
+        exp_days = int(sec.get("default_expiry_days", 0) or 0)
+        self.exp_var.set(_EXPIRY_LABELS.get(exp_days, f"{exp_days} days"))
         folders = sec.get("allowed_folders") or []
         self.folders_lbl.configure(
-            text="Allowed Folders: " + (", ".join(folders) if folders else "All drives (unrestricted)")
+            text="Allowed Folders: " + (", ".join(folders) if folders else "All drives (unrestricted)"),
+            fg=p.WARN if not folders else p.MUTED,
         )
+
+        risks: list[str] = []
+        if not folders:
+            risks.append("All drives unrestricted")
+        if exp_days <= 0:
+            risks.append("Tokens never expire")
+        if risks:
+            self._risk_lbl.configure(text="⚠ Security notice: " + " • ".join(risks))
+            if not self._risk_banner.winfo_manager():
+                self._risk_banner.pack(fill="x", pady=(8, 0))
+        elif self._risk_banner.winfo_manager():
+            self._risk_banner.pack_forget()
 
         for w in self.list_wrap.winfo_children():
             w.destroy()
 
         devices = self.ctrl.get_devices()
+        if self._search_q:
+            devices = [
+                d for d in devices
+                if self._search_q in (
+                    f"{d.get('name', '')} {' '.join(friendly_device_name(d.get('name', '')))} "
+                    f"{d.get('id', '')} {d.get('preset', '')}"
+                ).lower()
+            ]
         if not devices:
             EmptyState(
                 self.list_wrap,
-                "🛡️",
-                "No devices paired",
-                "Open Pairing & Connection Details to scan the QR code or enter PIN on your phone.",
-                action_text="Pair a Phone",
-                action_cmd=lambda: self.on_navigate("pairing"),
+                "⛨",
+                "No matching devices" if self._search_q else "No devices paired",
+                "Try a different search query." if self._search_q else "Open Pairing to scan the QR code or enter PIN on your phone.",
+                action_text=None if self._search_q else "Pair a Phone",
+                action_cmd=None if self._search_q else (lambda: self.on_navigate("pairing")),
                 bg=p.SURFACE,
             ).pack(fill="x")
             return

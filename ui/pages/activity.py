@@ -4,7 +4,11 @@ Phone Link, and security updates.
 """
 from __future__ import annotations
 
+import csv
+import datetime
+import json
 import tkinter as tk
+from tkinter import filedialog
 from typing import Callable
 
 from ui.components import (
@@ -16,8 +20,67 @@ from ui.components import (
     SecondaryButton,
     SectionHeader,
     StatusBadge,
+    Tooltip,
 )
 from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
+
+_EVENT_LABELS = {
+    "session_start": "Connected",
+    "session_end": "Disconnected",
+    "network_online": "Network online",
+    "network_offline": "Network offline",
+    "agent_start": "Agent started",
+    "agent_stop": "Agent stopped",
+    "file_upload": "File received",
+    "file_download": "File sent",
+    "file_error": "File error",
+    "pair_success": "Device paired",
+    "pair_fail": "Pairing failed",
+    "device_revoke": "Device revoked",
+    "security_update": "Security updated",
+    "phone_link": "Phone Link",
+}
+_FLAPPING_KINDS = {"session_start", "session_end", "network_online", "network_offline"}
+
+
+def friendly_event_label(kind: str) -> str:
+    k = (kind or "event").strip().lower()
+    return _EVENT_LABELS.get(k, k.replace("_", " ").capitalize())
+
+
+def collapse_activity_events(items: list[dict]) -> list[dict]:
+    """Collapse consecutive repeated events (such as connect/disconnect flapping)."""
+    out: list[dict] = []
+    for it in items:
+        kind = str(it.get("kind", "event")).lower()
+        detail = str(it.get("detail", ""))
+        ts = str(it.get("ts", ""))
+        if out:
+            prev = out[-1]
+            same_event = prev["kind"] == kind and prev["detail"] == detail
+            flapping_pair = (
+                kind in _FLAPPING_KINDS
+                and prev["kind"] in _FLAPPING_KINDS
+                and (
+                    (kind in {"session_start", "session_end"} and prev["kind"] in {"session_start", "session_end"})
+                    or (kind in {"network_online", "network_offline"} and prev["kind"] in {"network_online", "network_offline"})
+                )
+            )
+            if same_event or flapping_pair:
+                prev["count"] += 1
+                prev["last_ts"] = ts or prev["last_ts"]
+                if flapping_pair and prev["kind"] != kind:
+                    prev["flapping"] = True
+                continue
+        out.append({
+            "kind": kind,
+            "detail": detail,
+            "ts": ts,
+            "last_ts": ts,
+            "count": 1,
+            "flapping": False,
+        })
+    return out
 
 
 class ActivityPage:
@@ -37,7 +100,12 @@ class ActivityPage:
 
         hdr = SectionHeader(card, "Activity Log", "Live events, file transfers, and security audit trail", bg=p.SURFACE, size=12)
         hdr.pack(fill="x", pady=(0, SPACE_SM))
-        SecondaryButton(hdr.actions, "↻ Refresh", self.refresh, padx=10, pady=4, size=9).pack(side="right")
+        ref_btn = SecondaryButton(hdr.actions, "↻ Refresh", self.refresh, padx=10, pady=4, size=9)
+        ref_btn.pack(side="right")
+        Tooltip(ref_btn, "Reload recent activity log")
+        exp_btn = SecondaryButton(hdr.actions, "Export...", self._export_log, padx=10, pady=4, size=9)
+        exp_btn.pack(side="right", padx=(0, SPACE_SM))
+        Tooltip(exp_btn, "Save visible activity entries as CSV or JSON")
 
         tools = tk.Frame(card, bg=p.SURFACE)
         tools.pack(fill="x", pady=(0, SPACE_SM))
@@ -119,39 +187,49 @@ class ActivityPage:
         for w in wrap.winfo_children():
             w.destroy()
 
+        self._visible_items = []
         items = self.ctrl.get_activity(120) if hasattr(self.ctrl, "get_activity") else []
         filtered = []
         for it in reversed(items):
             kind = str(it.get("kind", "")).lower()
+            label = friendly_event_label(kind).lower()
             detail = str(it.get("detail", ""))
             ts = str(it.get("ts", ""))
             if not self._matches_filter(kind, self.filter_kind):
                 continue
-            if self.search_query and self.search_query not in f"{kind} {detail} {ts}".lower():
+            if self.search_query and self.search_query not in f"{kind} {label} {detail} {ts}".lower():
                 continue
             filtered.append(it)
 
         if not filtered:
             EmptyState(
                 wrap,
-                "📜",
+                "≡",
                 "No matching activity events",
                 "Try clearing filters or start a session / file transfer.",
                 bg=p.SURFACE,
             ).pack(fill="x")
             return
 
-        for item in filtered[:80]:
-            kind = str(item.get("kind", "event")).lower()
+        grouped = collapse_activity_events(filtered[:160])
+        self._visible_items = grouped
+
+        for item in grouped[:80]:
+            kind = item["kind"]
             row = tk.Frame(wrap, bg=p.CARD, padx=12, pady=8, highlightbackground=p.BORDER, highlightthickness=1)
             row.pack(fill="x", pady=3)
-            tone = "good" if "start" in kind or "file" in kind else (
-                "warn" if "end" in kind or "revoke" in kind else ("bad" if "error" in kind or "fail" in kind else "neutral")
+            tone = "good" if "start" in kind or "file" in kind or "online" in kind or "pair_success" in kind else (
+                "warn" if "end" in kind or "revoke" in kind or "offline" in kind or item["flapping"]
+                else ("bad" if "error" in kind or "fail" in kind else "neutral")
             )
-            StatusBadge(row, kind, tone=tone, size=8).pack(side="left", padx=(0, SPACE_SM))
+            badge_text = "Connection flapped" if item["flapping"] else friendly_event_label(kind)
+            StatusBadge(row, badge_text, tone=tone, size=8).pack(side="left", padx=(0, SPACE_SM))
+            detail_txt = str(item.get("detail", ""))
+            if item["count"] > 1:
+                detail_txt = f"{detail_txt} (×{item['count']})" if detail_txt else f"(×{item['count']})"
             tk.Label(
                 row,
-                text=str(item.get("detail", "")),
+                text=detail_txt,
                 bg=p.CARD,
                 fg=p.FG,
                 font=theme_mgr.font(9),
@@ -159,6 +237,44 @@ class ActivityPage:
                 justify="left",
                 wraplength=self._wrap_w,
             ).pack(side="left", fill="x", expand=True)
+            ts_txt = str(item.get("ts", ""))
+            if item["count"] > 1 and item.get("last_ts") and item["last_ts"] != ts_txt:
+                ts_txt = f"{ts_txt} ({item['count']} events)"
             tk.Label(
-                row, text=str(item.get("ts", "")), bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8)
+                row, text=ts_txt, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="e"
             ).pack(side="right", padx=(SPACE_SM, 0))
+
+    def _export_log(self):
+        rows = getattr(self, "_visible_items", None) or []
+        if not rows:
+            self.on_toast("No activity events to export", "warn")
+            return
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = filedialog.asksaveasfilename(
+            parent=self.parent,
+            title="Export Activity Log",
+            initialfile=f"pc-helper-activity-{stamp}.csv",
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv"), ("JSON files", "*.json")],
+        )
+        if not path:
+            return
+        try:
+            if path.lower().endswith(".json"):
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(rows, fh, indent=2, ensure_ascii=False)
+            else:
+                with open(path, "w", encoding="utf-8", newline="") as fh:
+                    w = csv.writer(fh)
+                    w.writerow(["Timestamp", "Event", "Kind", "Detail", "Count"])
+                    for it in rows:
+                        w.writerow([
+                            it.get("ts", ""),
+                            "Connection flapped" if it.get("flapping") else friendly_event_label(it.get("kind", "")),
+                            it.get("kind", ""),
+                            it.get("detail", ""),
+                            it.get("count", 1),
+                        ])
+            self.on_toast("Activity log exported", "good")
+        except Exception as exc:
+            self.on_toast(f"Export failed: {exc}", "bad")
