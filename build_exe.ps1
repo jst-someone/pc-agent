@@ -58,11 +58,19 @@ python -m PyInstaller `
     --copy-metadata keyring `
     --hidden-import sounddevice `
     --hidden-import webrtcvad `
-    --collect-all openwakeword `
     --hidden-import mss `
     --hidden-import pyautogui `
     --hidden-import numpy `
     --hidden-import send2trash `
+    --exclude-module openwakeword `
+    --exclude-module onnxruntime `
+    --exclude-module scipy `
+    --exclude-module sklearn `
+    --exclude-module matplotlib `
+    --exclude-module pandas `
+    --exclude-module torch `
+    --exclude-module pytest `
+    --exclude-module tkinter.test `
     agent.py
 
 if ($LASTEXITCODE -ne 0) {

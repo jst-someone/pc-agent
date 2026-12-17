@@ -1,7 +1,7 @@
 # AI Voice & Screen Assistant — Architecture & Design Decisions
 
 Date: 2026-12-17  
-Status: Phase 0 baseline recorded before implementation.
+Status: Phases 0–5 complete + Groups A/B post-review hardening & trimmed packaging verified.
 
 ---
 
@@ -45,3 +45,20 @@ Status: Phase 0 baseline recorded before implementation.
 - **Verified**: `uiautomation 2.0.29` and `comtypes 1.5.0` installed on Python 3.14.5 (`win32`).
 - **Finding**: Native Win32 `EDIT` / `BUTTON` / `STATIC` controls (including when hosted inside a Tkinter window) expose full `ValuePattern.SetValue`, `InvokePattern`, and Control View text names via Windows UIA. Calling `IUIAutomationInvokePattern::Invoke()` across COM against a `Button` child parented by Tk's `TkChild` frame can return `COMError -2147220991` (`CONNECT_E_CANNOTCONNECT`), whereas standard Win32 `PostMessageW(hwnd, BM_CLICK, 0, 0)` triggers the button cleanly without moving the real cursor or changing the foreground window.
 - **Decision**: `WindowsUIABackend` attempts standard UIA patterns first (`Invoke`, `Toggle`, `ExpandCollapse`, `SelectionItem`, `Value.SetValue`, `SetFocus`), and falls back to background `BM_CLICK` (`PostMessageW`) strictly when a native `Button` `NativeWindowHandle` raises `COMError` on `Invoke()` — never touching `SetCursorPos`, `SendInput`, or foreground focus in `background` mode.
+
+
+---
+
+## D09 — Phase 2/5 Voice & TTS (`WindowsSpeechWakeEngine` + External Kokoro-82M)
+- **Finding**: Bundling `openwakeword` ONNX models (`--collect-all openwakeword`) forced `scipy` (109.7 MB), `sklearn` (42.5 MB), and `onnxruntime` (52.5 MB) into `RemotePCAgent.exe` (175–183 MB) and had no built-in `"hey onyx"` / `"onyx"` model. Meanwhile Kokoro-82M runs cleanly in a dedicated virtual environment via configured `tts_python` subprocess, and Windows built-in `System.Speech.Recognition` recognizes custom phrases offline with 0 MB bundle overhead.
+- **Decision**: Implement `WindowsSpeechWakeEngine` (`assistant/voice/wake.py`) using a compiled persistent C# `System.Speech.Recognition` worker fed via stdin audio pipe (`hey onyx` / `onyx`, `wake_engine = "sapi"` default), alongside `Ctrl+Space` floating `QuickCommandBar` (`ui/quick_command_bar.py`). Route TTS through external Kokoro-82M (`tts_python`) with automatic Windows SAPI fallback when Kokoro runtime is unavailable.
+
+## D10 — Real Click-Through Win32 Overlay (`WindowsOverlay`) Without Tkinter
+- **Finding**: Keeping `assistant/` strictly Tkinter-free (`D06`) originally left `assistant/pc/overlay.py` with only `FakeOverlay`.
+- **Decision**: Implement `WindowsOverlay` in `assistant/pc/overlay.py` using pure `ctypes` Win32 GDI/User32 layered topmost click-through windows (`WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` with `LWA_COLORKEY` and `WM_NCHITTEST -> HTTRANSPARENT`), supporting `point`, `circle`, `arrow`, and `highlight` + pill labels, password-field bounding-box exclusion (`set_excluded_rects`), and immediate clear on stop / task end (`FakeOverlay` retained for unit tests). Keep `ui/assistant_overlay.py` as a compatibility alias.
+
+## D11 — Master Switch Default & Explicit Persistence
+- **Decision**: Fresh start keeps the Master Switch `OFF` (`AssistantSettings.enabled = False`). Timed sessions (`15m` / `1h`) show a live remaining countdown (`Xm YYs left`) and do not persist `enabled = True` across restarts; only explicit `"Until turned off"` selection persists `enabled = True` (and turning OFF clears it).
+
+## D12 — Packaging & Bundle Trimming
+- **Decision**: Exclude `openwakeword`, `onnxruntime`, `scipy`, `sklearn`, `matplotlib`, `pandas`, `torch`, `pytest`, and `tkinter.test` from `build_exe.ps1` since built-in SAPI wake and external `tts_python` Kokoro worker require zero heavy ML packages in the standalone binary. Reduces `RemotePCAgent.exe` from 183 MB to 43.77 MB and `PC_Helper_Setup.exe` from 214 MB to 74.04 MB while keeping full functionality.
