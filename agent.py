@@ -757,6 +757,7 @@ async def _dispatch_android_tool(tool_name: str, args: dict) -> dict:
 
 assistant_hub: AssistantHub | None = None
 _pc_ai_session: ClientSession | None = None
+_app_controller_ref = None
 _voice_pipeline = None
 _voice_hotkey = None
 _kill_switch: Win32KillSwitchMonitor | None = None
@@ -949,10 +950,28 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
         sess = await _ensure_pc_ai_session(hub)
         _assistant_ui_cache["latest_say"] = f'Heard: "{text}"'
         main_app_ui.notify_event("ai:say")
-        await hub._handle_task_start(
+        # Voice commands should execute real safe tools ("background") rather than silent "dry-run" no-ops.
+        exec_mode = "background" if (sess.mode == "dry-run" and origin in ("wake", "voice")) else sess.mode
+        env_res = await hub._handle_task_start(
             sess,
-            {"text": text, "origin": origin, "target": "pc", "mode": sess.mode, "lang": lang or "auto"},
+            {"text": text, "origin": origin, "target": "pc", "mode": exec_mode, "lang": lang or "auto"},
         )
+        if isinstance(env_res, dict) and env_res.get("type") == "ai.error":
+            err_data = env_res.get("data") or {}
+            err_code = str(err_data.get("code") or "")
+            err_msg = str(err_data.get("message") or "Could not run command.")
+            _assistant_ui_cache["latest_say"] = err_msg
+            main_app_ui.notify_event("ai:error")
+            if _voice_pipeline is not None:
+                try:
+                    _voice_pipeline.tts.speak(err_msg, lang=lang or "en")
+                except Exception:
+                    pass
+            if err_code == "assistant_disabled" and _app_controller_ref is not None:
+                try:
+                    main_app_ui.open_quick_command(_app_controller_ref)
+                except Exception:
+                    pass
 
     async def _on_local_stop() -> None:
         await hub.stop_all(reason="voice_stop_phrase")
@@ -2375,6 +2394,8 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
             loop.call_soon_threadsafe(stop.set)
 
     app_controller = _AppController()
+    global _app_controller_ref
+    _app_controller_ref = app_controller
     _open_app = lambda target_view=None: main_app_ui.open_window(app_controller, target_view=target_view)
 
     def _show_pin_from_tray():

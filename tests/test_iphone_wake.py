@@ -11,7 +11,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from assistant.providers.base import TranscriptionResult
+from unittest.mock import patch
+
+from assistant.providers.base import ProviderError, TranscriptionResult
 from assistant.providers.fake import FakeProvider
 from assistant.voice import (
     CHUNK_BYTES,
@@ -148,6 +150,44 @@ class IphoneWakeTests(unittest.TestCase):
                 self.assertGreaterEqual(hits[0], 0.72)
             finally:
                 eng.stop()
+
+    def test_provider_error_exposes_message_and_pipeline_recovers_on_stt_failure(self):
+        err = ProviderError("Gemini unreachable")
+        self.assertEqual(err.message, "Gemini unreachable")
+
+        class _FailingProvider(FakeProvider):
+            async def transcribe(self, **kwargs):
+                raise ProviderError("DNS timeout")
+
+        transcripts: list[tuple[str, str, str]] = []
+        tts = FakeTTS()
+        source = FakeAudioSource()
+        wake = FakeWakeEngine()
+
+        async def _run():
+            async def _on_transcript(text: str, origin: str, lang: str):
+                transcripts.append((text, origin, lang))
+
+            pipeline = VoicePipeline(
+                provider=_FailingProvider(),
+                audio_source=source,
+                wake_engine=wake,
+                tts=tts,
+                on_transcript=_on_transcript,
+                chime_enabled=False,
+            )
+            pipeline.listening = True
+            with patch("assistant.voice.wake.recognize_clip_sapi", return_value="check battery"):
+                await pipeline._handle_captured_clip(make_pcm16_speech_like(120), "voice", 0.9)
+            self.assertEqual(transcripts, [("check battery", "voice", "auto")])
+            self.assertEqual(pipeline.state, "listening")
+
+            with patch("assistant.voice.wake.recognize_clip_sapi", return_value=""):
+                await pipeline._handle_captured_clip(make_pcm16_speech_like(120), "voice", 0.9)
+            self.assertEqual(pipeline.state, "listening")
+            self.assertTrue(any("Gemini" in msg for msg, _lang in tts.spoken))
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

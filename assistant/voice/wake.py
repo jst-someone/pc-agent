@@ -509,10 +509,10 @@ class WindowsSpeechWakeEngine(WakeEngine):
         pre_roll = b"".join(list(self._ring)[-3:])  # up to 240ms before onset
         self._ring.append(pcm16)
 
-        trig_thresh = max(165.0, self._noise_floor * 2.35)
+        trig_thresh = max(125.0, self._noise_floor * 2.15)
         if not self._in_speech:
-            if rms < max(350.0, self._noise_floor * 1.7):
-                self._noise_floor = max(60.0, min(650.0, self._noise_floor * 0.94 + rms * 0.06))
+            if rms < max(340.0, self._noise_floor * 1.65):
+                self._noise_floor = max(55.0, min(600.0, self._noise_floor * 0.94 + rms * 0.06))
             if rms >= trig_thresh:
                 self._in_speech = True
                 self._speech_buf = bytearray(pre_roll + pcm16)
@@ -575,17 +575,97 @@ class WindowsSpeechWakeEngine(WakeEngine):
             self._pending_score = None
 
 
+def recognize_clip_sapi(pcm16: bytes) -> str:
+    """Offline Windows System.Speech dictation fallback when cloud Gemini STT is unreachable."""
+    if sys.platform != "win32" or len(pcm16) < 4800:
+        return ""
+    ps = r"""
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Speech
+$b64 = [Console]::In.ReadToEnd().Trim()
+if (-not $b64) { exit 0 }
+$raw = [Convert]::FromBase64String($b64)
+$pad = New-Object byte[] ($raw.Length + 12800)
+[Array]::Copy($raw, 0, $pad, 0, $raw.Length)
+$rec = $null
+foreach ($loc in @("en-US", "en-GB", "en-IN")) {
+    try { $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine([System.Globalization.CultureInfo]::new($loc)); break } catch { $rec = $null }
+}
+if ($rec -eq $null) {
+    $all = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+    if ($all.Count -eq 0) { exit 0 }
+    $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine($all[0])
+}
+$rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+$rec.InitialSilenceTimeout = [TimeSpan]::Zero
+$rec.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(250)
+$ms = New-Object System.IO.MemoryStream(,$pad)
+$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+$rec.SetInputToAudioStream($ms, $fmt)
+$r = $rec.Recognize()
+if ($r -ne $null -and $r.Text) { Write-Output $r.Text }
+$rec.Dispose()
+"""
+    try:
+        enc_ps = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+        b64_in = base64.b64encode(pcm16).decode("ascii")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc_ps],
+            input=b64_in,
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            creationflags=flags,
+        )
+        return (res.stdout or "").strip() if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _build_chime_wav(freq_hz: float = 880.0, ms: int = 95, sr: int = 16000) -> bytes:
+    import io
+    import math
+    import struct
+    import wave
+
+    n = int(sr * ms / 1000)
+    pcm = bytearray(n * 2)
+    for i in range(n):
+        env = math.sin(math.pi * i / max(1, n - 1))
+        val = int(7500 * env * (0.7 * math.sin(2 * math.pi * freq_hz * i / sr) + 0.3 * math.sin(2 * math.pi * (freq_hz * 1.5) * i / sr)))
+        struct.pack_into("<h", pcm, i * 2, val)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(pcm))
+    return buf.getvalue()
+
+
+_CHIME_WAV_CACHE: bytes | None = None
+
+
 def play_wake_chime() -> None:
-    """Plays a soft non-blocking wake chime on Windows; no-op on headless/other platforms."""
+    """Plays a soft two-tone Siri-style chime through real speakers/headphones on Windows."""
     if sys.platform != "win32":
         return
 
     def _beep() -> None:
+        global _CHIME_WAV_CACHE
         try:
             import winsound
 
-            winsound.Beep(880, 65)
+            if _CHIME_WAV_CACHE is None:
+                _CHIME_WAV_CACHE = _build_chime_wav()
+            winsound.PlaySound(_CHIME_WAV_CACHE, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
         except Exception:
-            pass
+            try:
+                import winsound
+
+                winsound.Beep(880, 65)
+            except Exception:
+                pass
 
     threading.Thread(target=_beep, daemon=True, name="wake-chime").start()

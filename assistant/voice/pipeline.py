@@ -261,12 +261,37 @@ class VoicePipeline:
                 return
 
         self._set_state("thinking", "Transcribing...")
-        res: TranscriptionResult = await self.provider.transcribe(
-            audio_pcm16=clip,
-            sample_rate=SAMPLE_RATE,
-            language_hint=self.language_hint,
-        )
-        raw_text = (res.text or "").strip()
+        raw_text = ""
+        detected_lang = self.language_hint or "en"
+        try:
+            res: TranscriptionResult = await self.provider.transcribe(
+                audio_pcm16=clip,
+                sample_rate=SAMPLE_RATE,
+                language_hint=self.language_hint,
+            )
+            raw_text = (res.text or "").strip()
+            detected_lang = res.language or detected_lang
+        except Exception as exc:
+            log.warning("Cloud STT failed (%s); trying offline SAPI fallback", exc)
+            try:
+                from assistant.voice.wake import recognize_clip_sapi
+
+                raw_text = await asyncio.to_thread(recognize_clip_sapi, clip)
+            except Exception:
+                raw_text = ""
+            if not raw_text:
+                if self.tts is not None:
+                    try:
+                        self.tts.speak("Could not reach Gemini — check internet and try again.", lang="en")
+                    except Exception:
+                        pass
+                if self._single_ptt_mode:
+                    self._single_ptt_mode = False
+                    await self.stop()
+                elif self.listening and not self.muted:
+                    self._set_state("listening", "STT offline — wake word active")
+                return
+
         clean_text = strip_wake_prefix(raw_text, self.wake_phrase) if origin == "wake" else raw_text
         if origin == "wake" and raw_text and not clean_text:
             # Two-turn iPhone Siri flow: user said "Hey Onyx" alone and paused — chime & listen for command!
@@ -290,11 +315,15 @@ class VoicePipeline:
             self.tts.stop()
             if self.on_local_stop is not None:
                 await self.on_local_stop()
-            self._set_state("listening", "Stopped active task")
+            if self._single_ptt_mode:
+                self._single_ptt_mode = False
+                await self.stop()
+            else:
+                self._set_state("listening", "Stopped active task")
             return
 
         if self.on_transcript is not None:
-            await self.on_transcript(clean_text, origin, res.language or "en")
+            await self.on_transcript(clean_text, origin, detected_lang)
 
         if self._single_ptt_mode:
             self._single_ptt_mode = False
