@@ -1138,8 +1138,8 @@ async def _stream_shell_command(ws, command: str, shell: str = "powershell", dev
             pass
 
 
-async def _stream_file_download(ws, raw_path: str, offset: int = 0, check_allowed: bool = True):
-    """Streams a local PC file to the phone in 64 KB DOWNLOAD_MAGIC-prefixed binary frames (supports offset resume)."""
+async def _stream_file_download(ws, raw_path: str, offset: int = 0, check_allowed: bool = True, is_relay: bool = False):
+    """Streams a local PC file to the phone in binary frames with backpressure (supports offset resume)."""
     global _active_transfers, _total_transfers
     _active_transfers += 1
     main_app_ui.notify_event("transfers")
@@ -1156,16 +1156,25 @@ async def _stream_file_download(ws, raw_path: str, offset: int = 0, check_allowe
             await ws.send(json.dumps({"type": "file_get_error", "reason": "File exceeds 2 GB limit"}))
             return
         start_pos = max(0, min(size, int(offset or 0)))
+        chunk_size = 32768 if is_relay else 65536
+        raw_sock = getattr(ws, "_inner", ws)
         await ws.send(json.dumps({"type": "file_get_start", "name": p.name, "size": size, "offset": start_pos}))
         with open(p, "rb") as f:
             if start_pos > 0:
                 f.seek(start_pos)
             while True:
-                chunk = await asyncio.to_thread(f.read, 65536)
+                if is_relay:
+                    transport = getattr(raw_sock, "transport", None)
+                    if transport is not None:
+                        waited = 0
+                        while transport.get_write_buffer_size() > 262_144 and waited < 200:
+                            await asyncio.sleep(0.015)
+                            waited += 1
+                chunk = await asyncio.to_thread(f.read, chunk_size)
                 if not chunk:
                     break
                 await ws.send(DOWNLOAD_MAGIC + chunk)
-                await asyncio.sleep(0)  # yield to keep input/screen responsive
+                await asyncio.sleep(0.002 if is_relay else 0)  # yield so PONGs & input stay responsive
         await ws.send(json.dumps({"type": "file_get_end", "name": p.name}))
         _total_transfers += 1
         _show_desktop_notification("Transfer Completed", f"Sent {p.name}", category="file_sent")
@@ -1263,7 +1272,8 @@ async def handle_client(ws, is_relay: bool = False):
         try:
             while True:
                 await asyncio.sleep(5.0)
-                if authed and is_relay and (time.monotonic() - last_rx[0]) > 135.0:
+                transfer_busy = receiver.is_active or (download_task is not None and not download_task.done())
+                if authed and is_relay and not transfer_busy and (time.monotonic() - last_rx[0]) > 135.0:
                     log.info("Relay client idle for >135s without heartbeat; releasing relay slot")
                     await ws.close(1001, "idle_timeout")
                     break
@@ -1490,7 +1500,7 @@ async def handle_client(ws, is_relay: bool = False):
                 if download_task and not download_task.done():
                     download_task.cancel()
                 activity.record("file_download", f"Download {data.get('path', '')}", device_id or "")
-                download_task = asyncio.create_task(_stream_file_download(ws, data.get("path", ""), int(data.get("offset", 0) or 0)))
+                download_task = asyncio.create_task(_stream_file_download(ws, data.get("path", ""), int(data.get("offset", 0) or 0), is_relay=is_relay))
                 continue
 
             if msg_type == "ai_android_tool_result":
@@ -1772,7 +1782,7 @@ async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
                 open_timeout=30,
                 happy_eyeballs_delay=0.25,
                 ping_interval=20,
-                ping_timeout=20,
+                ping_timeout=60,
             ) as ws:
                 _idle_relay_ws = ws
                 reg_payload = {
@@ -2451,7 +2461,16 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
     print(f"Pairing PIN (enter this once in the Android app): {pairing.current_pin}")
     print("=" * 56)
 
-    async with websockets.serve(handle_client, HOST, PORT, max_size=MAX_MESSAGE_BYTES, compression=None, ssl=ssl_ctx):
+    async with websockets.serve(
+        handle_client,
+        HOST,
+        PORT,
+        max_size=MAX_MESSAGE_BYTES,
+        compression=None,
+        ping_interval=25,
+        ping_timeout=60,
+        ssl=ssl_ctx,
+    ):
         await stop.wait()
     await _stop_voice_runtime()
     await hub.stop()

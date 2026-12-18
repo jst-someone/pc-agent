@@ -433,8 +433,8 @@ async def main():
         PORT,
         max_size=MAX_MESSAGE_BYTES,
         compression=None,
-        ping_interval=20,
-        ping_timeout=20,
+        ping_interval=25,
+        ping_timeout=60,
         process_request=_process_request,
     ):
         await asyncio.Future()

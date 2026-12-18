@@ -393,6 +393,48 @@ class Phase5RelayAndPolishTests(unittest.IsolatedAsyncioTestCase):
         reloaded = load_config(cfg_path, strict=True)
         self.assertTrue(reloaded.privacy.disclosure_accepted)
 
+    async def test_stream_file_download_relay_chunks_and_backpressure(self) -> None:
+        import agent
+
+        sample_file = self.tmp_dir / "large_sample.bin"
+        payload = os.urandom(96_000)
+        sample_file.write_bytes(payload)
+
+        class _FakeTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_write_buffer_size(self) -> int:
+                self.calls += 1
+                # Simulate momentary backpressure on first poll, then drained
+                return 300_000 if self.calls == 2 else 0
+
+        class _FakeRelayWs:
+            def __init__(self) -> None:
+                self.transport = _FakeTransport()
+                self.sent: list[bytes | str] = []
+
+            async def send(self, data):
+                self.sent.append(data)
+
+        fake_ws = _FakeRelayWs()
+        await agent._stream_file_download(fake_ws, str(sample_file), offset=0, check_allowed=False, is_relay=True)
+
+        meta_start = json.loads(fake_ws.sent[0])
+        meta_end = json.loads(fake_ws.sent[-1])
+        self.assertEqual(meta_start["type"], "file_get_start")
+        self.assertEqual(meta_start["size"], len(payload))
+        self.assertEqual(meta_end["type"], "file_get_end")
+
+        binary_frames = [m for m in fake_ws.sent[1:-1] if isinstance(m, (bytes, bytearray))]
+        self.assertGreaterEqual(len(binary_frames), 3)
+        for frame in binary_frames:
+            self.assertTrue(frame.startswith(agent.DOWNLOAD_MAGIC))
+            self.assertLessEqual(len(frame) - len(agent.DOWNLOAD_MAGIC), 32768)
+        reassembled = b"".join(f[len(agent.DOWNLOAD_MAGIC):] for f in binary_frames)
+        self.assertEqual(reassembled, payload)
+        self.assertGreaterEqual(fake_ws.transport.calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
