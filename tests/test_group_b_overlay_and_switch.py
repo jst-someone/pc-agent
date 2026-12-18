@@ -16,6 +16,7 @@ except Exception:
 
 from assistant.config import AssistantConfig, load_config
 from assistant.hub import AssistantHub
+from assistant.protocol import make_envelope
 from assistant.pc import (
     FakeFrameGrabber,
     FakeOverlay,
@@ -147,6 +148,77 @@ class GroupBOverlayAndSwitchTests(unittest.TestCase):
                 root.destroy()
             except Exception:
                 pass
+
+    def test_remote_master_switch_rpc_updates_session_state(self):
+        class _FakePairing:
+            def __init__(self, allow_ai: bool):
+                self.allow_ai = allow_ai
+
+            def get_device_permissions(self, _did: str) -> dict[str, bool]:
+                return {"ai_control": self.allow_ai}
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                hub = AssistantHub(
+                    config=AssistantConfig(),
+                    provider=FakeProvider(),
+                    pairing=_FakePairing(True),
+                    config_path=Path(tmp) / "assistant.toml",
+                )
+                sent: list[dict] = []
+
+                async def _send(env: dict) -> None:
+                    sent.append(env)
+
+                sess, _ = await hub.create_session(
+                    client="phone_app",
+                    device_id="pixel-1",
+                    platform="android",
+                    is_remote=True,
+                    send_fn=_send,
+                )
+                env = make_envelope(
+                    "ai.master_switch",
+                    "ms-1",
+                    {"enabled": True, "duration_minutes": 15},
+                    session=sess.session_id,
+                )
+                resp = await hub.handle_envelope(env, session=sess, is_remote=True, send_fn=_send, device_id="pixel-1")
+                self.assertIsNotNone(resp)
+                self.assertEqual(resp["type"], "ai.session.created")
+                self.assertTrue(resp["data"]["master_switch"]["enabled"])
+                self.assertTrue(hub.is_master_enabled())
+
+                env_off = make_envelope(
+                    "ai.master_switch",
+                    "ms-2",
+                    {"enabled": False, "duration_minutes": None},
+                    session=sess.session_id,
+                )
+                await hub.handle_envelope(env_off, session=sess, is_remote=True, send_fn=_send, device_id="pixel-1")
+                self.assertFalse(hub.is_master_enabled())
+
+                hub_denied = AssistantHub(config=AssistantConfig(), provider=FakeProvider(), pairing=_FakePairing(False))
+                sess_d, _ = await hub_denied.create_session(
+                    client="phone_app",
+                    device_id="pixel-2",
+                    platform="android",
+                    is_remote=True,
+                    send_fn=_send,
+                )
+                err = await hub_denied.handle_envelope(
+                    make_envelope("ai.master_switch", "ms-3", {"enabled": True, "duration_minutes": 60}, session=sess_d.session_id),
+                    session=sess_d,
+                    is_remote=True,
+                    send_fn=_send,
+                    device_id="pixel-2",
+                )
+                self.assertEqual(err["type"], "ai.error")
+                self.assertEqual(err["data"]["code"], "assistant_disabled")
+                await hub.stop()
+                await hub_denied.stop()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

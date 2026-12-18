@@ -262,7 +262,20 @@ class AssistantHub:
             + (f" ({duration_minutes}m)" if st["enabled"] and duration_minutes else ""),
         )
         self._notify_ui_listeners("master_switch", st)
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._broadcast_session_state())
+        except RuntimeError:
+            pass
         return st
+
+    async def _broadcast_session_state(self) -> None:
+        for sid, sess in list(self._sessions.items()):
+            if sess.send_fn is not None:
+                try:
+                    await self._safe_send(sess, self._build_session_state_env(sid))
+                except Exception:
+                    pass
 
     async def _expire_master_switch(self, delay_s: float) -> None:
         try:
@@ -401,7 +414,13 @@ class AssistantHub:
         self._sessions[sid] = sess
         self._device_session_ids.setdefault(device_id, set()).add(sid)
 
-        env = make_envelope(
+        env = self._build_session_state_env(sid)
+        if send_fn is not None:
+            await self._safe_send(sess, env)
+        return sess, env
+
+    def _build_session_state_env(self, sid: str) -> dict[str, Any]:
+        return make_envelope(
             "ai.session.created",
             f"sc-{uuid.uuid4().hex[:10]}",
             {
@@ -413,9 +432,6 @@ class AssistantHub:
             session=sid,
             ts=float(self._clock()),
         )
-        if send_fn is not None:
-            await self._safe_send(sess, env)
-        return sess, env
 
     def disconnect_device(self, device_id: str) -> None:
         """Closes device sessions and immediately denies any waiting confirmations owned by it."""
@@ -797,6 +813,23 @@ class AssistantHub:
             active_sess.mode = req_mode
             self._notify_ui_listeners("mode", {"session": active_sess.session_id, "mode": req_mode})
             return None
+
+        if msg_type == "ai.master_switch":
+            if is_remote and self.pairing is not None:
+                perms = self.pairing.get_device_permissions(active_sess.device_id)
+                if not perms.get("ai_control", False):
+                    return await self._send_error(
+                        active_sess,
+                        "assistant_disabled",
+                        "AI Control permission is OFF for this phone — enable it in PC Helper -> Devices.",
+                    )
+            enabled_val = bool(data.get("enabled", False))
+            dur_raw = data.get("duration_minutes")
+            dur_val = int(dur_raw) if dur_raw is not None else None
+            self.set_master_switch(enabled_val, dur_val, persist=True)
+            env = self._build_session_state_env(active_sess.session_id)
+            await self._safe_send(active_sess, env)
+            return env
 
         if msg_type == "ai.settings.get":
             key = str(data.get("key") or "all")

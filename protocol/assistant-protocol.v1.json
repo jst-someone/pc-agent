@@ -16,6 +16,7 @@
         "ai.confirm.reply",
         "ai.stop",
         "ai.mode.set",
+        "ai.master_switch",
         "ai.wake",
         "ai.settings.get",
         "ai.session.created",
@@ -76,6 +77,10 @@
     {
       "if": { "properties": { "type": { "const": "ai.mode.set" } } },
       "then": { "properties": { "data": { "$ref": "#/$defs/ai.mode.set" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.master_switch" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.master_switch" } } }
     },
     {
       "if": { "properties": { "type": { "const": "ai.wake" } } },
@@ -245,6 +250,19 @@
       "additionalProperties": false,
       "properties": {
         "mode": { "$ref": "#/$defs/mode" }
+      }
+    },
+    "ai.master_switch": {
+      "type": "object",
+      "required": ["enabled"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "duration_minutes": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 1440
+        }
       }
     },
     "ai.wake": {
@@ -815,6 +833,16 @@
         "changed_rect": { "x": 0, "y": 200, "w": 576, "h": 300 },
         "captured": true,
         "scope": "private"
+      }
+    },
+    {
+      "type": "ai.master_switch",
+      "id": "ex-master-switch-1",
+      "session": "s1",
+      "ts": 1766000012.5,
+      "data": {
+        "enabled": true,
+        "duration_minutes": 60
       }
     }
   ]
