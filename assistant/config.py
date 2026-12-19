@@ -16,6 +16,7 @@ from typing import Any
 log = logging.getLogger("assistant.config")
 
 DEFAULT_CONFIG_PATH = Path.home() / ".remote_pc_assistant.toml"
+DEFAULT_WAKE_PHRASE = "hey onyx"
 KEYRING_SERVICE = "pc-agent-assistant"
 KEYRING_USERNAME = "gemini_api_key"
 
@@ -38,7 +39,7 @@ class AssistantSettings:
     enabled: bool = False
     wake_enabled: bool = False
     language: str = "auto"
-    wake_phrase: str = "hey onyx"
+    wake_phrase: str = DEFAULT_WAKE_PHRASE
     wake_engine: str = "sapi"
     wake_sensitivity: float = 0.5
     hotkey: str = "ctrl+space"
@@ -199,7 +200,7 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         enabled=_as_bool(a_raw.get("enabled", False), False),
         wake_enabled=_as_bool(a_raw.get("wake_enabled", False), False),
         language=lang,
-        wake_phrase=str(a_raw.get("wake_phrase", "hey onyx")).strip() or "hey onyx",
+        wake_phrase=str(a_raw.get("wake_phrase", DEFAULT_WAKE_PHRASE)).strip() or DEFAULT_WAKE_PHRASE,
         wake_engine=str(a_raw.get("wake_engine", "sapi")).strip() or "sapi",
         wake_sensitivity=_clamp_float(a_raw.get("wake_sensitivity", 0.5), 0.5, 0.05, 0.99),
         hotkey=str(a_raw.get("hotkey", "ctrl+space")).strip() or "ctrl+space",

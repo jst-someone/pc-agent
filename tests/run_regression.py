@@ -20,6 +20,8 @@ REGRESSION_MODULES = [
     "tests.test_phase2_master_switch",
     # Phase 2B AI Control & Drive mode mismatch surfacing
     "tests.test_phase2_permission_mismatch",
+    # Phase 3.1 Wake phrase unification, no silent fallback & WAV eval harness
+    "tests.test_phase3_wake_harness",
 ]
 
 

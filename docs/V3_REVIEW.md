@@ -9,9 +9,9 @@ Status values: `OPEN` | `NEEDS_REPRO` | `IN_PROGRESS` | `FIXED` | `WONT_FIX`
 
 | ID | Area | Defect / Finding | Source Location | Status |
 |---|---|---|---|---|
-| V3-PC-01 | Wake / Voice | `VoicePipeline.__init__` defaults `wake_phrase="hey agent"` instead of `"hey onyx"` | `assistant/voice/pipeline.py:32` | OPEN |
-| V3-PC-02 | Wake / Instant | `strip_wake_prefix` defaults `wake_phrase="hey agent"` instead of `"hey onyx"` | `assistant/instant.py:89` | OPEN |
-| V3-PC-03 | Wake | `OpenWakeWordEngine` has no `"hey onyx"` model and silently falls back to `"hey_jarvis"` | `assistant/voice/wake.py:79-81` | OPEN |
+| V3-PC-01 | Wake / Voice | `VoicePipeline.__init__` defaults `wake_phrase="hey agent"` instead of `"hey onyx"` | `assistant/voice/pipeline.py`, `assistant/config.py` | FIXED |
+| V3-PC-02 | Wake / Instant | `strip_wake_prefix` defaults `wake_phrase="hey agent"` instead of `"hey onyx"` | `assistant/instant.py` | FIXED |
+| V3-PC-03 | Wake | `OpenWakeWordEngine` has no `"hey onyx"` model and silently falls back to `"hey_jarvis"` | `assistant/voice/wake.py` (`WakeModelUnavailableError`) | FIXED |
 | V3-PC-04 | Config | `GeminiSettings.live_model` field exists in config schema but is unused | `assistant/config.py:63` | OPEN |
 | V3-PC-05 | Overlay | `WindowsOverlay` exists in code (contradicting earlier zip note of `FakeOverlay`-only), but real display rendering on multi-monitor / 125–150% DPI has not been verified interactively | `assistant/pc/overlay.py:158-477` | NEEDS_REPRO |
 | V3-PC-06 | Pairing PIN | Tray menu exposes live pairing PIN in menu item label (`Show Pairing PIN (<pin>)`) | `tray.py:171-178` | FIXED |
@@ -34,7 +34,7 @@ Status values: `OPEN` | `NEEDS_REPRO` | `IN_PROGRESS` | `FIXED` | `WONT_FIX`
 | ID | Area | Defect / Finding | Source Location | Status |
 |---|---|---|---|---|
 | V3-AND-01 | Wake | `LocalAcousticWakeEngine` uses RMS energy gate + DTW / `scoreOnyxPhoneticCadence` cadence heuristic, not keyword recognition (false-accept rate unmeasured) | `assistant/WakeWordEngine.kt:16-120`, `assistant/VoicePrintMatcher.kt:73-137` | NEEDS_REPRO |
-| V3-AND-02 | Wake | `"hey onyx"` hardcoded in `AssistantVoiceRuntime`, `PhoneStandaloneAgent`, `VoiceCapturePipeline`, `AssistantClient` (and `"hey agent"` in `AssistantProtocol.makeWake`) | `AssistantService.kt:91,130`, `PhoneStandaloneAgent.kt:52,58,179`, `VoiceCapturePipeline.kt:19`, `AssistantClient.kt:179`, `AssistantProtocol.kt:211` | OPEN |
+| V3-AND-02 | Wake | `"hey onyx"` hardcoded in `AssistantVoiceRuntime`, `PhoneStandaloneAgent`, `VoiceCapturePipeline`, `AssistantClient` (and `"hey agent"` in `AssistantProtocol.makeWake`) | `AssistantService.kt`, `PhoneStandaloneAgent.kt`, `VoiceCapturePipeline.kt`, `AssistantClient.kt`, `AssistantProtocol.kt`, `WakeWordEngine.kt` | FIXED |
 | V3-AND-03 | Wake / Boot | `LinkBootReceiver` calls `AssistantService.start()` (`foregroundServiceType="microphone"`) on `BOOT_COMPLETED` when `ai_wake_boot_restart` is enabled, restricted on Android 14+ | `LinkBootReceiver.kt`, `AssistantService.kt` (`WakeOptInPolicy`, `onDeviceBooted`) | FIXED |
 | V3-AND-04 | Pairing PIN | `SharePhoneActivity` displays `PhoneHostState.currentPin` in large always-visible `sharePinBig` (and `MainActivity` subtitle displays PIN when running) | `SharePhoneActivity.kt`, `PinRevealState.kt`, `AddDeviceActivity.kt`, `MainActivity.kt:1599` | FIXED |
 | V3-AND-05 | OTP Masking | `PhoneLinkHandler` sends unmasked SMS threads, thread messages, and incoming SMS to PC (`smsThreads`, `smsThread`, `registerSms`) | `PhoneLinkHandler.kt`, `RemoteNotificationService.kt`, `AndroidToolHandler.kt` | FIXED |

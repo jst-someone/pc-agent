@@ -180,7 +180,7 @@ class VoicePipelineAndWakeTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(11):  # 880ms silence > 800ms threshold
                 audio.emit_chunk(make_pcm16_silence(80))
 
-            self.provider.queue_transcription(TranscriptionResult(text="Hey Agent, open Chrome", language="en"))
+            self.provider.queue_transcription(TranscriptionResult(text="Hey Onyx, open Chrome", language="en"))
             processed = await pipe.process_pending_once()
             self.assertTrue(processed)
             self.assertEqual(self.provider.transcribe_count, 1)

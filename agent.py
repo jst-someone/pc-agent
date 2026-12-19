@@ -1021,13 +1021,18 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
             return False
 
     wake_eng: WakeEngine
+    wake_unavailable = False
     try:
-        eng_pref = str(getattr(cfg, "wake_engine", "auto") or "auto").strip().lower()
-        use_sapi = (
-            sys.platform == "win32"
-            and (eng_pref == "sapi" or (eng_pref in ("auto", "openwakeword") and not _has_openwakeword_model(cfg.wake_phrase)))
-        )
-        if use_sapi:
+        from assistant.voice.wake import WakeModelUnavailableError
+
+        eng_pref = str(getattr(cfg, "wake_engine", "sapi") or "sapi").strip().lower()
+        if eng_pref == "openwakeword":
+            if not _has_openwakeword_model(cfg.wake_phrase):
+                raise WakeModelUnavailableError(
+                    f"Wake word unavailable for {cfg.wake_phrase!r} — using push-to-talk"
+                )
+            wake_eng = OpenWakeWordEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
+        elif eng_pref == "sapi" or (eng_pref == "auto" and sys.platform == "win32" and not _has_openwakeword_model(cfg.wake_phrase)):
             wake_eng = WindowsSpeechWakeEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
         else:
             wake_eng = OpenWakeWordEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
@@ -1035,6 +1040,7 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
         if require_wake_model:
             raise
         wake_eng = _PttOnlyWake()
+        wake_unavailable = True
 
     async def _on_arbitrate(score: float, ts: float, phrase: str) -> bool:
         sess = await _ensure_pc_ai_session(hub)
@@ -1096,11 +1102,14 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
         wake_phrase=cfg.wake_phrase,
         language_hint=cfg.language,
         speak_replies=cfg.speak_replies,
+        wake_unavailable=wake_unavailable,
         on_wake_arbitrate=_on_arbitrate,
         on_transcript=_on_transcript,
         on_local_stop=_on_local_stop,
         on_state_change=_on_voice_state,
     )
+    if wake_unavailable:
+        _on_voice_state("wake_unavailable", "Wake word unavailable — using push-to-talk")
     return _voice_pipeline
 
 
@@ -2448,7 +2457,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                             pass
                     return {"ok": True}
                 except Exception as exc:
-                    _voice_ui_cache.update({"listening": False, "state": "error", "detail": str(exc)})
+                    _voice_ui_cache.update({"listening": False, "state": "wake_unavailable", "wake_unavailable": True, "detail": str(exc)})
                     main_app_ui.notify_event("ai:voice")
                     return {"ok": False, "error": str(exc)}
 

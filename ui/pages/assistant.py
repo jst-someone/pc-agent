@@ -98,13 +98,14 @@ class AssistantPage:
         tk.Label(v_left, text="✦  Voice Studio", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(10, bold=True)).pack(side="left")
         self.voice_pill = StatusBadge(v_left, "Voice: Off", tone="neutral")
         self.voice_pill.pack(side="left", padx=(10, 8))
-        tk.Label(
+        self._voice_sub_lbl = tk.Label(
             v_left,
-            text="Hey Onyx / Onyx · Ctrl+Space · Kokoro-82M",
+            text="Hey Onyx · Ctrl+Space · Kokoro-82M",
             bg=p.SURFACE,
             fg=p.SUBTLE,
             font=theme_mgr.font(8),
-        ).pack(side="left")
+        )
+        self._voice_sub_lbl.pack(side="left")
 
         v_right = tk.Frame(voice_card, bg=p.SURFACE)
         v_right.pack(side="right")
@@ -115,7 +116,7 @@ class AssistantPage:
             padx=10,
             pady=5,
             size=8,
-            tooltip="Set up 'Hey Onyx' voiceprint (3 quick samples, iPhone-style)",
+            tooltip="Set up wake word voiceprint (3 quick samples)",
         )
         self.train_wake_btn.pack(side="left", padx=(0, 6))
         self.wake_btn = SecondaryButton(v_right, "Wake: Off", self._toggle_voice, padx=11, pady=5, size=8)
@@ -815,14 +816,23 @@ class AssistantPage:
             pass
 
         vst = snap.get("voice") or (self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}) or {}
+        wake_phrase = str(vst.get("wake_phrase") or "hey onyx").strip() or "hey onyx"
+        disp_phrase = " ".join(w.capitalize() for w in wake_phrase.split())
+        try:
+            self._voice_sub_lbl.configure(text=f"{disp_phrase} · Ctrl+Space · Kokoro-82M")
+        except Exception:
+            pass
         v_listening = bool(vst.get("listening", False))
         v_muted = bool(vst.get("muted", False))
         v_state = str(vst.get("state") or "idle")
+        v_unavail = bool(vst.get("wake_unavailable", False)) or v_state == "wake_unavailable"
         if v_muted:
             self.voice_pill.set_status("Muted", "warn")
         elif v_state in ("listening", "capturing", "thinking", "speaking"):
             tone = "info" if v_state in ("capturing", "thinking", "speaking") else "good"
             self.voice_pill.set_status(v_state.title(), tone)
+        elif v_unavail:
+            self.voice_pill.set_status("Wake Unavailable (PTT)", "warn")
         elif v_state == "error":
             self.voice_pill.set_status("Mic Error", "bad")
         else:

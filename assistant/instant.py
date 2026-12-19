@@ -86,7 +86,7 @@ def normalize_utterance(text: str) -> str:
     return clean
 
 
-def strip_wake_prefix(text: str, wake_phrase: str = "hey agent") -> str:
+def strip_wake_prefix(text: str, wake_phrase: str = "hey onyx") -> str:
     clean = normalize_utterance(text)
     if not clean or not wake_phrase:
         return clean

@@ -6,12 +6,13 @@ import logging
 from typing import Any, Awaitable, Callable
 
 from assistant.audit import redact_otp
+from assistant.config import DEFAULT_WAKE_PHRASE
 from assistant.instant import is_stop_phrase, strip_wake_prefix
 from assistant.providers.base import AssistantProvider, TranscriptionResult
 from assistant.voice.audio import AudioSource, RingAudioBuffer, SAMPLE_RATE
 from assistant.voice.tts import FakeTTS, SpeechSynthesizer
 from assistant.voice.vad import UtteranceAccumulator, VadDetector
-from assistant.voice.wake import WakeEngine, play_wake_chime
+from assistant.voice.wake import WakeEngine, WakeModelUnavailableError, play_wake_chime
 
 log = logging.getLogger("assistant.voice.pipeline")
 
@@ -30,10 +31,11 @@ class VoicePipeline:
         provider: AssistantProvider,
         tts: SpeechSynthesizer | None = None,
         vad: VadDetector | None = None,
-        wake_phrase: str = "hey agent",
+        wake_phrase: str = DEFAULT_WAKE_PHRASE,
         language_hint: str = "auto",
         speak_replies: str = "voice_only",
         chime_enabled: bool = True,
+        wake_unavailable: bool = False,
         on_wake_arbitrate: Callable[[float, float, str], Awaitable[bool]] | None = None,
         on_transcript: Callable[[str, str, str], Awaitable[None]] | None = None,
         on_local_stop: Callable[[], Awaitable[None]] | None = None,
@@ -44,10 +46,11 @@ class VoicePipeline:
         self.provider = provider
         self.tts = tts or FakeTTS()
         self.vad = vad or VadDetector(sample_rate=SAMPLE_RATE)
-        self.wake_phrase = wake_phrase
+        self.wake_phrase = (wake_phrase or DEFAULT_WAKE_PHRASE).strip() or DEFAULT_WAKE_PHRASE
         self.language_hint = language_hint
         self.speak_replies = speak_replies
         self.chime_enabled = chime_enabled
+        self.wake_unavailable = bool(wake_unavailable)
         self.on_wake_arbitrate = on_wake_arbitrate
         self.on_transcript = on_transcript
         self.on_local_stop = on_local_stop
@@ -62,8 +65,8 @@ class VoicePipeline:
         self._worker_task: asyncio.Task[None] | None = None
         self.listening: bool = False
         self.muted: bool = False
-        self.state: str = "idle"
-        self.detail: str = ""
+        self.state: str = "wake_unavailable" if self.wake_unavailable else "idle"
+        self.detail: str = "Wake word unavailable — using push-to-talk" if self.wake_unavailable else ""
         self._single_ptt_mode: bool = False
 
     def state_snapshot(self) -> dict[str, Any]:
@@ -73,6 +76,7 @@ class VoicePipeline:
             "state": self.state,
             "detail": self.detail,
             "wake_phrase": self.wake_phrase,
+            "wake_unavailable": self.wake_unavailable,
         }
 
     def _set_state(self, state: str, detail: str = "") -> None:
@@ -85,6 +89,9 @@ class VoicePipeline:
                 pass
 
     async def start(self) -> None:
+        if self.wake_unavailable:
+            self._set_state("wake_unavailable", "Wake word unavailable — using push-to-talk")
+            raise WakeModelUnavailableError("Wake word unavailable — using push-to-talk")
         if self.listening:
             return
         self._single_ptt_mode = False
@@ -184,7 +191,7 @@ class VoicePipeline:
             # Barge-in: stop speaking as soon as wake triggers!
             self.tts.stop()
             if self.chime_enabled:
-                play_wake_chime()
+                play_wake_chime(self.wake_phrase)
             preroll = self._ring.snapshot()
             self._accumulator = UtteranceAccumulator(vad=self.vad, preroll_pcm=preroll)
             self._pending_origin = "wake"
@@ -298,7 +305,7 @@ class VoicePipeline:
             # Two-turn iPhone Siri flow: user said "Hey Onyx" alone and paused — chime & listen for command!
             if self.listening and not self.muted:
                 if self.chime_enabled:
-                    play_wake_chime()
+                    play_wake_chime(self.wake_phrase)
                 self._accumulator = UtteranceAccumulator(vad=self.vad, preroll_pcm=b"")
                 self._pending_origin = "voice"
                 self._pending_score = float(score)

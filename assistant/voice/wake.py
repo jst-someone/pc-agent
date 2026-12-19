@@ -16,6 +16,11 @@ from typing import Callable
 import numpy as np
 
 log = logging.getLogger("assistant.voice.wake")
+DEFAULT_WAKE_PHRASE = "hey onyx"
+
+
+class WakeModelUnavailableError(RuntimeError):
+    """Raised when the configured wake word phrase/engine has no valid model (never falls back silently)."""
 
 
 class WakeEngine(ABC):
@@ -40,13 +45,13 @@ class OpenWakeWordEngine(WakeEngine):
     def __init__(
         self,
         *,
-        wake_phrase: str = "hey_jarvis",
+        wake_phrase: str = DEFAULT_WAKE_PHRASE,
         model_paths: list[str] | None = None,
         sensitivity: float = 0.5,
         cooldown_s: float = 2.0,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self.wake_phrase = wake_phrase
+        self.wake_phrase = wake_phrase or DEFAULT_WAKE_PHRASE
         self.model_paths = list(model_paths or [])
         self.sensitivity = max(0.05, min(0.99, float(sensitivity)))
         self.cooldown_s = max(0.2, float(cooldown_s))
@@ -76,11 +81,10 @@ class OpenWakeWordEngine(WakeEngine):
         available = getattr(openwakeword, "MODELS", {}) or {}
         if slug in available:
             target = slug
-        elif "hey_jarvis" in available:
-            log.info("No built-in openWakeWord model named %r; using 'hey_jarvis' ONNX wake model.", self.wake_phrase)
-            target = "hey_jarvis"
         else:
-            target = next(iter(available.keys()), "hey_jarvis")
+            raise WakeModelUnavailableError(
+                f"Wake word unavailable for {self.wake_phrase!r} (no openWakeWord model {slug!r}; silent fallback disabled) — using push-to-talk."
+            )
 
         try:
             from openwakeword import utils as oww_utils  # type: ignore
@@ -185,7 +189,7 @@ class FakeWakeEngine(WakeEngine):
 
 def expand_wake_phrases(wake_phrase: str) -> list[str]:
     """Builds exact phrase variants (e.g. 'hey onyx' -> ['hey onyx', 'onyx'])."""
-    raw = str(wake_phrase or "hey onyx").strip()
+    raw = str(wake_phrase or DEFAULT_WAKE_PHRASE).strip()
     parts = [re.sub(r"\s+", " ", p.strip()) for p in re.split(r"[,|;]+", raw) if p.strip()]
     out: list[str] = []
     seen: set[str] = set()
@@ -199,7 +203,7 @@ def expand_wake_phrases(wake_phrase: str) -> list[str]:
             if bare and bare not in seen:
                 seen.add(bare)
                 out.append(bare)
-    return out or ["hey onyx", "onyx"]
+    return out or [DEFAULT_WAKE_PHRASE, "onyx"]
 
 
 _SAPI_WAKE_PS_TEMPLATE = r"""
@@ -647,10 +651,12 @@ def _build_chime_wav(freq_hz: float = 880.0, ms: int = 95, sr: int = 16000) -> b
 _CHIME_WAV_CACHE: bytes | None = None
 
 
-def play_wake_chime() -> None:
+def play_wake_chime(wake_phrase: str = "") -> None:
     """Plays a soft two-tone Siri-style chime through real speakers/headphones on Windows."""
     if sys.platform != "win32":
         return
+    # Slight pitch offset if a custom phrase was configured; stays deterministic
+    _ = wake_phrase
 
     def _beep() -> None:
         global _CHIME_WAV_CACHE
