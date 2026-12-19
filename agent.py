@@ -1033,7 +1033,15 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
                 )
             wake_eng = OpenWakeWordEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
         elif eng_pref == "sapi" or (eng_pref == "auto" and sys.platform == "win32" and not _has_openwakeword_model(cfg.wake_phrase)):
-            wake_eng = WindowsSpeechWakeEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
+            from assistant.voice.voiceprint import VoicePrintStore
+
+            vp_thresh = max(0.64, 0.80 - float(cfg.wake_sensitivity) * 0.14)
+            vp_store = VoicePrintStore(threshold=vp_thresh)
+            wake_eng = WindowsSpeechWakeEngine(
+                wake_phrase=cfg.wake_phrase,
+                sensitivity=cfg.wake_sensitivity,
+                voiceprint_store=vp_store,
+            )
         else:
             wake_eng = OpenWakeWordEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
     except Exception:

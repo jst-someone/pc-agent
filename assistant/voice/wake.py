@@ -339,16 +339,26 @@ class WindowsSpeechWakeEngine(WakeEngine):
         cooldown_s: float = 2.0,
         clock: Callable[[], float] | None = None,
         voiceprint_store: object | None = None,
+        eval_mode: bool = False,
+        phrases_override: list[str] | None = None,
+        eval_marks: tuple[int, ...] = (5, 9, 13, 17),
+        on_trigger_detail: Callable[[dict], None] | None = None,
     ) -> None:
         self.wake_phrase = wake_phrase
-        self.phrases = _phonetic_variants_for_sapi(expand_wake_phrases(wake_phrase))
+        self.phrases = (
+            [str(p) for p in phrases_override if str(p).strip()]
+            if phrases_override is not None
+            else _phonetic_variants_for_sapi(expand_wake_phrases(wake_phrase))
+        )
         self.sensitivity = max(0.05, min(0.99, float(sensitivity)))
-        self.cooldown_s = max(0.2, float(cooldown_s))
+        self.cooldown_s = max(0.0, float(cooldown_s))
         self._clock = clock or time.monotonic
         self._last_trigger_ts: float = -1e9
         self._on_wake: Callable[[float], None] | None = None
+        self._on_trigger_detail = on_trigger_detail
         self._proc: subprocess.Popen[bytes] | None = None
-        self._cand_q: queue.Queue[bytes | None] = queue.Queue(maxsize=12)
+        self.eval_mode = bool(eval_mode)
+        self._cand_q: queue.Queue[tuple[bytes, dict] | None] = queue.Queue(maxsize=0 if self.eval_mode else 12)
         self._worker_t: threading.Thread | None = None
         self._ready_ev = threading.Event()
         self._lock = threading.Lock()
@@ -362,17 +372,50 @@ class WindowsSpeechWakeEngine(WakeEngine):
         self._speech_buf: bytearray = bytearray()
         self._speech_chunks: int = 0
         self._quiet_chunks: int = 0
-        self._eval_marks = (5, 9, 13, 17)
+        self._eval_marks: tuple[int, ...] = tuple(eval_marks)
 
-        if voiceprint_store is None:
-            try:
-                from assistant.voice.voiceprint import VoicePrintStore
+        # Measurement / diagnostic counters (Step 0)
+        self.candidates_submitted: int = 0
+        self.candidates_dropped: int = 0
+        self.prefix_candidates_submitted: int = 0
+        self.final_candidates_submitted: int = 0
+        self._trigger_events: list[dict] = []
 
-                self._vp_store = VoicePrintStore(threshold=max(0.64, 0.80 - self.sensitivity * 0.14))
-            except Exception:
-                self._vp_store = None
-        else:
-            self._vp_store = voiceprint_store
+        # Voiceprint is ONLY enabled when explicitly passed by the caller.
+        self._vp_store = voiceprint_store
+
+    def config_summary(self) -> dict[str, object]:
+        vp_count = int(getattr(self._vp_store, "count", lambda: 0)()) if self._vp_store is not None else 0
+        vp_thresh = float(getattr(self._vp_store, "threshold", 0.0)) if self._vp_store is not None else None
+        min_conf = max(0.36, min(0.70, 0.56 - (self.sensitivity * 0.24)))
+        return {
+            "engine": "sapi",
+            "wake_phrase": self.wake_phrase,
+            "sensitivity": round(self.sensitivity, 3),
+            "sapi_min_conf": round(min_conf, 3),
+            "cooldown_s": round(self.cooldown_s, 3),
+            "eval_marks": list(self._eval_marks),
+            "phrase_variants": list(self.phrases),
+            "voiceprint_enabled": bool(self._vp_store is not None and vp_count > 0),
+            "voiceprint_samples": vp_count,
+            "voiceprint_threshold": round(vp_thresh, 3) if vp_thresh is not None else None,
+            "eval_mode": self.eval_mode,
+            "queue_maxsize": self._cand_q.maxsize,
+        }
+
+    def stats_summary(self) -> dict[str, int]:
+        return {
+            "candidates_submitted": self.candidates_submitted,
+            "candidates_dropped": self.candidates_dropped,
+            "prefix_candidates_submitted": self.prefix_candidates_submitted,
+            "final_candidates_submitted": self.final_candidates_submitted,
+        }
+
+    def drain_trigger_events(self) -> list[dict]:
+        with self._lock:
+            out = list(self._trigger_events)
+            self._trigger_events.clear()
+            return out
 
     def reload_voiceprint(self) -> int:
         if self._vp_store is not None and hasattr(self._vp_store, "load"):
@@ -386,6 +429,11 @@ class WindowsSpeechWakeEngine(WakeEngine):
         self._ready_ev.clear()
         with self._lock:
             self._pending_score = None
+            self._trigger_events.clear()
+        self.candidates_submitted = 0
+        self.candidates_dropped = 0
+        self.prefix_candidates_submitted = 0
+        self.final_candidates_submitted = 0
         self._ring.clear()
         self._in_speech = False
         self._speech_buf.clear()
@@ -422,8 +470,17 @@ class WindowsSpeechWakeEngine(WakeEngine):
             self.stop()
             raise RuntimeError(f"Windows Speech wake engine exited early: {err.decode('utf-8', errors='replace').strip()}")
 
-    def _emit_wake(self, score: float) -> None:
+    def _emit_wake(
+        self,
+        score: float,
+        *,
+        path: str = "sapi",
+        text: str = "",
+        grammar: str = "",
+        mark: str = "unknown",
+    ) -> None:
         now = float(self._clock())
+        event: dict | None = None
         with self._lock:
             if (now - self._last_trigger_ts) < self.cooldown_s:
                 return
@@ -433,6 +490,21 @@ class WindowsSpeechWakeEngine(WakeEngine):
             self._speech_buf.clear()
             self._speech_chunks = 0
             self._quiet_chunks = 0
+            event = {
+                "ts": now,
+                "path": path,
+                "score": float(score),
+                "text": text,
+                "grammar": grammar,
+                "mark": mark,
+                "is_final": mark == "final",
+            }
+            self._trigger_events.append(event)
+        if self._on_trigger_detail is not None:
+            try:
+                self._on_trigger_detail(dict(event))
+            except Exception:
+                pass
         if self._on_wake is not None:
             try:
                 self._on_wake(score)
@@ -454,12 +526,14 @@ class WindowsSpeechWakeEngine(WakeEngine):
 
         while self._started and proc.poll() is None:
             try:
-                cand = self._cand_q.get(timeout=0.25)
+                item = self._cand_q.get(timeout=0.25)
             except queue.Empty:
                 continue
             try:
-                if cand is None:
+                if item is None:
                     break
+                cand, meta = item
+                mark = str(meta.get("mark", "unknown"))
 
                 # Fast path 1: personal iPhone-style Log-Mel DTW voiceprint if trained
                 if self._vp_store is not None and getattr(self._vp_store, "count", lambda: 0)() > 0:
@@ -467,7 +541,13 @@ class WindowsSpeechWakeEngine(WakeEngine):
                         sim = float(self._vp_store.match(cand))
                         thresh = float(getattr(self._vp_store, "threshold", 0.72))
                         if sim >= thresh:
-                            self._emit_wake(min(0.99, sim + 0.08))
+                            self._emit_wake(
+                                min(0.99, sim + 0.08),
+                                path="voiceprint",
+                                text="(voiceprint_dtw)",
+                                grammar="voiceprint",
+                                mark=mark,
+                            )
                             continue
                     except Exception:
                         pass
@@ -488,34 +568,55 @@ class WindowsSpeechWakeEngine(WakeEngine):
                         score = float(parts[1])
                     except Exception:
                         score = 0.75
-                    self._emit_wake(max(score, 0.70))
+                    grammar_name = parts[2] if len(parts) > 2 else "wake"
+                    rec_text = parts[3] if len(parts) > 3 else ""
+                    self._emit_wake(
+                        max(score, 0.70),
+                        path="sapi",
+                        text=rec_text,
+                        grammar=grammar_name,
+                        mark=mark,
+                    )
             finally:
                 try:
                     self._cand_q.task_done()
                 except ValueError:
                     pass
 
-    def drain(self, timeout_s: float = 5.0) -> None:
+    def drain(self, timeout_s: float = 10.0) -> None:
         deadline = time.monotonic() + max(0.05, float(timeout_s))
-        while getattr(self._cand_q, "unfinished_tasks", 0) > 0 and time.monotonic() < deadline:
+        while getattr(self._cand_q, "unfinished_tasks", 0) > 0:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"WindowsSpeechWakeEngine.drain() timed out after {timeout_s:.2f}s "
+                    f"with {self._cand_q.unfinished_tasks} candidate(s) unfinished"
+                )
             if self._proc is None or self._proc.poll() is not None:
-                break
+                raise RuntimeError(
+                    f"WindowsSpeechWakeEngine worker exited with {self._cand_q.unfinished_tasks} candidate(s) unfinished"
+                )
             time.sleep(0.01)
 
-    def _submit_candidate(self, cand: bytes) -> None:
+    def _submit_candidate(self, cand: bytes, *, mark: str = "unknown") -> None:
         if len(cand) < 4800:
             return
         try:
-            if self._cand_q.full():
+            if not self.eval_mode and self._cand_q.full():
                 try:
                     self._cand_q.get_nowait()
+                    self.candidates_dropped += 1
                     try:
                         self._cand_q.task_done()
                     except ValueError:
                         pass
                 except queue.Empty:
                     pass
-            self._cand_q.put_nowait(cand)
+            self._cand_q.put_nowait((cand, {"mark": mark}))
+            self.candidates_submitted += 1
+            if mark == "final":
+                self.final_candidates_submitted += 1
+            else:
+                self.prefix_candidates_submitted += 1
         except Exception:
             pass
 
@@ -546,12 +647,12 @@ class WindowsSpeechWakeEngine(WakeEngine):
                 self._quiet_chunks = 0
                 if self._speech_chunks in self._eval_marks:
                     # Submit sliding prefix so long continuous commands ("Hey Onyx open...") trigger early!
-                    self._submit_candidate(bytes(self._speech_buf[:36000]))
+                    self._submit_candidate(bytes(self._speech_buf[:36000]), mark=f"prefix:{self._speech_chunks}")
             else:
                 self._quiet_chunks += 1
                 if self._quiet_chunks >= 2:
                     if self._speech_chunks >= 3:
-                        self._submit_candidate(bytes(self._speech_buf[:44000]))
+                        self._submit_candidate(bytes(self._speech_buf[:44000]), mark="final")
                     self._in_speech = False
                     self._speech_buf.clear()
                     self._speech_chunks = 0

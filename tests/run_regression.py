@@ -24,6 +24,8 @@ REGRESSION_MODULES = [
     "tests.test_phase3_wake_harness",
     # Phase 3.2 PC wake doctor, onboarding wizard, wake->capture latency & soak
     "tests.test_phase3_pc_onboarding",
+    # Phase 3 Step 0 trustworthy measurement, normalization, splits & retention
+    "tests.test_phase3_wake_step0",
 ]
 
 
