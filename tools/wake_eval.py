@@ -215,6 +215,17 @@ def evaluate_wake_clips(
                     triggers_cur.append(sim_now[0])
                 sim_now[0] += 0.08
 
+            # Feed trailing silence so speech-end segments submit & cooldown resets cleanly
+            for _ in range(pad_chunks):
+                ret = engine.process_chunk(silence_chunk)
+                if ret is not None and not triggers_cur:
+                    triggers_cur.append(sim_now[0])
+                sim_now[0] += 0.08
+
+            drain_fn = getattr(engine, "drain", None)
+            if callable(drain_fn):
+                drain_fn(5.0)
+
             first_rel = (triggers_cur[0] - clip_start) if triggers_cur else None
             results.append(
                 ClipResult(
@@ -224,11 +235,7 @@ def evaluate_wake_clips(
                     first_trigger_s=first_rel,
                 )
             )
-            # Clear engine rolling speech/cooldown state cleanly between independent WAVs
             triggers_cur.clear()
-            for _ in range(pad_chunks):
-                engine.process_chunk(silence_chunk)
-                sim_now[0] += 0.08
     finally:
         engine.stop()
 

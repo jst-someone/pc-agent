@@ -143,6 +143,30 @@ class PCOnboardingDoctorAndSoakTests(unittest.TestCase):
         self.assertIn("30", f"{rep.duration_s / 60:.0f}")
         self.assertIn("Wake Soak Report", rep.format_markdown())
 
+    def test_wake_soak_cli_accepts_duration_s_alias(self) -> None:
+        captured: dict = {}
+
+        def _fake_run(**kwargs):
+            captured.update(kwargs)
+            return wake_soak.SoakReport(
+                engine="fake",
+                wake_phrase="hey onyx",
+                duration_s=45.0,
+                chunks_processed=45,
+                bytes_processed=115200,
+                triggers=0,
+                triggers_per_hour=0.0,
+                rss_start_mb=50.0,
+                rss_end_mb=50.0,
+                rss_delta_mb=0.0,
+                errors=[],
+            )
+
+        with mock.patch("tools.wake_soak.run_wake_soak", side_effect=_fake_run):
+            rc = wake_soak.main(["--engine", "fake", "--duration-s", "45"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["duration_s"], 45.0)
+
     @unittest.skipUnless(_TK_AVAILABLE, "Tkinter unavailable")
     def test_assistant_page_hands_free_onboarding_wizard_and_enable(self) -> None:
         from ui.pages.assistant import AssistantPage

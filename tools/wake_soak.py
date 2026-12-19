@@ -199,6 +199,7 @@ def run_wake_soak(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="30-minute real-microphone wake soak test.")
     parser.add_argument("--minutes", type=float, default=30.0)
+    parser.add_argument("--duration-s", type=float, default=None, help="Optional override duration in seconds.")
     parser.add_argument("--engine", default="sapi", choices=("sapi", "openwakeword", "fake"))
     parser.add_argument("--phrase", default=DEFAULT_WAKE_PHRASE)
     parser.add_argument("--sensitivity", type=float, default=0.5)
@@ -206,8 +207,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-json", default="")
     args = parser.parse_args(argv)
 
+    dur_s = max(1.0, float(args.duration_s)) if args.duration_s is not None else max(1.0, float(args.minutes) * 60.0)
     rep = run_wake_soak(
-        duration_s=max(1.0, float(args.minutes) * 60.0),
+        duration_s=dur_s,
         engine_name=args.engine,
         wake_phrase=args.phrase,
         sensitivity=args.sensitivity,

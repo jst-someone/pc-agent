@@ -457,37 +457,50 @@ class WindowsSpeechWakeEngine(WakeEngine):
                 cand = self._cand_q.get(timeout=0.25)
             except queue.Empty:
                 continue
-            if cand is None:
-                break
+            try:
+                if cand is None:
+                    break
 
-            # Fast path 1: personal iPhone-style Log-Mel DTW voiceprint if trained
-            if self._vp_store is not None and getattr(self._vp_store, "count", lambda: 0)() > 0:
+                # Fast path 1: personal iPhone-style Log-Mel DTW voiceprint if trained
+                if self._vp_store is not None and getattr(self._vp_store, "count", lambda: 0)() > 0:
+                    try:
+                        sim = float(self._vp_store.match(cand))
+                        thresh = float(getattr(self._vp_store, "threshold", 0.72))
+                        if sim >= thresh:
+                            self._emit_wake(min(0.99, sim + 0.08))
+                            continue
+                    except Exception:
+                        pass
+
+                # Path 2: fast phonetic SAPI window check
                 try:
-                    sim = float(self._vp_store.match(cand))
-                    thresh = float(getattr(self._vp_store, "threshold", 0.72))
-                    if sim >= thresh:
-                        self._emit_wake(min(0.99, sim + 0.08))
-                        continue
+                    proc.stdin.write(struct.pack("<I", len(cand)) + cand)
+                    proc.stdin.flush()
+                    raw = proc.stdout.readline()
                 except Exception:
+                    break
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line.startswith("WAKE "):
+                    parts = line.split(" ", 3)
+                    try:
+                        score = float(parts[1])
+                    except Exception:
+                        score = 0.75
+                    self._emit_wake(max(score, 0.70))
+            finally:
+                try:
+                    self._cand_q.task_done()
+                except ValueError:
                     pass
 
-            # Path 2: fast phonetic SAPI window check
-            try:
-                proc.stdin.write(struct.pack("<I", len(cand)) + cand)
-                proc.stdin.flush()
-                raw = proc.stdout.readline()
-            except Exception:
+    def drain(self, timeout_s: float = 5.0) -> None:
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        while getattr(self._cand_q, "unfinished_tasks", 0) > 0 and time.monotonic() < deadline:
+            if self._proc is None or self._proc.poll() is not None:
                 break
-            if not raw:
-                break
-            line = raw.decode("utf-8", errors="replace").strip()
-            if line.startswith("WAKE "):
-                parts = line.split(" ", 3)
-                try:
-                    score = float(parts[1])
-                except Exception:
-                    score = 0.75
-                self._emit_wake(max(score, 0.70))
+            time.sleep(0.01)
 
     def _submit_candidate(self, cand: bytes) -> None:
         if len(cand) < 4800:
@@ -496,6 +509,10 @@ class WindowsSpeechWakeEngine(WakeEngine):
             if self._cand_q.full():
                 try:
                     self._cand_q.get_nowait()
+                    try:
+                        self._cand_q.task_done()
+                    except ValueError:
+                        pass
                 except queue.Empty:
                     pass
             self._cand_q.put_nowait(cand)

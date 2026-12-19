@@ -206,6 +206,43 @@ class WakePhraseAndHarnessTests(unittest.TestCase):
             md_text = out_md.read_text(encoding="utf-8")
             self.assertIn("NOT FINAL ACCEPTANCE EVIDENCE", md_text)
 
+    def test_wake_eval_drains_async_engine_before_scoring_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pos = tmp_path / "positives" / "quiet_1m" / "sample.wav"
+            pos.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(pos), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x01\x00" * 16000)
+
+            clips = wake_eval.discover_wake_clips(tmp_path)
+
+            class _DeferredWakeEngine:
+                def __init__(self) -> None:
+                    self._cb = None
+                    self._pending = False
+
+                def start(self, on_wake) -> None:
+                    self._cb = on_wake
+
+                def process_chunk(self, _pcm: bytes):
+                    self._pending = True
+                    return None
+
+                def drain(self, _timeout_s: float = 5.0) -> None:
+                    if self._pending and self._cb is not None:
+                        self._pending = False
+                        self._cb(0.88)
+
+                def stop(self) -> None:
+                    self._cb = None
+
+            rep = wake_eval.evaluate_wake_clips(clips, lambda _clk: _DeferredWakeEngine(), engine_name="deferred")
+            self.assertEqual(rep.positives_detected, 1)
+            self.assertEqual(rep.positives_missed, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
