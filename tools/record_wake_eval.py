@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = "positives" if args.label == "positive" else "negatives"
     out_dir = eval_dir / sub / args.condition
     out_dir.mkdir(parents=True, exist_ok=True)
-    dev_idx = _resolve_sd_input_index(args.input_device)
+    dev_idx = _resolve_sd_input_index(sd, args.input_device)
     frames = max(int(SAMPLE_RATE * 0.5), int(round(SAMPLE_RATE * float(args.seconds))))
     existing = sorted(out_dir.glob("*.wav"))
     start_idx = len(existing) + 1

@@ -243,6 +243,33 @@ class WakePhraseAndHarnessTests(unittest.TestCase):
             self.assertEqual(rep.positives_detected, 1)
             self.assertEqual(rep.positives_missed, 0)
 
+    def test_record_wake_eval_writes_wav_and_manifest(self) -> None:
+        import numpy as np
+        from tools import record_wake_eval
+
+        fake_sd = types.SimpleNamespace(
+            query_devices=lambda: [{"name": "Test Mic", "max_input_channels": 1}],
+            rec=lambda frames, **_kw: np.zeros((frames, 1), dtype=np.int16),
+            wait=lambda: None,
+        )
+        with tempfile.TemporaryDirectory() as tmp, (
+            mock.patch.dict(sys.modules, {"sounddevice": fake_sd})
+        ), mock.patch("builtins.input", return_value=""), mock.patch("time.sleep", return_value=None):
+            rc = record_wake_eval.main([
+                "--label", "positive",
+                "--condition", "quiet_1m",
+                "--mic", "builtin",
+                "--input-device", "Test Mic",
+                "--count", "1",
+                "--seconds", "0.6",
+                "--dir", tmp,
+            ])
+            self.assertEqual(rc, 0)
+            wav_file = Path(tmp) / "positives" / "quiet_1m" / "clip_001.wav"
+            self.assertTrue(wav_file.exists())
+            manifest = json.loads((Path(tmp) / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["clips"][0]["condition"], "quiet_1m")
+
 
 if __name__ == "__main__":
     unittest.main()
