@@ -415,6 +415,7 @@ class WindowsSpeechWakeEngine(WakeEngine):
         with self._lock:
             out = list(self._trigger_events)
             self._trigger_events.clear()
+            self._pending_score = None
             return out
 
     def reload_voiceprint(self) -> int:

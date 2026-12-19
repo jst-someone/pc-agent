@@ -63,6 +63,14 @@ class WakeStep0MeasurementTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             eng.drain(timeout_s=0.06)
 
+    def test_drain_trigger_events_clears_pending_score_no_cross_clip_leak(self) -> None:
+        eng = WindowsSpeechWakeEngine(wake_phrase="hey onyx", cooldown_s=0.0)
+        eng._started = True
+        eng._emit_wake(0.85, path="sapi", text="hey onyx", grammar="wake", mark="final")
+        events = eng.drain_trigger_events()
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(eng.process_chunk(b"\x00\x00" * 1280))
+
     def test_normalize_wake_eval_resamples_records_origin_and_locks_dev_test_split(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)

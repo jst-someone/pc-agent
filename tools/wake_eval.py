@@ -333,7 +333,7 @@ def evaluate_wake_clips(
             events: list[dict[str, Any]] = []
             if callable(drain_events_fn):
                 events = drain_events_fn()
-            if not events and triggers_cur:
+            elif triggers_cur:
                 events = [
                     {"ts": t, "path": engine_name, "score": 1.0, "text": "", "grammar": "", "mark": "unknown"}
                     for t in triggers_cur
