@@ -1,0 +1,13 @@
+{
+  "type": "node.nack",
+  "id": "ex-node-nack-1",
+  "session": "s1",
+  "ts": 1766000012.0,
+  "data": {
+    "scope": "escape",
+    "released": [
+      "ctrl",
+      "left"
+    ]
+  }
+}

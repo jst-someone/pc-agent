@@ -1,0 +1,25 @@
+{
+  "type": "node.act",
+  "id": "ex-node-act-1",
+  "session": "s1",
+  "ts": 1766000011.2,
+  "data": {
+    "cmd_id": "cmd-1",
+    "line": "tap #1",
+    "mode": "background",
+    "element": {
+      "n": 1,
+      "role": "button",
+      "name": "Wi-Fi",
+      "rect": {
+        "x": 24,
+        "y": 320,
+        "w": 1032,
+        "h": 140
+      },
+      "enabled": true,
+      "secure": false
+    },
+    "expect_frame_seq": 4
+  }
+}

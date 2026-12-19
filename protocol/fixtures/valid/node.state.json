@@ -1,0 +1,11 @@
+{
+  "type": "node.state",
+  "id": "ex-node-state-1",
+  "session": "s1",
+  "ts": 1766000011.4,
+  "data": {
+    "foreground_app": "com.android.settings",
+    "held": [],
+    "locked": false
+  }
+}

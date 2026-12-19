@@ -1,0 +1,21 @@
+{
+  "type": "node.hello",
+  "id": "ex-node-hello-1",
+  "session": "",
+  "ts": 1766000000.1,
+  "data": {
+    "device_id": "pixel-8",
+    "platform": "android",
+    "capabilities": [
+      "ax",
+      "screenshot",
+      "gestures"
+    ],
+    "screen": {
+      "w": 1080,
+      "h": 2400,
+      "scale": 2.75
+    },
+    "secure_ok": true
+  }
+}

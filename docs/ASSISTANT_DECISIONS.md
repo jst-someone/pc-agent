@@ -62,3 +62,11 @@ Status: Phases 0–5 complete + Groups A/B post-review hardening & trimmed packa
 
 ## D12 — Packaging & Bundle Trimming
 - **Decision**: Exclude `openwakeword`, `onnxruntime`, `scipy`, `sklearn`, `matplotlib`, `pandas`, `torch`, `pytest`, and `tkinter.test` from `build_exe.ps1` since built-in SAPI wake and external `tts_python` Kokoro worker require zero heavy ML packages in the standalone binary. Reduces `RemotePCAgent.exe` from 183 MB to 43.77 MB and `PC_Helper_Setup.exe` from 214 MB to 74.04 MB while keeping full functionality.
+
+## D13 — Phase 0 v3 Baseline, Rule Zero Audit, and Shared Protocol Fixtures (2026-12-19)
+- **Verification**: Audited every Section 0.3 and 0.4 claim against the actual working files in `docs/VERIFIED_FACTS.md`. Key discrepancies found vs. earlier zip notes:
+  - `assistant/pc/overlay.py` **does** contain `WindowsOverlay` (Win32 GDI) alongside `FakeOverlay`, though interactive multi-monitor/DPI rendering on a real display remains unverified.
+  - `MainActivity.kt` **does** register `ViewCompat.setOnApplyWindowInsetsListener` for IME visibility toggling, though full system-bar edge-to-edge inset padding is absent.
+  - PC SMS thread list snippets (`phone_link_ui.py:682`) already call `mask_otp_codes`, while conversation message bodies (`phone_link_ui.py:824`) and Android `PhoneLinkHandler.kt` SMS paths (`smsThreads`/`smsThread`/`registerSms`) do not.
+- **Shared Fixtures**: Extracted all 23 valid `ai.v1` message types into `protocol/fixtures/valid/<type>.json` plus 4 negative cases in `protocol/fixtures/invalid/*.json`. Both Python (`tests/test_assistant_protocol.py`) and Android (`AssistantProtocolTest.kt`) now validate the exact same fixture files against `protocol/assistant-protocol.v1.json`.
+- **Android Build Environment**: Documented in `android-app/docs/BASELINE.md` that Gradle `8.5` requires `JAVA_HOME` set to Android Studio's JBR (`21.0.10`, failing under system JDK `26.0.1`) and `ANDROID_HOME` pointing to `%LOCALAPPDATA%\Android\Sdk`.

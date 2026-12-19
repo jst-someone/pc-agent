@@ -80,6 +80,9 @@ Two options (both work with automatic LAN-first, Internet-fallback switching in 
   - **Photos**: recent photo thumbnails; send any photo to `Documents\Remote PC`.
   - Each feature is switched on in the phone app (**Settings > Phone Link**), which also asks for the Android permission it needs. Needs `tkinter` (included with the standard python.org installer).
   - Protocol and state live in `phone_link.py` (tested in `tests/test_phone_link.py`); the window is `phone_link_ui.py`.
+- **AI Voice & Screen Assistant (`assistant/`)**:
+  - Opt-in Master Switch (default OFF), per-device `ai_control` permission (default OFF), `dry-run` / `guide` / `background` / `drive` modes, safety gate (`R0`–`R3`), Esc×2 & human-takeover kill switch, Win32 click-through overlay (`WindowsOverlay`), and offline local wake (`WindowsSpeechWakeEngine` / `OpenWakeWordEngine`).
+  - Shared protocol schema and fixtures live in `protocol/assistant-protocol.v1.json` and `protocol/fixtures/`. See `docs/ARCHITECTURE.md`, `docs/VERIFIED_FACTS.md`, and `docs/BASELINE.md`.
 
 ## Mobile Host & `WRITE_SECURE_SETTINGS`
 

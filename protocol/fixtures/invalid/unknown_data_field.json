@@ -1,0 +1,14 @@
+{
+  "type": "ai.task.start",
+  "id": "inv-2",
+  "session": "s1",
+  "ts": 1766000000.0,
+  "data": {
+    "text": "check battery",
+    "origin": "text",
+    "target": "laptop",
+    "mode": "dry-run",
+    "lang": "en",
+    "extra_field": 123
+  }
+}

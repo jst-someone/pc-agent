@@ -1,0 +1,14 @@
+{
+  "type": "ai.task.start",
+  "id": "ex-task-start-1",
+  "session": "s1",
+  "ts": 1766000001.25,
+  "data": {
+    "text": "What is my laptop battery?",
+    "origin": "voice",
+    "target": "laptop",
+    "mode": "dry-run",
+    "lang": "en",
+    "audio_ref": "aud-1"
+  }
+}

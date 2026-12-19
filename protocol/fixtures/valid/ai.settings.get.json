@@ -1,0 +1,13 @@
+{
+  "type": "ai.settings.get",
+  "id": "ex-settings-get-1",
+  "session": "s1",
+  "ts": 1766000009.0,
+  "data": {
+    "key": "master_switch",
+    "value": {
+      "enabled": true,
+      "remaining_s": 3540
+    }
+  }
+}

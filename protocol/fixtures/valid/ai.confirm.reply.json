@@ -1,0 +1,10 @@
+{
+  "type": "ai.confirm.reply",
+  "id": "ex-confirm-reply-1",
+  "session": "s1",
+  "ts": 1766000005.0,
+  "data": {
+    "confirm_id": "cfm-1",
+    "approve": true
+  }
+}

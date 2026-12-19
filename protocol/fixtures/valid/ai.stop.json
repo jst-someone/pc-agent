@@ -1,0 +1,10 @@
+{
+  "type": "ai.stop",
+  "id": "ex-stop-1",
+  "session": "s1",
+  "ts": 1766000006.0,
+  "data": {
+    "scope": "task",
+    "reason": "user_pressed_stop"
+  }
+}

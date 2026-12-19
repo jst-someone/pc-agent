@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -34,6 +35,28 @@ class AssistantProtocolTests(unittest.TestCase):
             validate_envelope(ex)
             covered.add(ex["type"])
         self.assertEqual(covered, declared_types)
+
+    def test_shared_protocol_fixtures_valid_and_invalid(self):
+        schema = load_protocol_schema()
+        declared_types = set(schema["properties"]["type"]["enum"])
+        fixtures_root = ROOT_DIR / "protocol" / "fixtures"
+        valid_files = sorted((fixtures_root / "valid").glob("*.json"))
+        invalid_files = sorted((fixtures_root / "invalid").glob("*.json"))
+        self.assertEqual(len(valid_files), len(declared_types))
+        self.assertGreaterEqual(len(invalid_files), 4)
+
+        covered = set()
+        for fp in valid_files:
+            payload = json.loads(fp.read_text(encoding="utf-8"))
+            validate_envelope(payload)
+            self.assertEqual(fp.stem, payload["type"])
+            covered.add(payload["type"])
+        self.assertEqual(covered, declared_types)
+
+        for fp in invalid_files:
+            payload = json.loads(fp.read_text(encoding="utf-8"))
+            with self.assertRaises(ProtocolError, msg=f"Expected {fp.name} to fail schema validation"):
+                validate_envelope(payload)
 
     def test_unknown_fields_and_invalid_values_are_rejected(self):
         valid = make_envelope(

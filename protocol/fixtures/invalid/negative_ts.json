@@ -1,0 +1,10 @@
+{
+  "type": "ai.stop",
+  "id": "inv-4",
+  "session": "s1",
+  "ts": -1.0,
+  "data": {
+    "scope": "all",
+    "reason": "user"
+  }
+}

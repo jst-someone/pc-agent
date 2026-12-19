@@ -1,0 +1,15 @@
+{
+  "type": "ai.task.updated",
+  "id": "ex-task-updated-1",
+  "session": "s1",
+  "ts": 1766000003.0,
+  "data": {
+    "task_id": "t1",
+    "state": "done",
+    "title": "Check laptop battery",
+    "steps": [
+      "Checked battery telemetry on pc-local"
+    ],
+    "summary": "Battery is at 82%, plugged in."
+  }
+}

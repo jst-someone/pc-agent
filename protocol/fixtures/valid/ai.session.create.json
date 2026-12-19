@@ -1,0 +1,19 @@
+{
+  "type": "ai.session.create",
+  "id": "ex-session-create-1",
+  "session": "",
+  "ts": 1766000000.5,
+  "data": {
+    "client": "phone_app",
+    "device_id": "pixel-8",
+    "platform": "android",
+    "capabilities": [
+      "wake",
+      "tts",
+      "ax",
+      "screenshot"
+    ],
+    "mode": "dry-run",
+    "scope": "private"
+  }
+}

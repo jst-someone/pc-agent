@@ -1,0 +1,11 @@
+{
+  "type": "ai.wake",
+  "id": "ex-wake-1",
+  "session": "s1",
+  "ts": 1766000008.1,
+  "data": {
+    "score": 0.87,
+    "ts": 1766000008.05,
+    "phrase": "hey agent"
+  }
+}

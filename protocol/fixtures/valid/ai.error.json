@@ -1,0 +1,10 @@
+{
+  "type": "ai.error",
+  "id": "ex-error-1",
+  "session": "s1",
+  "ts": 1766000010.0,
+  "data": {
+    "code": "assistant_disabled",
+    "message": "Assistant master switch is OFF on PC. Enable it on PC to control the laptop."
+  }
+}

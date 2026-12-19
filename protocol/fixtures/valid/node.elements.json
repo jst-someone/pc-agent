@@ -1,0 +1,24 @@
+{
+  "type": "node.elements",
+  "id": "ex-node-elements-1",
+  "session": "s1",
+  "ts": 1766000011.1,
+  "data": {
+    "seq": 4,
+    "items": [
+      {
+        "n": 1,
+        "role": "button",
+        "name": "Wi-Fi",
+        "rect": {
+          "x": 24,
+          "y": 320,
+          "w": 1032,
+          "h": 140
+        },
+        "enabled": true,
+        "secure": false
+      }
+    ]
+  }
+}

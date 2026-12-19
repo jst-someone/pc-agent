@@ -1,0 +1,12 @@
+{
+  "type": "node.observe",
+  "id": "ex-node-observe-1",
+  "session": "s1",
+  "ts": 1766000011.0,
+  "data": {
+    "want": "both",
+    "scope": "private",
+    "app": "com.android.settings",
+    "region": null
+  }
+}

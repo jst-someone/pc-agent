@@ -1,0 +1,11 @@
+{
+  "type": "ai.say",
+  "id": "ex-say-1",
+  "session": "s1",
+  "ts": 1766000003.1,
+  "data": {
+    "text": "Your laptop battery is at 82% and charging.",
+    "speak": true,
+    "lang": "en"
+  }
+}

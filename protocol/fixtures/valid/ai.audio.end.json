@@ -1,0 +1,12 @@
+{
+  "type": "ai.audio.end",
+  "id": "ex-audio-end-1",
+  "session": "s1",
+  "ts": 1766000002.0,
+  "data": {
+    "audio_ref": "aud-1",
+    "seq_end": 12,
+    "duration_ms": 2400,
+    "sample_rate": 16000
+  }
+}

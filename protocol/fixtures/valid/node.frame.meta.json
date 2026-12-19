@@ -1,0 +1,19 @@
+{
+  "type": "node.frame.meta",
+  "id": "ex-node-frame-meta-1",
+  "session": "s1",
+  "ts": 1766000011.05,
+  "data": {
+    "seq": 4,
+    "width": 576,
+    "height": 1280,
+    "changed_rect": {
+      "x": 0,
+      "y": 200,
+      "w": 576,
+      "h": 300
+    },
+    "captured": true,
+    "scope": "private"
+  }
+}

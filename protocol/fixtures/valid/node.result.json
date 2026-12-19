@@ -1,0 +1,13 @@
+{
+  "type": "node.result",
+  "id": "ex-node-result-1",
+  "session": "s1",
+  "ts": 1766000011.3,
+  "data": {
+    "cmd_id": "cmd-1",
+    "ok": true,
+    "observed_via": "ax-press",
+    "error": null,
+    "detail": "Tapped #1 Wi-Fi"
+  }
+}

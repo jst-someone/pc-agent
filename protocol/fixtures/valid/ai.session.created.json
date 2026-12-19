@@ -1,0 +1,43 @@
+{
+  "type": "ai.session.created",
+  "id": "ex-session-created-1",
+  "session": "s1",
+  "ts": 1766000000.6,
+  "data": {
+    "session": "s1",
+    "nodes": [
+      {
+        "device_id": "pc-local",
+        "platform": "windows",
+        "online": true,
+        "capabilities": [
+          "ax",
+          "screenshot",
+          "input",
+          "overlay"
+        ]
+      },
+      {
+        "device_id": "pixel-8-adb",
+        "platform": "android",
+        "online": true,
+        "capabilities": [
+          "screenshot",
+          "adb"
+        ],
+        "adb_fallback": true
+      }
+    ],
+    "modes": [
+      "dry-run",
+      "background",
+      "drive",
+      "guide"
+    ],
+    "master_switch": {
+      "enabled": false,
+      "expires_at": null,
+      "remaining_s": null
+    }
+  }
+}

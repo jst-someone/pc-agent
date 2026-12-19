@@ -1,0 +1,14 @@
+{
+  "type": "ai.confirm.request",
+  "id": "ex-confirm-req-1",
+  "session": "s1",
+  "ts": 1766000004.0,
+  "data": {
+    "confirm_id": "cfm-1",
+    "task_id": "t2",
+    "summary": "Lock laptop pc-local now?",
+    "risk": "R2",
+    "countdown_s": 30,
+    "node": "pc-local"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "type": "ai.mode.set",
+  "id": "ex-mode-set-1",
+  "session": "s1",
+  "ts": 1766000007.0,
+  "data": {
+    "mode": "background"
+  }
+}
