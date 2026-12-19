@@ -1,0 +1,11 @@
+{
+  "type": "ai.task.error",
+  "id": "bad-task-error-1",
+  "session": "s1",
+  "ts": 1766000010.5,
+  "data": {
+    "code": "ai_control_not_granted",
+    "device_id": "pixel-8",
+    "message": "Missing required fix field"
+  }
+}

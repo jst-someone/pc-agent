@@ -561,6 +561,7 @@ class PairingManager:
                 "expires_label": exp_label,
                 "preset": self.detect_preset(perms),
                 "permissions": perms,
+                "ai_drive": bool(d.get("ai_drive", False)),
             })
         return out
 

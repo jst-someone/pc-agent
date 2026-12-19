@@ -10,8 +10,7 @@
    ```
 3. Windows Firewall prompts the first time — **Allow access** (private networks is enough).
    This opens TCP 8765 (control) and UDP 54545 (auto-discovery).
-4. The console prints a 6-digit **pairing PIN**. You can also get it any time from the
-   tray icon → **Show pairing PIN** (needed when running without a console).
+4. Open **Pairing** in the app window or click tray icon → **Show pairing PIN…** to open the 2-minute pairing reveal window (needed when running without opening the dashboard).
 
 ## Connecting from your phone
 
@@ -56,7 +55,7 @@ Two options (both work with automatic LAN-first, Internet-fallback switching in 
      - Set `RELAY_KEY` on both the relay and PC (`$env:RELAY_KEY=...`) to block unauthorized hosts from registering.
      - Paired clients automatically prove authorization on `relay_connect` with a nonced HMAC (`relay_client_key`) shared during pairing; unauthenticated `relay_connect` is only allowed while the host's 2-minute **Pairing Mode** window is open.
    - On the PC: tray icon → **Configure Internet Relay...** → enter `wss://your-relay-host` (or set `REMOTE_PC_RELAY_URL`).
-   - Pair once on LAN (or via Relay while **Pairing Mode** is open, using the **PC ID** shown in tray → **Show pairing PIN & IP**).
+    - Pair once on LAN (or via Relay while **Pairing Mode** is open, using the **PC ID** shown on the **Pairing** page / tray → **Connection Details**).
 2. **Direct Tunnel / VPN (`wss://` or `ws://`)**:
    - Run Tailscale, a Cloudflare Tunnel (`cloudflared tunnel ...`), or a WireGuard VPN, and enter the `wss://` / `ws://` URL in the Android app's **Internet Setup**.
 
@@ -81,7 +80,7 @@ Two options (both work with automatic LAN-first, Internet-fallback switching in 
   - Each feature is switched on in the phone app (**Settings > Phone Link**), which also asks for the Android permission it needs. Needs `tkinter` (included with the standard python.org installer).
   - Protocol and state live in `phone_link.py` (tested in `tests/test_phone_link.py`); the window is `phone_link_ui.py`.
 - **AI Voice & Screen Assistant (`assistant/`)**:
-  - Opt-in Master Switch (default OFF), per-device `ai_control` permission (default OFF), `dry-run` / `guide` / `background` / `drive` modes, safety gate (`R0`–`R3`), Esc×2 & human-takeover kill switch, Win32 click-through overlay (`WindowsOverlay`), and offline local wake (`WindowsSpeechWakeEngine` / `OpenWakeWordEngine`).
+  - Opt-in Master Switch (default OFF; timed sessions never persist `enabled=True`), per-device `ai_control` and `Drive Mode` permissions (default OFF with mismatch surfacing across Assistant, Quick Command Bar, Tray, and Phone), `dry-run` / `guide` / `background` / `drive` modes, safety gate (`R0`–`R3`), Esc×2 & human-takeover kill switch, Win32 click-through overlay (`WindowsOverlay`), and offline local wake (`WindowsSpeechWakeEngine` / `OpenWakeWordEngine`).
   - Shared protocol schema and fixtures live in `protocol/assistant-protocol.v1.json` and `protocol/fixtures/`. See `docs/ARCHITECTURE.md`, `docs/VERIFIED_FACTS.md`, and `docs/BASELINE.md`.
 
 ## Mobile Host & `WRITE_SECURE_SETTINGS`

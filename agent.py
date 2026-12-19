@@ -824,6 +824,39 @@ def maybe_stop_voice_on_master_off(voice_pipeline, loop=None) -> bool:
     return True
 
 
+def compute_ai_control_mismatch(
+    devices: list[dict],
+    connected_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    *,
+    master_enabled: bool = False,
+) -> dict:
+    """Computes whether connected (or paired when switch ON) phone(s) lack ai_control permission."""
+    conn_set = {str(x) for x in (connected_ids or ()) if x}
+    mismatched: list[dict[str, str]] = []
+    for dev in devices or []:
+        did = str(dev.get("id") or "")
+        if not did:
+            continue
+        is_conn = did in conn_set
+        if not is_conn and not master_enabled:
+            continue
+        perms = dev.get("permissions") or {}
+        if not perms.get("ai_control", False):
+            mismatched.append({
+                "id": did,
+                "name": str(dev.get("name") or "Phone"),
+                "connected": is_conn,
+            })
+    if not mismatched:
+        return {"mismatch": False, "devices": [], "message": ""}
+    who = ", ".join(d["name"] for d in mismatched[:2])
+    return {
+        "mismatch": True,
+        "devices": mismatched,
+        "message": f"⚠ AI Control is OFF for {who} — phone commands are blocked until allowed in Devices.",
+    }
+
+
 def _on_assistant_hub_event(kind: str, payload: dict) -> None:
     if kind == "task_updated":
         _assistant_ui_cache["latest_task"] = dict(payload)
@@ -870,6 +903,15 @@ def _on_assistant_hub_event(kind: str, payload: dict) -> None:
             maybe_stop_voice_on_master_off(_voice_pipeline)
         if tray is not None:
             tray.update_menu()
+    elif kind == "task_error":
+        _assistant_ui_cache["latest_say"] = str(payload.get("message") or "")
+        if tray is not None:
+            tray.update_menu()
+        main_app_ui.notify_event("ai:error")
+    elif kind == "permissions_changed":
+        if tray is not None:
+            tray.update_menu()
+        main_app_ui.notify_event("ai:permissions")
     elif kind == "error":
         _assistant_ui_cache["latest_say"] = str(payload.get("message") or "")
     main_app_ui.notify_event(f"ai:{kind}")
@@ -1517,9 +1559,10 @@ async def handle_client(ws, is_relay: bool = False):
                             "allowed_folders": pairing.allowed_folders,
                             "mac": MAC_ADDRESS,
                             "screen_enabled": stream_gate.is_set(),
-                            "permissions": perms,
+                            "permissions": dict(perms, ai_drive=pairing.get_device_drive_allowed(device_id)),
                             "location": pc_monitor.get_location(allow_lookup=False),
                         }))
+                        main_app_ui.notify_event("ai:permissions")
 
                         async def _push_initial_status(sock=ws, via="relay" if is_relay else "lan"):
                             try:
@@ -1956,14 +1999,21 @@ def _toggle_hosting():  # runs on the event loop
 
 def _set_device_perms(device_id: str, perms: dict):  # runs on the event loop
     updated = pairing.set_device_permissions(device_id, perms)
+    if "ai_drive" in (perms or {}):
+        pairing.set_device_drive_allowed(device_id, bool(perms["ai_drive"]))
     if updated is not None:
-        activity.record("permission_change", f"Updated permissions for {device_id}: {updated}", device_id)
+        drive_ok = pairing.get_device_drive_allowed(device_id)
+        wire_perms = dict(updated, ai_drive=drive_ok)
+        activity.record("permission_change", f"Updated permissions for {device_id}: {wire_perms}", device_id)
         for c, did in list(connected_clients.items()):
             if did == device_id:
-                asyncio.ensure_future(c.send(json.dumps({"type": "permissions_info", "permissions": updated})))
+                asyncio.ensure_future(c.send(json.dumps({"type": "permissions_info", "permissions": wire_perms})))
+        if assistant_hub is not None:
+            asyncio.ensure_future(assistant_hub.notify_permissions_changed(device_id))
         if tray:
             tray.update_menu()
         main_app_ui.notify_event("devices")
+        main_app_ui.notify_event("ai:permissions")
 
 
 def _setup_logging():
@@ -2257,6 +2307,11 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
             for n in hub.nodes.list_nodes():
                 if n.platform == "android" and "phone" not in targets:
                     targets.append("phone")
+            mismatch = compute_ai_control_mismatch(
+                pairing.list_devices(),
+                connected_clients.values(),
+                master_enabled=hub.is_master_enabled(),
+            )
             return {
                 "master_switch": hub.master_switch_state(),
                 "budget": hub.budget.snapshot(),
@@ -2266,7 +2321,29 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                 "pending_confirm": _assistant_ui_cache.get("pending_confirm"),
                 "voice": dict(_voice_ui_cache),
                 "latency": hub.get_latency_report(),
+                "ai_control_mismatch": mismatch,
             }
+
+        def grant_ai_control(self, device_id: str | None = None) -> bool:
+            hub = get_or_create_assistant_hub()
+            did = str(device_id or "").strip()
+            if not did:
+                mm = compute_ai_control_mismatch(
+                    pairing.list_devices(),
+                    connected_clients.values(),
+                    master_enabled=True,
+                )
+                devs = mm.get("devices") or []
+                if devs:
+                    did = str(devs[0].get("id") or "")
+            if not did:
+                all_devs = pairing.list_devices()
+                if all_devs:
+                    did = str(all_devs[0].get("id") or "")
+            if not did:
+                return False
+            loop.call_soon_threadsafe(_set_device_perms, did, {"ai_control": True})
+            return True
 
         def set_assistant_enabled(self, enabled: bool, duration_minutes: int | None = None):
             hub = get_or_create_assistant_hub()
@@ -2480,6 +2557,11 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         on_toggle_voice=app_controller.toggle_voice_from_tray,
         get_voice_state=app_controller.get_voice_state,
         on_push_to_talk=app_controller.trigger_push_to_talk,
+        get_ai_mismatch=lambda: compute_ai_control_mismatch(
+            pairing.list_devices(),
+            connected_clients.values(),
+            master_enabled=hub.is_master_enabled(),
+        ),
     )
     _start_voice_hotkey(hub.config.assistant.hotkey, lambda: app_controller.open_quick_command())
     _start_kill_switch(loop, hub)

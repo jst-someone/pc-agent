@@ -210,17 +210,17 @@ class AssistantPage:
 
         # 3b. AI Control mismatch banner (Master Switch ON while connected/paired phone lacks ai_control)
         self._perm_warn_banner = ModernCard(self.body, bg=p.WARN_BG, border=p.WARN, padx=16, pady=9)
-        self._perm_warn_lbl = tk.Label(
+        self._mismatch_device_ids: list[str] = []
+        # Pack right-side action buttons before expanding label so buttons never clip or overlap text
+        self._grant_ai_btn = PrimaryButton(
             self._perm_warn_banner,
-            text="AI Control is not granted for your phone — enable it in Devices.",
-            bg=p.WARN_BG,
-            fg=p.FG,
-            font=theme_mgr.font(9, bold=True),
-            anchor="w",
-            wraplength=560,
-            justify="left",
+            "Grant AI Control",
+            self._grant_mismatch_ai_control,
+            padx=10,
+            pady=4,
+            size=8,
         )
-        self._perm_warn_lbl.pack(side="left", fill="x", expand=True)
+        self._grant_ai_btn.pack(side="right", padx=(6, 0))
         SecondaryButton(
             self._perm_warn_banner,
             "Open Devices →",
@@ -230,6 +230,17 @@ class AssistantPage:
             size=8,
             tooltip="Open Devices page to grant AI Control",
         ).pack(side="right")
+        self._perm_warn_lbl = tk.Label(
+            self._perm_warn_banner,
+            text="AI Control is not granted for your phone — enable it in Devices.",
+            bg=p.WARN_BG,
+            fg=p.FG,
+            font=theme_mgr.font(9, bold=True),
+            anchor="w",
+            wraplength=360,
+            justify="left",
+        )
+        self._perm_warn_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         # 4. Inline Confirmation Banner (packed above output card when active)
         self.confirm_banner = ModernCard(self.body, bg=p.WARN_BG, border=p.WARN, padx=16, pady=10)
@@ -334,7 +345,7 @@ class AssistantPage:
     def _relayout(self, width: int) -> None:
         w = max(320, int(width or 0))
         self._run_hint_lbl.configure(wraplength=max(220, w - 56))
-        self._perm_warn_lbl.configure(wraplength=max(180, w - 190))
+        self._perm_warn_lbl.configure(wraplength=max(160, w - 340))
         self._confirm_banner_lbl.configure(wraplength=max(180, w - 220))
         self.say_lbl.configure(wraplength=max(220, w - 72))
 
@@ -417,6 +428,22 @@ class AssistantPage:
                 self.scope_var.set(self._last_scope)
                 return
         self._last_scope = chosen
+
+    def _grant_mismatch_ai_control(self) -> None:
+        if hasattr(self.ctrl, "grant_ai_control"):
+            ok = bool(self.ctrl.grant_ai_control(self._mismatch_device_ids[0] if self._mismatch_device_ids else None))
+            if ok:
+                self.on_toast("AI Control granted for paired phone", "good")
+                self._safe_after_refresh(80)
+                return
+        if hasattr(self.ctrl, "set_device_perms") and self._mismatch_device_ids:
+            for did in self._mismatch_device_ids:
+                self.ctrl.set_device_perms(did, {"ai_control": True})
+            self.on_toast("AI Control granted for paired phone", "good")
+            self._safe_after_refresh(80)
+            return
+        if self.on_navigate:
+            self.on_navigate("devices")
 
     def _set_switch(self, enabled: bool, minutes: int | None) -> None:
         if not hasattr(self.ctrl, "set_assistant_enabled"):
@@ -836,21 +863,29 @@ class AssistantPage:
             "\n".join(steps) if steps else "No tasks yet — run one above to inspect planning and execution steps.",
         )
 
-        # Surface mismatch warning if Master Switch is ON while paired phone lacks AI Control permission
-        mismatch_names: list[str] = []
-        if enabled and hasattr(self.ctrl, "get_devices"):
+        # Surface mismatch warning if Master Switch is ON or a phone is connected without AI Control permission
+        mismatch_devices: list[dict] = []
+        mm_snap = snap.get("ai_control_mismatch")
+        if isinstance(mm_snap, dict) and mm_snap.get("mismatch"):
+            mismatch_devices = list(mm_snap.get("devices") or [])
+        elif hasattr(self.ctrl, "get_devices"):
             try:
-                for dev in self.ctrl.get_devices() or []:
-                    perms = dev.get("permissions") or {}
-                    if not perms.get("ai_control", False):
-                        fn, _ms = friendly_device_name(str(dev.get("name") or "Phone"))
-                        mismatch_names.append(fn)
+                is_conn = False
+                if hasattr(self.ctrl, "get_connection_details"):
+                    is_conn = bool((self.ctrl.get_connection_details() or {}).get("connected"))
+                if enabled or is_conn:
+                    for dev in self.ctrl.get_devices() or []:
+                        perms = dev.get("permissions") or {}
+                        if not perms.get("ai_control", False):
+                            fn, _ms = friendly_device_name(str(dev.get("name") or "Phone"))
+                            mismatch_devices.append({"id": str(dev.get("id") or ""), "name": fn})
             except Exception:
                 pass
-        if mismatch_names and self.on_navigate is not None:
-            who = ", ".join(mismatch_names[:2])
+        self._mismatch_device_ids = [str(d.get("id") or "") for d in mismatch_devices if d.get("id")]
+        if mismatch_devices:
+            who = ", ".join(str(d.get("name") or "Phone") for d in mismatch_devices[:2])
             self._perm_warn_lbl.configure(
-                text=f"AI Control is OFF for {who} — phone commands will be denied until enabled in Devices."
+                text=f"AI Control is OFF for {who} — phone commands will be denied until allowed."
             )
             if not self._perm_warn_banner.winfo_manager():
                 self._perm_warn_banner.pack(fill="x", padx=4, pady=(0, SPACE_SM), before=self._out_card)

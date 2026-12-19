@@ -25,6 +25,7 @@
         "ai.confirm.request",
         "ai.wake.ignore",
         "ai.error",
+        "ai.task.error",
         "node.hello",
         "node.observe",
         "node.elements",
@@ -113,6 +114,10 @@
     {
       "if": { "properties": { "type": { "const": "ai.error" } } },
       "then": { "properties": { "data": { "$ref": "#/$defs/ai.error" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.task.error" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.task.error" } } }
     },
     {
       "if": { "properties": { "type": { "const": "node.hello" } } },
@@ -338,6 +343,14 @@
             "expires_at": { "type": ["number", "null"], "minimum": 0 },
             "remaining_s": { "type": ["integer", "null"], "minimum": 0 }
           }
+        },
+        "permissions": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ai_control": { "type": "boolean" },
+            "ai_drive": { "type": "boolean" }
+          }
         }
       }
     },
@@ -397,6 +410,19 @@
       "properties": {
         "code": { "type": "string", "minLength": 1, "maxLength": 64 },
         "message": { "type": "string", "maxLength": 1000 }
+      }
+    },
+    "ai.task.error": {
+      "type": "object",
+      "required": ["code", "fix", "device_id", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "fix": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "device_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "permission": { "type": "string", "maxLength": 64 },
+        "task_id": { "type": "string", "maxLength": 128 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1000 }
       }
     },
     "node.hello": {
@@ -721,6 +747,19 @@
       "data": {
         "code": "assistant_disabled",
         "message": "Assistant master switch is OFF on PC. Enable it on PC to control the laptop."
+      }
+    },
+    {
+      "type": "ai.task.error",
+      "id": "ex-task-error-1",
+      "session": "s1",
+      "ts": 1766000010.5,
+      "data": {
+        "code": "ai_control_not_granted",
+        "fix": "grant_ai_control",
+        "device_id": "pixel-8",
+        "permission": "ai_control",
+        "message": "This PC hasn't allowed AI control for this phone. Open PC -> Devices & Security to allow."
       }
     },
     {

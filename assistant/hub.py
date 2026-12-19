@@ -424,6 +424,10 @@ class AssistantHub:
         return sess, env
 
     def _build_session_state_env(self, sid: str) -> dict[str, Any]:
+        sess = self._sessions.get(sid)
+        is_remote = bool(sess.is_remote) if sess is not None else False
+        did = sess.device_id if sess is not None else "local_pc"
+        perms = self._get_permissions(did, is_remote=is_remote)
         return make_envelope(
             "ai.session.created",
             f"sc-{uuid.uuid4().hex[:10]}",
@@ -432,6 +436,10 @@ class AssistantHub:
                 "nodes": [n.to_session_summary() for n in self.nodes.list_nodes()],
                 "modes": list(ALL_MODES),
                 "master_switch": self.master_switch_state(),
+                "permissions": {
+                    "ai_control": bool(perms.get("ai_control", False)),
+                    "ai_drive": bool(self._is_drive_allowed(did, is_remote=is_remote)),
+                },
             },
             session=sid,
             ts=float(self._clock()),
@@ -466,6 +474,146 @@ class AssistantHub:
         await self._safe_send(sess, env)
         self._notify_ui_listeners("error", env["data"])
         return env
+
+    async def _send_permission_refusal(
+        self,
+        sess: ClientSession,
+        *,
+        code: str,
+        fix: str,
+        permission: str,
+        legacy_code: str,
+        message: str,
+        task_id: str = "",
+        audit_event: str = "task_rejected",
+        speak_reply: bool = True,
+    ) -> dict[str, Any]:
+        self.audit.log(
+            audit_event,
+            task_id=task_id,
+            device_id=sess.device_id,
+            decision="deny",
+            risk="R2",
+            summary=f"Rejected ({code}): {message[:180]}",
+        )
+        err_data: dict[str, Any] = {
+            "code": code,
+            "fix": fix,
+            "device_id": sess.device_id,
+            "permission": permission,
+            "message": message,
+        }
+        if task_id:
+            err_data["task_id"] = task_id
+        task_err_env = make_envelope(
+            "ai.task.error",
+            f"te-{uuid.uuid4().hex[:10]}",
+            err_data,
+            session=sess.session_id,
+            ts=float(self._clock()),
+        )
+        await self._safe_send(sess, task_err_env)
+        self._notify_ui_listeners("task_error", task_err_env["data"])
+
+        say_data = {
+            "text": message,
+            "speak": bool(speak_reply and self.config.assistant.speak_replies != "off"),
+            "lang": self.config.assistant.language or "auto",
+        }
+        say_env = make_envelope(
+            "ai.say",
+            f"sy-{uuid.uuid4().hex[:10]}",
+            say_data,
+            session=sess.session_id,
+            ts=float(self._clock()),
+        )
+        await self._safe_send(sess, say_env)
+        self._notify_ui_listeners("say", say_env["data"])
+        return await self._send_error(sess, legacy_code, message)
+
+    async def notify_permissions_changed(self, device_id: str) -> None:
+        """Stops any active tasks whose permission was revoked mid-task and syncs sessions."""
+        if not device_id:
+            return
+        perms = self._get_permissions(device_id, is_remote=True)
+        ai_ok = bool(perms.get("ai_control", False))
+        drive_ok = bool(self._is_drive_allowed(device_id, is_remote=True))
+
+        # Stop running tasks owned by this device if their required permission was revoked
+        for rec in list(self._tasks.values()):
+            if rec.device_id != device_id:
+                continue
+            active = rec.asyncio_task is not None and not rec.asyncio_task.done()
+            if not active:
+                continue
+            revoked_code = ""
+            revoked_fix = ""
+            revoked_perm = ""
+            revoked_msg = ""
+            if not ai_ok:
+                revoked_code = "ai_control_not_granted"
+                revoked_fix = "grant_ai_control"
+                revoked_perm = "ai_control"
+                revoked_msg = "Stopped active task: AI Control permission was revoked on this PC. Open PC → Devices & Security to allow."
+            elif rec.mode == "drive" and not drive_ok:
+                revoked_code = "drive_mode_not_granted"
+                revoked_fix = "grant_drive_mode"
+                revoked_perm = "ai_drive"
+                revoked_msg = "Stopped active task: Drive mode permission was revoked on this PC. Open PC → Devices & Security to allow."
+            if not revoked_code:
+                continue
+
+            rec.asyncio_task.cancel()
+            rec.state = "stopped"
+            rec.summary = revoked_msg
+            for pc in list(self._pending_confirms.values()):
+                if pc.task_id == rec.task_id and not pc.future.done():
+                    pc.future.set_result(False)
+            for node in self.nodes.list_nodes():
+                try:
+                    await node.stop(scope="revoked")
+                except Exception:
+                    pass
+            sess = self._sessions.get(rec.session_id)
+            upd_env = make_envelope(
+                "ai.task.updated",
+                f"tu-{uuid.uuid4().hex[:10]}",
+                {
+                    "task_id": rec.task_id,
+                    "state": "stopped",
+                    "title": rec.title,
+                    "steps": rec.steps + [revoked_msg],
+                    "summary": revoked_msg,
+                },
+                session=rec.session_id,
+                ts=float(self._clock()),
+            )
+            if sess is not None:
+                await self._safe_send(sess, upd_env)
+                await self._send_permission_refusal(
+                    sess,
+                    code=revoked_code,
+                    fix=revoked_fix,
+                    permission=revoked_perm,
+                    legacy_code="permission_denied" if revoked_perm == "ai_control" else "drive_not_enabled",
+                    message=revoked_msg,
+                    task_id=rec.task_id,
+                    audit_event="task_revoked",
+                    speak_reply=True,
+                )
+            else:
+                self.audit.log("task_revoked", task_id=rec.task_id, device_id=device_id, decision="deny", risk="R2", summary=revoked_msg)
+            self._notify_ui_listeners("task_updated", upd_env["data"])
+
+        for sid in list(self._device_session_ids.get(device_id, ())):
+            sess = self._sessions.get(sid)
+            if sess is not None and sess.send_fn is not None:
+                await self._safe_send(sess, self._build_session_state_env(sid))
+        self._notify_ui_listeners("permissions_changed", {
+            "device_id": device_id,
+            "ai_control": ai_ok,
+            "ai_drive": drive_ok,
+        })
 
     # ---- Confirmations ----
 
@@ -698,17 +846,15 @@ class AssistantHub:
     async def _handle_audio_end(self, sess: ClientSession, data: dict[str, Any]) -> dict[str, Any] | None:
         buf = bytes(self._audio_buffers.pop(sess.session_id, b""))
         if sess.is_remote and not self._get_permissions(sess.device_id, is_remote=True).get("ai_control", False):
-            self.audit.log(
-                "audio_rejected",
-                device_id=sess.device_id,
-                decision="deny",
-                risk="R2",
-                summary="Rejected ai.audio.end: device missing ai_control permission",
-            )
-            return await self._send_error(
+            return await self._send_permission_refusal(
                 sess,
-                "permission_denied",
-                "AI Control permission is disabled for this phone. Enable it on the PC Devices page.",
+                code="ai_control_not_granted",
+                fix="grant_ai_control",
+                permission="ai_control",
+                legacy_code="permission_denied",
+                message="This PC hasn't allowed AI control for this phone. Open PC → Devices & Security to allow.",
+                audit_event="audio_rejected",
+                speak_reply=True,
             )
         if not self.is_master_enabled():
             self.audit.log(
@@ -849,10 +995,15 @@ class AssistantHub:
         if msg_type == "ai.mode.set":
             req_mode = str(data["mode"])
             if req_mode == "drive" and not self._is_drive_allowed(active_sess.device_id, is_remote=active_sess.is_remote):
-                return await self._send_error(
+                return await self._send_permission_refusal(
                     active_sess,
-                    "drive_not_enabled",
-                    "Drive mode requires explicit per-device opt-in on the PC.",
+                    code="drive_mode_not_granted",
+                    fix="grant_drive_mode",
+                    permission="ai_drive",
+                    legacy_code="drive_not_enabled",
+                    message="Drive mode is not allowed for this phone. Open PC → Devices & Security to allow Drive mode.",
+                    audit_event="mode_rejected",
+                    speak_reply=False,
                 )
             active_sess.mode = req_mode
             self._notify_ui_listeners("mode", {"session": active_sess.session_id, "mode": req_mode})
@@ -862,10 +1013,15 @@ class AssistantHub:
             if is_remote and self.pairing is not None:
                 perms = self.pairing.get_device_permissions(active_sess.device_id)
                 if not perms.get("ai_control", False):
-                    return await self._send_error(
+                    return await self._send_permission_refusal(
                         active_sess,
-                        "assistant_disabled",
-                        "AI Control permission is OFF for this phone — enable it in PC Helper -> Devices.",
+                        code="ai_control_not_granted",
+                        fix="grant_ai_control",
+                        permission="ai_control",
+                        legacy_code="assistant_disabled",
+                        message="This PC hasn't allowed AI control for this phone. Open PC → Devices & Security to allow.",
+                        audit_event="master_switch_rejected",
+                        speak_reply=True,
                     )
             enabled_val = bool(data.get("enabled", False))
             dur_raw = data.get("duration_minutes")
@@ -959,24 +1115,27 @@ class AssistantHub:
 
         perms = self._get_permissions(sess.device_id, is_remote=sess.is_remote)
         if sess.is_remote and not perms.get("ai_control", False):
-            self.audit.log(
-                "task_rejected",
-                device_id=sess.device_id,
-                decision="deny",
-                risk="R2",
-                summary="Rejected ai.task.start: device missing ai_control permission",
-            )
-            return await self._send_error(
+            return await self._send_permission_refusal(
                 sess,
-                "permission_denied",
-                "AI Control permission is disabled for this phone. Enable it on the PC Devices page.",
+                code="ai_control_not_granted",
+                fix="grant_ai_control",
+                permission="ai_control",
+                legacy_code="permission_denied",
+                message="This PC hasn't allowed AI control for this phone. Open PC → Devices & Security to allow.",
+                audit_event="task_rejected",
+                speak_reply=True,
             )
 
         if req_mode == "drive" and not self._is_drive_allowed(sess.device_id, is_remote=sess.is_remote):
-            return await self._send_error(
+            return await self._send_permission_refusal(
                 sess,
-                "drive_not_enabled",
-                "Drive mode is disabled until explicitly opted in on the PC.",
+                code="drive_mode_not_granted",
+                fix="grant_drive_mode",
+                permission="ai_drive",
+                legacy_code="drive_not_enabled",
+                message="Drive mode is not allowed for this phone. Open PC → Devices & Security to allow Drive mode.",
+                audit_event="task_rejected",
+                speak_reply=True,
             )
 
         # Rate limit: max 6 tasks per minute per device (Section 9.7)

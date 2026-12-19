@@ -72,6 +72,7 @@ class TrayIcon:
         on_toggle_voice=None,
         get_voice_state=None,
         on_push_to_talk=None,
+        get_ai_mismatch=None,
         **_legacy,
     ):
         self._idle_icon = _make_icon("gray")
@@ -86,6 +87,7 @@ class TrayIcon:
         self._on_toggle_voice = on_toggle_voice
         self._get_voice_state = get_voice_state
         self._on_push_to_talk = on_push_to_talk
+        self._get_ai_mismatch = get_ai_mismatch
         self._connected = False
         self._device_name = ""
         self._relay_state = "Disabled"
@@ -115,6 +117,7 @@ class TrayIcon:
                         pystray.MenuItem("Turn Off", lambda i, it: self._toggle_ai(-1)),
                     ),
                 ),
+                pystray.MenuItem(self._ai_mismatch_line, lambda i, it: self._open_app("devices")),
                 pystray.MenuItem(self._voice_line, self._toggle_voice),
                 pystray.MenuItem("Talk Now (Push-to-Talk)", self._push_to_talk),
                 pystray.MenuItem("Stop Assistant", self._stop_ai),
@@ -172,13 +175,35 @@ class TrayIcon:
         # Never expose the pairing PIN in the tray menu label (visible over lock/screen-share).
         return "Show pairing PIN…"
 
+    def _mismatch_summary(self) -> dict | None:
+        if self._get_ai_mismatch is None:
+            return None
+        try:
+            res = self._get_ai_mismatch()
+            if isinstance(res, dict) and res.get("mismatch"):
+                return res
+        except Exception:
+            pass
+        return None
+
+    def _ai_mismatch_line(self, _item=None) -> str:
+        mm = self._mismatch_summary()
+        if mm:
+            names = [str(d.get("name") or "Phone") for d in (mm.get("devices") or [])]
+            who = ", ".join(names[:2]) or "Phone"
+            return f"⚠ AI Control OFF for {who} — Open Devices"
+        return "✓ Phone AI Control OK"
+
     def _build_title(self) -> str:
         if self._connected and self._device_name:
-            base = f"PC Agent — Connected ({self._device_name[:28]})"
+            base = f"PC Agent — Connected ({self._device_name[:24]})"
         elif self._connected:
             base = "PC Agent — Connected"
         else:
             base = "PC Agent — Disconnected (Idle)"
+        mm = self._mismatch_summary()
+        if mm:
+            return f"{base} · {self._ai_line()} · ⚠ Phone AI Control OFF"
         return f"{base} · {self._ai_line()}"
 
     def update_menu(self):

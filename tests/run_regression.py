@@ -18,6 +18,8 @@ REGRESSION_MODULES = [
     "tests.test_group_b_overlay_and_switch",
     # Phase 2A master-switch defaults & OFF guards
     "tests.test_phase2_master_switch",
+    # Phase 2B AI Control & Drive mode mismatch surfacing
+    "tests.test_phase2_permission_mismatch",
 ]
 
 

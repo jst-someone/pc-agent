@@ -73,6 +73,7 @@ class QuickCommandBar:
         self.switch_badge.pack(side="left", padx=(0, 6))
 
         self.enable_btn = SecondaryButton(hdr, "Enable 1h", self._enable_switch, padx=8, pady=2, size=8)
+        self.grant_ai_btn = SecondaryButton(hdr, "Grant Phone AI", self._grant_ai_control, padx=8, pady=2, size=8)
 
         SecondaryButton(hdr, "×", self.close, padx=8, pady=2, size=8, tooltip="Close (Esc)").pack(side="right")
         if self.on_open_full is not None:
@@ -209,6 +210,15 @@ class QuickCommandBar:
             self.ctrl.set_assistant_enabled(True, 60)
             self.root.after(100, self.refresh)
 
+    def _grant_ai_control(self) -> None:
+        if hasattr(self.ctrl, "grant_ai_control"):
+            if self.ctrl.grant_ai_control():
+                if self.on_toast:
+                    self.on_toast("AI Control granted for paired phone", "good")
+                self.root.after(80, self.refresh)
+                return
+        self._open_full()
+
     def _toggle_mic(self) -> None:
         if not hasattr(self.ctrl, "trigger_push_to_talk"):
             return
@@ -304,8 +314,18 @@ class QuickCommandBar:
 
         latest = snap.get("latest_task") or {}
         summary = str(latest.get("summary") or snap.get("latest_say") or "").strip()
+        mismatch = snap.get("ai_control_mismatch") or {}
+        has_mismatch = bool(isinstance(mismatch, dict) and mismatch.get("mismatch"))
+        if has_mismatch:
+            if not self.grant_ai_btn.winfo_manager():
+                self.grant_ai_btn.pack(side="left", padx=(0, 6))
+        elif self.grant_ai_btn.winfo_manager():
+            self.grant_ai_btn.pack_forget()
+
         if summary:
             self.status_lbl.configure(text=summary[:220])
+        elif has_mismatch and mismatch.get("message"):
+            self.status_lbl.configure(text=str(mismatch["message"])[:220])
         elif not enabled:
             self.status_lbl.configure(text="Assistant is OFF — click Enable (60m, private) to run PC commands.")
         elif v_state == "capturing":

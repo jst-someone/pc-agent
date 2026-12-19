@@ -883,21 +883,29 @@ class DeviceCard(ModernCard):
             ("audio", "Audio"),
             ("terminal", "Terminal"),
             ("ai_control", "AI Control"),
+            ("ai_drive", "Drive Mode"),
         ]
+        cols = 4 if narrow else 5
         for idx, (pkey, plabel) in enumerate(perm_defs):
-            enabled = bool(perms.get(pkey, pkey not in ("terminal", "ai_control")))
+            if pkey == "ai_drive":
+                enabled = bool(device.get("ai_drive", False))
+            else:
+                enabled = bool(perms.get(pkey, pkey not in ("terminal", "ai_control")))
             btn = FluentButton(
                 perm_bar,
                 f"{'✓' if enabled else '○'} {plabel}",
-                lambda k=pkey, cur=perms: _flip(k, cur),
+                lambda k=pkey, cur=perms, drv=bool(device.get("ai_drive", False)): _flip(k, cur, drv),
                 variant="good" if enabled else "secondary",
                 padx=8,
                 pady=3,
                 size=8,
             )
-            btn.grid(row=idx // (4 if narrow else 8), column=idx % (4 if narrow else 8), padx=(0, 6), pady=2, sticky="w")
+            btn.grid(row=idx // cols, column=idx % cols, padx=(0, 6), pady=2, sticky="w")
 
-        def _flip(key: str, cur_perms: dict):
+        def _flip(key: str, cur_perms: dict, cur_drive: bool):
             updated = dict(cur_perms)
-            updated[key] = not bool(updated.get(key, key not in ("terminal", "ai_control")))
+            if key == "ai_drive":
+                updated["ai_drive"] = not bool(cur_drive)
+            else:
+                updated[key] = not bool(updated.get(key, key not in ("terminal", "ai_control")))
             on_perm_toggle(did, updated)

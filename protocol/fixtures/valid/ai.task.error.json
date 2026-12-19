@@ -1,0 +1,13 @@
+{
+  "type": "ai.task.error",
+  "id": "fix-task-error-1",
+  "session": "s1",
+  "ts": 1766000010.5,
+  "data": {
+    "code": "ai_control_not_granted",
+    "fix": "grant_ai_control",
+    "device_id": "pixel-8",
+    "permission": "ai_control",
+    "message": "This PC hasn't allowed AI control for this phone. Open PC -> Devices & Security to allow."
+  }
+}
