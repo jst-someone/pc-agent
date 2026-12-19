@@ -196,7 +196,7 @@ class AssistantPage:
             chip_btn.configure(highlightbackground=p.ACCENT_SOFT if p.is_dark else p.BORDER_STRONG)
             chip_btn.pack(side="left", padx=(0, 6))
 
-        tk.Label(
+        self._run_hint_lbl = tk.Label(
             run_card,
             text="Dry-run previews actions · R2/R3 steps ask before executing · Windows blocks non-elevated hooks on UAC prompts.",
             bg=p.CARD,
@@ -205,7 +205,8 @@ class AssistantPage:
             anchor="w",
             wraplength=760,
             justify="left",
-        ).pack(fill="x", pady=(8, 0))
+        )
+        self._run_hint_lbl.pack(fill="x", pady=(8, 0))
 
         # 3b. AI Control mismatch banner (Master Switch ON while connected/paired phone lacks ai_control)
         self._perm_warn_banner = ModernCard(self.body, bg=p.WARN_BG, border=p.WARN, padx=16, pady=9)
@@ -327,7 +328,15 @@ class AssistantPage:
         self._set_text(self.diag_box, "No diagnostics run yet — click Run Doctor, Auto-Pick Models, or Refresh Audit.")
 
         self._select_output_tab("timeline")
+        self.scroll.canvas.bind("<Configure>", lambda e: self._relayout(e.width), add="+")
         self.refresh()
+
+    def _relayout(self, width: int) -> None:
+        w = max(320, int(width or 0))
+        self._run_hint_lbl.configure(wraplength=max(220, w - 56))
+        self._perm_warn_lbl.configure(wraplength=max(180, w - 190))
+        self._confirm_banner_lbl.configure(wraplength=max(180, w - 220))
+        self.say_lbl.configure(wraplength=max(220, w - 72))
 
     def _select_output_tab(self, tab: str) -> None:
         self._output_tab = tab
@@ -436,8 +445,8 @@ class AssistantPage:
         dlg = tk.Toplevel(self.parent)
         dlg.title("Set Up 'Hey Onyx'")
         dlg.configure(bg=p.SURFACE)
-        dlg.geometry("420x230")
-        dlg.resizable(False, False)
+        dlg.minsize(380, 210)
+        dlg.resizable(True, True)
         dlg.transient(self.parent.winfo_toplevel())
 
         tk.Label(
@@ -458,7 +467,7 @@ class AssistantPage:
             fg=p.MUTED,
             font=theme_mgr.font(9),
             justify="left",
-            wraplength=380,
+            wraplength=theme_mgr.scaled_px(380, dlg),
         )
         info_lbl.pack(anchor="w", padx=18, pady=(0, 12))
         prog_lbl = tk.Label(dlg, text="Click Start, then speak clearly after each prompt.", bg=p.SURFACE, fg=p.ACCENT, font=theme_mgr.font(10, bold=True))
@@ -624,7 +633,8 @@ class AssistantPage:
             dlg.title(f"Confirm Action ({risk})")
             dlg.configure(bg=p.SURFACE)
             dlg.attributes("-topmost", True)
-            dlg.resizable(False, False)
+            dlg.minsize(360, 170)
+            dlg.resizable(True, True)
             dlg.protocol("WM_DELETE_WINDOW", lambda: self._answer_confirm(False))
             self._confirm_dlg = dlg
 

@@ -65,6 +65,46 @@ class PairingAndPermissionsTests(unittest.TestCase):
         self.assertEqual(err, "pairing_closed")
         self.pm.open_pairing_window(120)
         self.assertTrue(self.pm.is_pairing_open())
+        opened_pin = self.pm.current_pin
+        self.pm._pairing_open_until = time.time() - 1.0
+        self.assertFalse(self.pm.is_pairing_open())
+        self.assertEqual(self.pm.pairing_seconds_left(), 0)
+        self.assertNotEqual(self.pm.current_pin, opened_pin)
+
+    def test_no_pin_in_tray_notifications_or_console_prints(self):
+        import io
+        from contextlib import redirect_stdout
+        import agent
+
+        pin = self.pm.current_pin
+        self.pm.open_pairing_window(120)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            print(agent.format_startup_pairing_notice(self.pm))
+            print(agent.format_post_pair_notice())
+        printed = buf.getvalue()
+        self.assertNotIn(pin, printed)
+        self.assertIn("Pairing window open for", printed)
+
+        opened_views = []
+        events = []
+        revealed = []
+        notifs = []
+        old_notify = agent._show_desktop_notification
+        agent._show_desktop_notification = lambda title, msg: notifs.append((title, msg))
+        try:
+            agent.trigger_show_pin_from_tray(
+                lambda: revealed.append(True),
+                lambda ev: events.append(ev),
+                lambda view=None: opened_views.append(view),
+            )
+        finally:
+            agent._show_desktop_notification = old_notify
+
+        self.assertEqual(revealed, [True])
+        self.assertEqual(events, ["reveal_pairing"])
+        self.assertEqual(opened_views, ["pairing"])
+        self.assertEqual(notifs, [])
 
     def test_token_expiry_last_seen_and_rotation(self):
         tok1, err = self.pm.try_pin(self.pm.current_pin, device_name="Pixel", expires_days=7)

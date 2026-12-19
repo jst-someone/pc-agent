@@ -1,3 +1,4 @@
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -28,7 +29,10 @@ class TrayTests(unittest.TestCase):
         )
         self.assertFalse(t._connected)
         self.assertIn("Disconnected", t._status_line())
-        self.assertIn("482910", t._pin_line())
+        pin_label = t._pin_line()
+        self.assertEqual(pin_label, "Show pairing PIN…")
+        self.assertNotIn("482910", pin_label)
+        self.assertIsNone(re.search(r"\d{6}", pin_label))
 
         t.set_connected(True, "Pixel 8")
         self.assertTrue(t._connected)

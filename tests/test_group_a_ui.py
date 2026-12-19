@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import time
@@ -168,9 +169,29 @@ class GroupAUITests(unittest.TestCase):
             }
             win.pairing_page.refresh_countdown()
             self.assertEqual(win.pairing_page.pin_lbl.cget("text"), "••••••")
+            self.assertIsNone(win.pairing_page._qr_tk)
+            self.assertEqual(str(win.pairing_page.qr_lbl.cget("image")), "")
+            self.assertEqual(win.pairing_page._last_uri, "")
+
+            # Tray-triggered reveal opens QR & PIN cleanly
+            win.pairing_page.ctrl.get_pairing_info = lambda: {
+                "pin": "654321",
+                "pairing_left": 115,
+                "pc_name": "TEST-PC",
+                "pc_id": "test-pc-id",
+                "ips": ["192.168.1.50"],
+                "port": 8765,
+                "tls_enabled": True,
+                "cert_fp": "ab" * 32,
+                "relay_url": "",
+                "relay_state": "Disabled",
+                "e2e_key": "",
+            }
+            win.pairing_page.reveal_from_window()
+            self.assertEqual(win.pairing_page.pin_lbl.cget("text"), "654321")
         finally:
             try:
-                win.root.destroy()
+                win.destroy()
             except Exception:
                 pass
 
@@ -247,11 +268,37 @@ class GroupAUITests(unittest.TestCase):
             self.assertEqual(str(v._photos_c_save_btn.cget("state")), "disabled")
             self.assertEqual(str(v._photos_c_lightbox_btn.cget("state")), "disabled")
 
-            # Opening conversation enables compose and displays full OTP inside opened thread
-            win.selected_address = "JD-JioPay-S"
-            win._refresh_conversation()
+            # Opening conversation enables compose and masks OTP by default until Show code is clicked
+            v.selected_address = "JD-JioPay-S"
+            v.refresh_conversation()
             self.assertEqual(str(v._msg_send_btn.cget("state")), "normal")
             self.assertEqual(str(v.msg_entry.cget("state")), "normal")
+            canvas_texts = [
+                v.msg_canvas.itemcget(item_id, "text")
+                for item_id in v.msg_canvas.find_all()
+                if v.msg_canvas.type(item_id) == "text"
+            ]
+            joined_masked = "\n".join(canvas_texts)
+            self.assertNotIn("923022", joined_masked)
+            self.assertIn("••••••", joined_masked)
+            self.assertEqual(v._msg_show_code_btn.cget("text"), "Show code")
+
+            v._toggle_reveal_otp()
+            canvas_texts_revealed = [
+                v.msg_canvas.itemcget(item_id, "text")
+                for item_id in v.msg_canvas.find_all()
+                if v.msg_canvas.type(item_id) == "text"
+            ]
+            self.assertIn("923022", "\n".join(canvas_texts_revealed))
+            self.assertEqual(v._msg_show_code_btn.cget("text"), "Hide code")
+
+            v._toggle_reveal_otp()
+            canvas_texts_rehidden = [
+                v.msg_canvas.itemcget(item_id, "text")
+                for item_id in v.msg_canvas.find_all()
+                if v.msg_canvas.type(item_id) == "text"
+            ]
+            self.assertNotIn("923022", "\n".join(canvas_texts_rehidden))
         finally:
             if win is not None:
                 try:
@@ -262,6 +309,118 @@ class GroupAUITests(unittest.TestCase):
                 hub.connected, hub.status, hub.threads, hub.messages,
                 hub.call_state, hub.calls, hub.photos, hub.thumbs,
             ) = prev_state
+
+    def test_shared_otp_corpus_and_all_pc_surfaces(self):
+        import asyncio
+        import agent
+        import pc_monitor
+        import tray
+        from assistant.nodes import FakeNode, NodeRegistry
+        from assistant.providers.fake import FakeProvider
+        from assistant.tools import ToolContext, _tool_sms_thread, _tool_sms_threads
+        from assistant.voice import FakeAudioSource, FakeTTS, FakeWakeEngine, VoicePipeline
+
+        corpus = json.loads((ROOT_DIR / "protocol" / "fixtures" / "otp_cases.json").read_text(encoding="utf-8"))
+        for case in corpus["cases"]:
+            out = phone_link.mask_otp_codes(case["text"], preview=case.get("preview", True))
+            for hidden in case["must_hide"]:
+                self.assertNotIn(hidden, out, msg=f"Corpus case {case['id']} leaked {hidden}")
+            if not case["must_hide"]:
+                self.assertEqual(out, case["text"], msg=f"Negative corpus case {case['id']} altered")
+            for kept in case["must_preserve"]:
+                self.assertIn(kept, out, msg=f"Corpus case {case['id']} dropped {kept}")
+
+        # Tray notification & ActivityRecorder mask bare + context OTPs
+        tray_sent = []
+        tr = tray.TrayIcon(on_quit=lambda: None)
+        tr.icon.notify = lambda msg, title: tray_sent.append((title, msg))
+        tr.notify("SMS 482910", "G-123456")
+        self.assertEqual(len(tray_sent), 1)
+        self.assertNotIn("482910", tray_sent[0][0])
+        self.assertNotIn("123456", tray_sent[0][1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = pc_monitor.ActivityRecorder(path=Path(tmp) / "act.jsonl")
+            rec.record("sms", "Your OTP is 739104", "Pixel")
+            latest = rec.recent(1)[0]
+            self.assertNotIn("739104", latest["detail"])
+            self.assertNotIn("739104", (Path(tmp) / "act.jsonl").read_text(encoding="utf-8"))
+
+        # Desktop notification masks OTPs
+        events = []
+        old_notify = agent.main_app_ui.notify_event
+        agent.main_app_ui.notify_event = lambda ev: events.append(ev)
+        try:
+            agent._show_desktop_notification("Incoming SMS", "123 456", category=None)
+        finally:
+            agent.main_app_ui.notify_event = old_notify
+        self.assertTrue(any("toast:" in e and "123 456" not in e for e in events))
+
+        # Assistant SMS tools mask snippets/bodies before returning to planner
+        hub_mock = phone_link.PhoneLinkHub()
+        hub_mock.connected = True
+        hub_mock.threads = [{"address": "+1234", "snippet": "G-654321"}]
+        hub_mock.messages = {"+1234": [{"id": 1, "body": "Use 4821 to log in", "out": False}]}
+        ctx = ToolContext(
+            node=FakeNode(),
+            device_id="pc-local",
+            permissions={"system_info": True},
+            phone_link=hub_mock,
+        )
+        res_threads = asyncio.run(_tool_sms_threads(ctx, {"limit": 5}))
+        self.assertNotIn("654321", res_threads.data["threads"][0]["snippet"])
+        res_thread = asyncio.run(_tool_sms_thread(ctx, {"address": "+1234", "limit": 5}))
+        self.assertNotIn("4821", res_thread.data["messages"][0]["body"])
+
+        # VoicePipeline TTS redacts OTPs
+        tts = FakeTTS()
+        vp = VoicePipeline(
+            audio_source=FakeAudioSource(),
+            wake_engine=FakeWakeEngine(),
+            provider=FakeProvider(),
+            tts=tts,
+            speak_replies="always",
+        )
+        vp.handle_say("Your OTP is 492817.", speak=True, lang="en")
+        self.assertTrue(tts.spoken)
+        self.assertNotIn("492817", tts.spoken[0][0])
+
+    @unittest.skipUnless(_TK_AVAILABLE, "Tkinter unavailable")
+    def test_sidebar_dpi_scaling_hindi_ellipsize_and_messages_rows(self):
+        import main_app_ui
+        from ui.app_shell import compute_sidebar_metrics, ellipsize_px
+
+        # Pure metric computation across 100/125/150/200% DPI and Hindi/long labels
+        titles = ["Dashboard", "Devices & Security Settings", "गतिविधि लॉग और सुरक्षा विवरण"]
+        widths = {}
+        for sc in (1.0, 1.25, 1.5, 2.0):
+            m = compute_sidebar_metrics(titles, lambda s, k=sc: int(len(s) * 8 * k), scale=sc)
+            widths[sc] = m["expanded_w"]
+            self.assertGreaterEqual(m["compact_w"], int(round(62 * sc)))
+        self.assertLess(widths[1.0], widths[1.25])
+        self.assertLess(widths[1.25], widths[1.5])
+        self.assertLess(widths[1.5], widths[2.0])
+
+        disp, trunc = ellipsize_px("गतिविधि लॉग और सुरक्षा विवरण", lambda s: len(s) * 10, 100)
+        self.assertTrue(trunc)
+        self.assertTrue(disp.endswith("…"))
+
+        ctrl = _RichFakeController(paired=True, connected=True, ai_perm=False)
+        win = main_app_ui.RemotePCAppWindow(ctrl, start_hidden=True)
+        try:
+            win._nav_items["activity"]["title"] = "गतिविधि लॉग और सुरक्षा विवरण"
+            win._manual_sidebar_compact = False
+            win._recompute_sidebar_metrics(scale_override=1.5)
+            win._apply_responsive_shell(1400, 800)
+            win._refresh_sidebar_badges()
+            self.assertGreaterEqual(int(win.sidebar.cget("width")), 300)
+            # Compact mode sets tooltip with full title and badge
+            win._manual_sidebar_compact = True
+            win._apply_responsive_shell(900, 700)
+            self.assertTrue(win._sidebar_compact)
+            self.assertEqual(win._nav_items["activity"]["tip"]._text, "गतिविधि लॉग और सुरक्षा विवरण")
+        finally:
+            win.destroy()
 
 
 if __name__ == "__main__":

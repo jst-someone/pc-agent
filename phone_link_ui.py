@@ -126,6 +126,7 @@ class PhoneLinkViews:
         self._calls_pane = "recent"
         self._photos_narrow: bool | None = None
         self._last_conv_sig: tuple | None = None
+        self._otp_revealed_addr: str | None = None
 
         self._build_status()
         self._build_messages()
@@ -476,6 +477,8 @@ class PhoneLinkViews:
 
         self._msg_call_btn = ui.flat_btn(chat_hdr, "✆ Call", self._call_current_chat, bg=ui.GOOD, fg="#FFFFFF", padx=12, pady=5, size=9, bold=True)
         self._msg_call_btn.pack(side="right")
+        self._msg_show_code_btn = ui.flat_btn(chat_hdr, "Show code", self._toggle_reveal_otp, bg=ui.SURFACE, fg=ui.FG, padx=10, pady=5, size=9, bold=True)
+        self._msg_show_code_btn.pack(side="right", padx=(0, 6))
 
         # Shown ONLY when composing a new message (+ New)
         self.to_row = tk.Frame(right, bg=ui.SURFACE, padx=16, pady=8)
@@ -598,6 +601,7 @@ class PhoneLinkViews:
     def _new_message_compose(self):
         self.compose_new = True
         self._msg_show_chat = True
+        self._otp_revealed_addr = None
         self.selected_address = None
         self.to_var.set("")
         if not self.to_row.winfo_ismapped():
@@ -611,6 +615,18 @@ class PhoneLinkViews:
         self.refresh_threads()
         self.refresh_conversation()
         self.to_entry.focus_set()
+
+    def _toggle_reveal_otp(self):
+        addr = self.selected_address
+        if not addr:
+            return
+        if self._otp_revealed_addr == addr:
+            self._otp_revealed_addr = None
+            hub.load_sms_thread(addr, reveal_otp=False)
+        else:
+            self._otp_revealed_addr = addr
+            hub.load_sms_thread(addr, reveal_otp=True)
+        self.refresh_conversation(keep_scroll=True)
 
     def _call_current_chat(self):
         num = (self.to_var.get() or self.selected_address or "").strip()
@@ -635,7 +651,7 @@ class PhoneLinkViews:
                 t for t in threads
                 if query in (t.get("name") or "").lower()
                 or query in (t.get("address") or "").lower()
-                or query in (t.get("snippet") or "").lower()
+                or query in mask_otp_codes(t.get("snippet") or "").lower()
             ]
 
         if not threads:
@@ -673,9 +689,22 @@ class PhoneLinkViews:
                     hi = mid - 1
             return (text[:lo] + "…") if lo > 0 else "…"
 
+        name_h = max(16, int(f_name.metrics("linespace")))
+        snip_h = max(14, int(f_snip.metrics("linespace")))
+        time_h = max(12, int(f_time.metrics("linespace")))
+        scale = max(1.0, name_h / 18.0)
+        row_pad = max(10, int(round(10 * scale)))
+        row_gap = max(6, int(round(6 * scale)))
+        mid_gap = max(4, int(round(4 * scale)))
+        line1_off = row_pad + name_h // 2
+        line2_off = row_pad + name_h + mid_gap + snip_h // 2
+        card_h = row_pad + name_h + mid_gap + snip_h + row_pad
+        row_h = card_h + row_gap
+        av_size = max(36, min(58, int(round(42 * min(scale, 1.4)))))
+        av_cx = 16 + av_size // 2
+        text_x = 16 + av_size + 12
+
         y = 8
-        row_h = 74
-        text_x = 66
         for t in threads:
             addr = t["address"]
             name = (t.get("name") or addr or "").replace("\n", " ").strip()
@@ -686,33 +715,37 @@ class PhoneLinkViews:
 
             fill = ui.CARD_HOVER if is_sel else ui.SURFACE
             outline = ui.ACCENT if is_sel else ""
-            ui.draw_round_rect(c, 8, y, w - 10, y + row_h - 6, 12, fill=fill, outline=outline, width=1.5 if is_sel else 0)
+            ui.draw_round_rect(c, 8, y, w - 10, y + card_h, 12, fill=fill, outline=outline, width=1.5 if is_sel else 0)
             if is_sel:
-                c.create_rectangle(8, y + 14, 12, y + row_h - 20, fill=ui.ACCENT, outline="")
+                c.create_rectangle(8, y + 12, 12, y + card_h - 12, fill=ui.ACCENT, outline="")
 
-            av = self._get_avatar(42, name)
+            av = self._get_avatar(av_size, name)
             if av is not None:
-                c.create_image(36, y + (row_h - 6) // 2, image=av)
+                c.create_image(av_cx, y + card_h // 2, image=av)
 
             ts_w = f_time.measure(ts) if ts else 0
-            name_avail = max(60, (w - 20 - ts_w - 10) - text_x)
+            name_avail = max(60, (w - 22 - ts_w - 10) - text_x)
             disp_name = _fit_px(name, f_name, name_avail)
-            c.create_text(text_x, y + 21, anchor="w", text=disp_name, fill=ui.FG, font=("Segoe UI", 10, "bold"))
+            c.create_text(text_x, y + line1_off, anchor="w", text=disp_name, fill=ui.FG, font=("Segoe UI", 10, "bold"))
             if ts:
-                c.create_text(w - 18, y + 21, anchor="e", text=ts, fill=ui.ACCENT if unread else ui.MUTED, font=("Segoe UI", 8, "bold" if unread else "normal"))
+                c.create_text(w - 18, y + line1_off, anchor="e", text=ts, fill=ui.ACCENT if unread else ui.MUTED, font=("Segoe UI", 8, "bold" if unread else "normal"))
 
-            badge_reserve = 42 if unread > 0 else 18
+            badge_text = str(min(99, unread)) if unread > 0 else ""
+            badge_w = max(int(round(22 * scale)), f_time.measure(badge_text) + 12) if unread > 0 else 0
+            badge_reserve = (badge_w + 22) if unread > 0 else 18
             snip_avail = max(60, (w - badge_reserve) - text_x)
             disp_snip = _fit_px(snippet or "(No text)", f_snip, snip_avail)
-            c.create_text(text_x, y + 46, anchor="w", text=disp_snip, fill=ui.FG if unread else ui.MUTED, font=("Segoe UI", 9, "bold" if unread else "normal"))
+            c.create_text(text_x, y + line2_off, anchor="w", text=disp_snip, fill=ui.FG if unread else ui.MUTED, font=("Segoe UI", 9, "bold" if unread else "normal"))
 
             if unread > 0:
-                bx = w - 28
-                by = y + 46
-                c.create_oval(bx - 10, by - 9, bx + 10, by + 9, fill=ui.PRIMARY, outline="")
-                c.create_text(bx, by, text=str(min(99, unread)), fill="#FFFFFF", font=("Segoe UI", 8, "bold"))
+                rx = max(10, badge_w // 2)
+                ry = max(9, time_h // 2 + 2)
+                bx = w - 18 - rx
+                by = y + line2_off
+                c.create_oval(bx - rx, by - ry, bx + rx, by + ry, fill=ui.PRIMARY, outline="")
+                c.create_text(bx, by, text=badge_text, fill="#FFFFFF", font=("Segoe UI", 8, "bold"))
 
-            self._thread_hitboxes.append((y, y + row_h - 6, addr))
+            self._thread_hitboxes.append((y, y + card_h, addr))
             y += row_h
 
         c.configure(scrollregion=(0, 0, w, y + 8))
@@ -726,8 +759,9 @@ class PhoneLinkViews:
             if y0 <= y <= y1:
                 self.compose_new = False
                 self._msg_show_chat = True
-                if self.to_row.winfo_ismapped():
-                    self.to_row.pack_forget()
+                if self._otp_revealed_addr != addr:
+                    self._otp_revealed_addr = None
+                self.to_row.pack_forget() if self.to_row.winfo_ismapped() else None
                 self.selected_address = addr
                 self.to_var.set(addr)
                 self._sync_msg_compose_state()
@@ -753,10 +787,14 @@ class PhoneLinkViews:
         c = self.msg_canvas
         w = max(180, c.winfo_width())
         addr = self.selected_address
+        otp_revealed = bool(addr and self._otp_revealed_addr == addr)
+        if hasattr(self, "_msg_show_code_btn"):
+            self._msg_show_code_btn.configure(text="Hide code" if otp_revealed else "Show code")
         msgs = hub.messages.get(addr, []) if addr else []
         last_m = msgs[-1] if msgs else {}
         sig = (
             addr,
+            otp_revealed,
             self.compose_new,
             w,
             len(msgs),
@@ -821,7 +859,8 @@ class PhoneLinkViews:
             next_out = bool(msgs[idx + 1].get("out")) if idx + 1 < len(msgs) else None
             same_as_next = next_out is not None and next_out == out and _fmt_day(msgs[idx + 1].get("date")) == day
 
-            body = str(m.get("body", "") or "").strip() or " "
+            raw_body = str(m.get("body", "") or "").strip() or " "
+            body = raw_body if otp_revealed else mask_otp_codes(raw_body)
             meta = _fmt_time(m.get("date"))
             if pending:
                 meta = f"{meta}  • Sending…"

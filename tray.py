@@ -169,13 +169,8 @@ class TrayIcon:
         return f"Relay: {self._relay_state}" if self._relay_state and self._relay_state != "Disabled" else "Device: None"
 
     def _pin_line(self, _item=None) -> str:
-        pin = ""
-        if self._get_pin is not None:
-            try:
-                pin = str(self._get_pin() or "").strip()
-            except Exception:
-                pin = ""
-        return f"Show Pairing PIN ({pin})" if pin else "Show Pairing PIN"
+        # Never expose the pairing PIN in the tray menu label (visible over lock/screen-share).
+        return "Show pairing PIN…"
 
     def update_menu(self):
         try:
@@ -204,7 +199,11 @@ class TrayIcon:
         if view:
             self._last_notify_view = str(view)
         try:
-            self.icon.notify((message or "")[:200], (title or "PC Agent")[:80])
+            from assistant.otp import mask_otp_text
+
+            safe_title = mask_otp_text(title or "PC Agent")[:80]
+            safe_msg = mask_otp_text(message or "")[:200]
+            self.icon.notify(safe_msg, safe_title)
         except Exception:
             log.debug("tray notify failed", exc_info=True)
 

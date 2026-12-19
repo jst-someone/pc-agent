@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import filedialog
 from typing import Callable
 
+from assistant.otp import mask_otp_text
 from ui.components import (
     EmptyState,
     FluentButton,
@@ -224,7 +225,7 @@ class ActivityPage:
             )
             badge_text = "Connection flapped" if item["flapping"] else friendly_event_label(kind)
             StatusBadge(row, badge_text, tone=tone, size=8).pack(side="left", padx=(0, SPACE_SM))
-            detail_txt = str(item.get("detail", ""))
+            detail_txt = mask_otp_text(str(item.get("detail", "")), context_required=False)
             if item["count"] > 1:
                 detail_txt = f"{detail_txt} (×{item['count']})" if detail_txt else f"(×{item['count']})"
             tk.Label(

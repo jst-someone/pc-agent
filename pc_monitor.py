@@ -103,10 +103,13 @@ class ActivityRecorder:
             pass
 
     def record(self, kind: str, detail: str, device: str = ""):
+        from assistant.otp import mask_otp_text
+
+        safe_detail = mask_otp_text(detail, context_required=False)
         entry = {
             "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "kind": kind,
-            "detail": detail[:240],
+            "detail": safe_detail[:240],
             "device": device[:48] if device else "",
         }
         with self._lock:

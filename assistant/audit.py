@@ -9,13 +9,9 @@ import threading
 from typing import Any
 
 from assistant.config import redact_secret
+from assistant.otp import mask_otp_text
 
 DEFAULT_AUDIT_PATH = Path.home() / ".remote_pc_assistant_audit.jsonl"
-
-_OTP_NEARBY_RE = re.compile(
-    r"(?i)(?:(?:\b(?:otp|one[- ]?time(?: password| passcode| code)?|verification(?: code)?|security code|auth(?:entication)? code|passcode|login code|pin)\b[^\d\n]{0,36}?)(?P<code1>\b\d{4,8}\b))"
-    r"|(?:(?P<code2>\b\d{4,8}\b)(?:[^\w\n]{0,36}?\b(?:is your )?(?:otp|one[- ]?time(?: password| passcode| code)?|verification(?: code)?|security code|passcode)\b))",
-)
 
 _ROLE_TAG_RE = re.compile(
     r"(?i)(?:<\|/?(?:im_start|im_end|system|user|assistant|tool|endoftext)\|>"
@@ -32,18 +28,8 @@ _BINARY_KEYS = frozenset({"frame_jpeg", "frame", "frames", "audio_pcm16", "pcm16
 
 
 def redact_otp(text: str) -> str:
-    """Redacts 4-to-8 digit verification/OTP codes near OTP keywords."""
-    if not text:
-        return ""
-
-    def _sub(match: re.Match[str]) -> str:
-        whole = match.group(0)
-        code = match.group("code1") or match.group("code2")
-        if not code:
-            return whole
-        return whole.replace(code, "[REDACTED_OTP]")
-
-    return _OTP_NEARBY_RE.sub(_sub, text)
+    """Redacts 4-to-8 digit verification/OTP codes near OTP keywords via shared assistant.otp."""
+    return mask_otp_text(text, context_required=True, fixed_token="[REDACTED_OTP]")
 
 
 def strip_role_imitation(text: str) -> str:

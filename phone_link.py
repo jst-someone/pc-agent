@@ -19,24 +19,16 @@ from __future__ import annotations
 
 import base64
 import binascii
-import re
 import threading
 import time
 from typing import Callable
 
-_OTP_CTX_RE = re.compile(
-    r"\b(?:otp|one[\s-]*time|verification|verify|code|passcode|pin|2fa|auth|login)\b",
-    re.IGNORECASE,
-)
-_OTP_DIGITS_RE = re.compile(r"\b\d{4,8}\b|\b\d{3}[\s-]\d{3}\b")
+from assistant.otp import mask_otp_text
 
 
-def mask_otp_codes(text: str) -> str:
-    """Masks 4-8 digit OTP/verification codes in chat previews & notifications."""
-    raw = str(text or "")
-    if not raw or not _OTP_CTX_RE.search(raw):
-        return raw
-    return _OTP_DIGITS_RE.sub(lambda m: "•" * len(m.group(0)), raw)
+def mask_otp_codes(text: str, *, preview: bool = True) -> str:
+    """Masks verification/OTP codes in previews, notifications, and chat views."""
+    return mask_otp_text(text, context_required=not preview)
 
 MAX_THUMBS = 200
 CALL_ACTIONS = {"answer", "reject", "end", "dial"}
@@ -138,8 +130,11 @@ class PhoneLinkHub:
     def load_sms_threads(self, limit: int = 40) -> bool:
         return self.request({"type": "link_sms_threads", "limit": int(limit)})
 
-    def load_sms_thread(self, address: str, limit: int = 60) -> bool:
-        return self.request({"type": "link_sms_thread", "address": str(address), "limit": int(limit)})
+    def load_sms_thread(self, address: str, limit: int = 60, *, reveal_otp: bool = False) -> bool:
+        payload: dict = {"type": "link_sms_thread", "address": str(address), "limit": int(limit)}
+        if reveal_otp:
+            payload["reveal_otp"] = True
+        return self.request(payload)
 
     def send_sms(self, to: str, body: str) -> bool:
         to = (to or "").strip()

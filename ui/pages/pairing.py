@@ -174,7 +174,7 @@ class PairingPage:
             self._copy_link_btn.configure(state="normal")
             self._copy_pin_btn.configure(state="normal")
         else:
-            self._last_pin = cur_pin
+            self._last_pin = ""
             self._last_uri = ""
             self._qr_tk = None
             self.pin_lbl.configure(text="••••••", fg=p.MUTED)
@@ -239,6 +239,12 @@ class PairingPage:
             except Exception:
                 pass
 
+    def reveal_from_window(self):
+        """Reveals PIN & QR when the 2-minute window was already opened (e.g. from tray)."""
+        self._revealed = True
+        self._last_uri = ""
+        self.refresh()
+
     def _open_window(self):
         self.ctrl.open_pairing_window()
         self._revealed = True
@@ -275,4 +281,4 @@ class PairingPage:
         if pin:
             self.parent.clipboard_clear()
             self.parent.clipboard_append(pin)
-            self.on_toast(f"Copied PIN {pin}", "good")
+            self.on_toast("Pairing PIN copied to clipboard", "good")

@@ -5,6 +5,7 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Callable
 
+from assistant.audit import redact_otp
 from assistant.instant import is_stop_phrase, strip_wake_prefix
 from assistant.providers.base import AssistantProvider, TranscriptionResult
 from assistant.voice.audio import AudioSource, RingAudioBuffer, SAMPLE_RATE
@@ -336,4 +337,4 @@ class VoicePipeline:
         mode = (self.speak_replies or "voice_only").lower()
         should_speak = mode == "always" or (mode == "voice_only" and speak)
         if should_speak and text:
-            self.tts.speak(text, lang=lang)
+            self.tts.speak(redact_otp(text), lang=lang)

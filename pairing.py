@@ -92,15 +92,22 @@ class PairingManager:
         self._pairing_open_until = 0.0 if self.data.get("devices") else (time.time() + PAIRING_WINDOW_SECONDS)
         self._last_seen_write: dict[str, float] = {}
 
+    def _expire_window_if_needed(self) -> None:
+        if self._pairing_open_until > 0.0 and time.time() >= self._pairing_open_until:
+            self._pairing_open_until = 0.0
+            self.current_pin = self._new_pin()
+
     def open_pairing_window(self, seconds: int = PAIRING_WINDOW_SECONDS) -> int:
         self.current_pin = self._new_pin()
         self._pairing_open_until = time.time() + max(30, int(seconds))
         return int(max(30, int(seconds)))
 
     def pairing_seconds_left(self) -> int:
+        self._expire_window_if_needed()
         return max(0, int(self._pairing_open_until - time.time()))
 
     def is_pairing_open(self) -> bool:
+        self._expire_window_if_needed()
         return time.time() < self._pairing_open_until
 
     @staticmethod

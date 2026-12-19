@@ -102,7 +102,8 @@ class ScreenCapture:
         return self._crop is not None
 
     def refresh_monitors(self):
-        with mss.mss() as sct:
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        with mss_cls() as sct:
             # monitors[0] = all combined; monitors[1:] = individual displays
             self._monitors = [dict(m) for m in sct.monitors[1:]] or [dict(sct.monitors[0])]
         if self.monitor_index >= len(self._monitors):

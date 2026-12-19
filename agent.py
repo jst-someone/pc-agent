@@ -52,7 +52,7 @@ from assistant.tools import (
 )
 from input_control import InputController
 from pairing import PairingManager
-from phone_link import hub as phone_link_hub
+from phone_link import hub as phone_link_hub, mask_otp_codes
 from pc_audio import WasapiLoopbackStream
 from pc_monitor import ActivityRecorder, PCMonitor
 from tray import TrayIcon, _local_ips
@@ -85,6 +85,26 @@ MAX_FILE_BYTES = 2 * 1024 ** 3
 CURSOR_HZ = 60
 
 log = logging.getLogger("agent")
+
+
+def trigger_show_pin_from_tray(open_pairing_fn, notify_event_fn, open_app_fn) -> None:
+    """Opens the 2-minute pairing reveal window in the local UI without desktop PIN notifications."""
+    open_pairing_fn()
+    notify_event_fn("reveal_pairing")
+    open_app_fn("pairing")
+
+
+def format_startup_pairing_notice(pairing_mgr) -> str:
+    """Returns a PIN-free startup console notice describing the pairing window state."""
+    if pairing_mgr.is_pairing_open():
+        mins = max(1, (pairing_mgr.pairing_seconds_left() + 59) // 60)
+        return f"Pairing window open for {mins} minute(s) — open PC Helper -> Pairing -> Reveal to view PIN/QR."
+    return "Pairing window closed — open PC Helper -> Pairing -> Reveal (2 Min) to pair a device."
+
+
+def format_post_pair_notice() -> str:
+    """Returns a PIN-free console notice after a device pairs."""
+    return "\nDevice paired. Open PC Helper -> Pairing -> Reveal to pair another device.\n"
 
 pairing = PairingManager()
 capture = ScreenCapture()
@@ -560,8 +580,8 @@ def _show_desktop_notification(title: str, body: str, category: str | None = Non
     """Shows a non-blocking Windows notification respecting user notification prefs & cooldown."""
     if category and not _notify_category_enabled(category):
         return
-    clean_title = (title or "PC Agent")[:80]
-    clean_body = (body or "")[:200]
+    clean_title = mask_otp_codes(title or "PC Agent")[:80]
+    clean_body = mask_otp_codes(body or "")[:200]
     key = (category or "general", f"{clean_title}|{clean_body}")
     now = time.monotonic()
     prev = _last_notify_at.get(key, 0.0)
@@ -1384,7 +1404,7 @@ async def handle_client(ws, is_relay: bool = False):
                         device_uid=data.get("device_uid"),
                     )
                     log.info("New device paired from %s (preset=%s)", ws.remote_address, chosen_preset)
-                    print(f"\nDevice paired. New PIN for the next device: {pairing.current_pin}\n")
+                    print(format_post_pair_notice())
                     if tray:
                         tray.update_menu()
                     main_app_ui.notify_event("pair_ok")
@@ -2084,9 +2104,10 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
             return [name_map.get(did, did or "Phone") for did in connected_clients.values()]
 
         def get_pairing_info(self) -> dict:
+            left = pairing.pairing_seconds_left()
             return {
-                "pin": pairing.current_pin,
-                "pairing_left": pairing.pairing_seconds_left(),
+                "pin": pairing.current_pin if left > 0 else "",
+                "pairing_left": left,
                 "pc_name": socket.gethostname(),
                 "pc_id": pairing.pc_id,
                 "ips": _local_ips(),
@@ -2409,8 +2430,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
     _open_app = lambda target_view=None: main_app_ui.open_window(app_controller, target_view=target_view)
 
     def _show_pin_from_tray():
-        _show_desktop_notification("PC Agent Pairing PIN", f"Current PIN: {pairing.current_pin}")
-        _open_app("pairing")
+        trigger_show_pin_from_tray(_open_pairing, main_app_ui.notify_event, _open_app)
 
     hub = get_or_create_assistant_hub()
     await hub.start()
@@ -2418,7 +2438,6 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
     tray = TrayIcon(
         on_quit=lambda: loop.call_soon_threadsafe(stop.set),
         on_open_app=_open_app,
-        get_pin=lambda: pairing.current_pin,
         on_show_pin=_show_pin_from_tray,
         on_toggle_ai=app_controller.toggle_assistant_from_tray,
         get_ai_state=hub.master_switch_state,
@@ -2458,7 +2477,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
     print(f"PC ID (for Relay): {pairing.pc_id} | MAC: {MAC_ADDRESS}")
     print(f"Internet Relay: {pairing.relay_url or 'Not configured (tray -> Configure Internet Relay)'}")
     print(f"Relay Seed (RELAY_SEED_SECRETS): {pairing.pc_id}={pairing.relay_secret_hash}")
-    print(f"Pairing PIN (enter this once in the Android app): {pairing.current_pin}")
+    print(format_startup_pairing_notice(pairing))
     print("=" * 56)
 
     async with websockets.serve(

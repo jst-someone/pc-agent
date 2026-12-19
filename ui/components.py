@@ -563,7 +563,9 @@ class EmptyState(tk.Frame):
         tk.Label(self, text=icon, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(24)).pack()
         tk.Label(self, text=title, bg=use_bg, fg=p.FG, font=theme_mgr.font(11, bold=True)).pack(pady=(SPACE_SM, 2))
         if subtitle:
-            tk.Label(self, text=subtitle, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(9), wraplength=380, justify="center").pack()
+            sub_lbl = tk.Label(self, text=subtitle, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(9), wraplength=380, justify="center")
+            sub_lbl.pack(fill="x")
+            self.bind("<Configure>", lambda e: sub_lbl.configure(wraplength=max(200, int(e.width) - 32)), add="+")
         if action_text and action_cmd is not None:
             PrimaryButton(self, action_text, action_cmd, padx=16, pady=6).pack(pady=(SPACE_MD, 0))
 
@@ -601,7 +603,8 @@ class ConfirmDialog:
         dlg.configure(bg=p.BG)
         dlg.transient(parent)
         dlg.grab_set()
-        dlg.resizable(False, False)
+        dlg.minsize(340, 150)
+        dlg.resizable(True, True)
 
         box = ModernCard(dlg, bg=p.SURFACE, border=p.BORDER_STRONG, padx=20, pady=18)
         box.pack(fill="both", expand=True, padx=14, pady=14)

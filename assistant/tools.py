@@ -1020,23 +1020,35 @@ async def _tool_run_terminal(ctx: ToolContext, args: dict[str, Any]) -> ToolResu
 # ---- Android Phone Link / Phone Node tools ----
 
 async def _tool_sms_threads(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    from assistant.otp import mask_otp_text
+
     link = _require_link(ctx)
     limit = int(args.get("limit", 20))
     sent = link.load_sms_threads(limit=limit)
+    safe_threads = [
+        dict(t, snippet=mask_otp_text(str(t.get("snippet", "")), context_required=False))
+        for t in list(link.threads)[:limit]
+    ]
     return ToolResult(
         ok=bool(sent or link.threads),
-        data={"requested": sent, "threads": list(link.threads)[:limit]},
+        data={"requested": sent, "threads": safe_threads},
         message=f"Loaded {len(link.threads)} SMS thread(s)",
         error="" if (sent or link.threads) else "phone_disconnected",
     )
 
 
 async def _tool_sms_thread(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    from assistant.otp import mask_otp_text
+
     link = _require_link(ctx)
     addr = args["address"]
     limit = int(args.get("limit", 30))
     sent = link.load_sms_thread(addr, limit=limit)
-    msgs = list(link.messages.get(addr, []))[-limit:]
+    raw_msgs = list(link.messages.get(addr, []))[-limit:]
+    msgs = [
+        dict(m, body=mask_otp_text(str(m.get("body", "")), context_required=False))
+        for m in raw_msgs
+    ]
     return ToolResult(
         ok=bool(sent or msgs),
         data={"address": addr, "requested": sent, "messages": msgs},

@@ -44,6 +44,49 @@ import win_ui as ui
 log = logging.getLogger("app_shell")
 
 
+def ellipsize_px(text: str, measure_fn: Callable[[str], int], avail_px: int) -> tuple[str, bool]:
+    """Ellipsizes text to fit avail_px; returns (display_text, was_truncated)."""
+    raw = str(text or "")
+    if not raw or avail_px <= 16:
+        return ("…" if raw else "", bool(raw))
+    if measure_fn(raw) <= avail_px:
+        return (raw, False)
+    lo, hi = 0, len(raw)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure_fn(raw[:mid] + "…") <= avail_px:
+            lo = mid
+        else:
+            hi = mid - 1
+    return ((raw[:lo] + "…") if lo > 0 else "…", True)
+
+
+def compute_sidebar_metrics(
+    titles: list[str] | tuple[str, ...],
+    measure_fn: Callable[[str], int],
+    *,
+    scale: float = 1.0,
+) -> dict[str, int]:
+    """Computes DPI-scaled expanded/compact sidebar widths from actual measured nav labels."""
+    s = max(1.0, min(2.5, float(scale)))
+    icon_px = max(24, int(round(28 * s)))
+    badge_px = int(round(36 * s))
+    chrome_px = int(round(60 * s)) + badge_px
+    widest = max((int(measure_fn(t)) for t in titles), default=80)
+    min_exp = int(round(212 * s))
+    max_exp = int(round(360 * s))
+    expanded_w = max(min_exp, min(max_exp, icon_px + widest + chrome_px))
+    compact_w = max(62, int(round(72 * s)))
+    compact_thresh = min(1040, max(880, expanded_w + int(round(520 * min(s, 1.35)))))
+    text_avail_px = max(48, expanded_w - icon_px - chrome_px + int(round(8 * s)))
+    return {
+        "expanded_w": expanded_w,
+        "compact_w": compact_w,
+        "compact_thresh": compact_thresh,
+        "text_avail_px": text_avail_px,
+    }
+
+
 class AppShell:
     """Orchestrates WindowManager, 4-area Fluent shell, pages, theme switching, and tray restore."""
 
@@ -93,8 +136,10 @@ class AppShell:
             on_close_exit=self.ctrl.quit_agent,
         )
 
+        self._sidebar_metrics = {"expanded_w": 224, "compact_w": 72, "compact_thresh": 880, "text_avail_px": 130}
         self._shell_frame = None
         self._build_shell()
+        self.root.bind("<Destroy>", self._on_root_destroy, add="+")
         apply_dwm_chrome(self.root, dark=theme_mgr.palette.is_dark)
         self.quick_bar = QuickCommandBar(
             self.root,
@@ -151,14 +196,19 @@ class AppShell:
         # Forwarded via controller poll queue from main_app_ui
         pass
 
-    def destroy(self):
-        hub.remove_listener(self._on_hub_event)
+    def _on_root_destroy(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
         if self._poll_id is not None:
             try:
                 self.root.after_cancel(self._poll_id)
             except Exception:
                 pass
             self._poll_id = None
+
+    def destroy(self):
+        hub.remove_listener(self._on_hub_event)
+        self._on_root_destroy()
         self.wm.cleanup()
         if hasattr(self, "quick_bar"):
             self.quick_bar.destroy()
@@ -181,8 +231,8 @@ class AppShell:
         body_split = tk.Frame(self._shell_frame, bg=p.BG)
         body_split.pack(fill="both", expand=True)
 
-        # 1. Left NavigationView Sidebar
-        self.sidebar = tk.Frame(body_split, bg=p.SURFACE, width=224)
+        # 1. Left NavigationView Sidebar (width measured from labels & DPI-scaled)
+        self.sidebar = tk.Frame(body_split, bg=p.SURFACE, width=self._sidebar_metrics["expanded_w"])
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
         tk.Frame(body_split, bg=p.BORDER, width=1).pack(side="left", fill="y")
@@ -228,6 +278,7 @@ class AppShell:
         nav_foot.pack(fill="x", padx=8, pady=(0, 10))
         self._add_nav_item(nav_foot, "pairing", "⇄", "Pairing")
         self._add_nav_item(nav_foot, "settings", "⚙", "Settings")
+        self._recompute_sidebar_metrics()
 
         # Right Workspace
         right = tk.Frame(body_split, bg=p.BG)
@@ -392,7 +443,7 @@ class AppShell:
         bar = tk.Frame(row, bg=p.SURFACE, width=4)
         bar.pack(side="left", fill="y", pady=5)
 
-        content = tk.Frame(row, bg=p.SURFACE, padx=6, pady=theme_mgr.pad(7), cursor="hand2")
+        content = tk.Frame(row, bg=p.SURFACE, padx=6, pady=theme_mgr.pad(5), cursor="hand2")
         content.pack(side="left", fill="x", expand=True)
 
         # Fixed-width icon cell guarantees identical gap across Photos, Devices & Security, etc.
@@ -472,13 +523,32 @@ class AppShell:
         if event.widget is self.root:
             self._apply_responsive_shell(event.width, event.height)
 
+    def _recompute_sidebar_metrics(self, scale_override: float | None = None) -> dict[str, int]:
+        from tkinter import font as tkfont
+
+        scale = theme_mgr.dpi_scale(self.root) if scale_override is None else max(1.0, float(scale_override))
+        fnt = tkfont.Font(root=self.root, font=theme_mgr.font(10, bold=True, root=self.root))
+        titles = [
+            str(item["title"])
+            for item in getattr(self, "_nav_items", {}).values()
+        ] or [t for _k, _i, t in getattr(self, "_nav_defs", [])] + ["Pairing", "Settings"]
+        metrics = compute_sidebar_metrics(titles, fnt.measure, scale=scale)
+        self._sidebar_metrics = metrics
+        self._sidebar_fnt = fnt
+        if hasattr(self, "sidebar") and self.sidebar.winfo_exists():
+            compact = bool(self._sidebar_compact)
+            self.sidebar.configure(width=metrics["compact_w"] if compact else metrics["expanded_w"])
+        return metrics
+
     def _apply_responsive_shell(self, width: int, height: int):
         if width < 100 or height < 100:
             return
-        compact_side = (width < 880) if self._manual_sidebar_compact is None else self._manual_sidebar_compact
-        if compact_side != self._sidebar_compact:
+        metrics = getattr(self, "_sidebar_metrics", None) or self._recompute_sidebar_metrics()
+        compact_side = (width < metrics["compact_thresh"]) if self._manual_sidebar_compact is None else self._manual_sidebar_compact
+        target_w = metrics["compact_w"] if compact_side else metrics["expanded_w"]
+        if compact_side != self._sidebar_compact or int(self.sidebar.cget("width") or 0) != target_w:
             self._sidebar_compact = compact_side
-            self.sidebar.configure(width=66 if compact_side else 224)
+            self.sidebar.configure(width=target_w)
             if compact_side:
                 self._brand_txt.pack_forget()
                 self._brand_logo_lbl.pack_forget()
@@ -489,6 +559,13 @@ class AppShell:
                 self._brand_txt.pack(side="left", fill="x", expand=True, before=self.collapse_btn)
             self._refresh_sidebar_badges()
             self._refresh_status_bar()
+        # Keep all nav items visible even on shorter windows by tightening vertical padding below 700px
+        nav_pady = 2 if height < 700 else theme_mgr.pad(5)
+        for item in self._nav_items.values():
+            try:
+                item["content"].configure(pady=nav_pady)
+            except Exception:
+                pass
 
         # Header mode: 0 = full 1 row | 1 = no search, compact buttons | 2 = stacked 2 rows (< 700px / app-over-app)
         hdr_mode = 2 if width < 700 else (1 if width < 960 else 0)
@@ -643,7 +720,7 @@ class AppShell:
         pop.title("Notifications")
         pop.configure(bg=p.SURFACE)
         pop.transient(self.root)
-        pop.resizable(False, False)
+        pop.resizable(True, True)
         self._notif_popover = pop
 
         hdr = tk.Frame(pop, bg=p.SURFACE, padx=14, pady=10)
@@ -686,6 +763,8 @@ class AppShell:
         unread = sum(int(t.get("unread", 0) or 0) for t in hub.threads)
         call_st = (hub.call_state or {}).get("state", "idle")
         compact = bool(self._sidebar_compact)
+        metrics = getattr(self, "_sidebar_metrics", None) or self._recompute_sidebar_metrics()
+        fnt = getattr(self, "_sidebar_fnt", None)
         for key, item in self._nav_items.items():
             icon = "✆" if (key == "calls" and call_st == "ringing") else item["base_icon"]
             title = item["title"]
@@ -697,7 +776,10 @@ class AppShell:
             elif key == "calls" and call_st == "offhook":
                 badge_txt = "ON"
 
-            item["tip"].set_text(f"{title} ({badge_txt})" if (compact and badge_txt) else (title if compact else ""))
+            avail = metrics["text_avail_px"]
+            disp_title, truncated = ellipsize_px(title, fnt.measure, avail) if (fnt is not None and not compact) else (title, False)
+            tip_text = f"{title} ({badge_txt})" if badge_txt else title
+            item["tip"].set_text(tip_text if (compact or truncated) else "")
             active = key == self.active_view
             ringing = key == "calls" and call_st == "ringing" and not active
 
@@ -709,14 +791,14 @@ class AppShell:
             item["row"].configure(bg=bg, highlightbackground=border_c, highlightthickness=1)
             item["bar"].configure(bg=bg)
             item["content"].configure(bg=bg)
-            item["icon"].configure(text=icon, bg=bg, fg=fg, width=3 if compact else 2)
-            item["text"].configure(bg=bg, fg=txt_fg)
+            item["icon"].configure(text=icon, bg=bg, fg=fg, width=2)
+            item["text"].configure(text=disp_title, bg=bg, fg=txt_fg)
 
             if compact:
                 item["text"].pack_forget()
                 if badge_txt:
-                    item["badge"].configure(text=badge_txt)
-                    item["badge"].pack(side="right", padx=(0, 2))
+                    item["badge"].configure(text=badge_txt, bg=p.GOOD if ringing else p.PRIMARY)
+                    item["badge"].pack(side="right", padx=(2, 0))
                 else:
                     item["badge"].pack_forget()
             else:
@@ -796,6 +878,9 @@ class AppShell:
 
         if "open_quick_bar" in events and hasattr(self, "quick_bar"):
             self.quick_bar.open_bar(trigger_voice=True)
+
+        if "reveal_pairing" in events and hasattr(self, "pairing_page"):
+            self.pairing_page.reveal_from_window()
 
         if any(e.startswith("ai:") for e in events) and hasattr(self, "quick_bar") and self.quick_bar.is_open():
             self.quick_bar.refresh()

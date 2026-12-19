@@ -1,0 +1,206 @@
+{
+  "version": 1,
+  "description": "Shared positive and negative OTP masking corpus for PC (Python) and Android (Kotlin).",
+  "cases": [
+    {
+      "id": "en_basic_is",
+      "category": "positive_english",
+      "preview": true,
+      "text": "Your OTP is 492817.",
+      "must_hide": ["492817"],
+      "must_preserve": ["Your OTP is "]
+    },
+    {
+      "id": "en_leading_otp",
+      "category": "positive_english",
+      "preview": true,
+      "text": "684741 is your OTP. Valid for 10 mins.",
+      "must_hide": ["684741"],
+      "must_preserve": ["10 mins"]
+    },
+    {
+      "id": "en_one_time_password",
+      "category": "positive_english",
+      "preview": true,
+      "text": "Use 923022 as your One Time Password for login.",
+      "must_hide": ["923022"],
+      "must_preserve": ["One Time Password"]
+    },
+    {
+      "id": "en_use_to_login",
+      "category": "positive_english",
+      "preview": true,
+      "text": "use 4821 to log in",
+      "must_hide": ["4821"],
+      "must_preserve": ["use ", " to log in"]
+    },
+    {
+      "id": "en_google_prefixed_with_ctx",
+      "category": "positive_prefixed",
+      "preview": true,
+      "text": "G-123456 is your Google verification code.",
+      "must_hide": ["123456"],
+      "must_preserve": ["Google verification code"]
+    },
+    {
+      "id": "bare_google_prefixed",
+      "category": "positive_bare_preview",
+      "preview": true,
+      "text": "G-123456",
+      "must_hide": ["123456"],
+      "must_preserve": []
+    },
+    {
+      "id": "bare_spaced_code",
+      "category": "positive_bare_preview",
+      "preview": true,
+      "text": "123 456",
+      "must_hide": ["123 456"],
+      "must_preserve": []
+    },
+    {
+      "id": "en_spaced_code_ctx",
+      "category": "positive_spaced",
+      "preview": true,
+      "text": "Your login code is 123 456.",
+      "must_hide": ["123 456"],
+      "must_preserve": ["Your login code is "]
+    },
+    {
+      "id": "bare_six_digits",
+      "category": "positive_bare_preview",
+      "preview": true,
+      "text": "482910",
+      "must_hide": ["482910"],
+      "must_preserve": []
+    },
+    {
+      "id": "bare_four_digits",
+      "category": "positive_bare_preview",
+      "preview": true,
+      "text": "8421",
+      "must_hide": ["8421"],
+      "must_preserve": []
+    },
+    {
+      "id": "hi_otp",
+      "category": "positive_hindi",
+      "preview": true,
+      "text": "आपका ओटीपी 739104 है। इसे किसी से साझा न करें।",
+      "must_hide": ["739104"],
+      "must_preserve": ["आपका ओटीपी "]
+    },
+    {
+      "id": "hi_verification_code",
+      "category": "positive_hindi",
+      "preview": true,
+      "text": "लॉगिन सत्यापन कोड 519283 उपयोग करें",
+      "must_hide": ["519283"],
+      "must_preserve": ["लॉगिन सत्यापन कोड "]
+    },
+    {
+      "id": "hinglish_otp",
+      "category": "positive_hinglish",
+      "preview": true,
+      "text": "Aapka login OTP 552019 hai, kisi ko na batayein.",
+      "must_hide": ["552019"],
+      "must_preserve": ["Aapka login OTP "]
+    },
+    {
+      "id": "hinglish_code_daalein",
+      "category": "positive_hinglish",
+      "preview": true,
+      "text": "Verification ke liye 4821 code daalein",
+      "must_hide": ["4821"],
+      "must_preserve": ["Verification ke liye ", " code daalein"]
+    },
+    {
+      "id": "mixed_bank_and_otp",
+      "category": "positive_mixed",
+      "preview": true,
+      "text": "OTP 619204 for txn of Rs 2499 at Amazon on 19 Dec 2026 via A/c XX4821",
+      "must_hide": ["619204"],
+      "must_preserve": ["Rs 2499", "19 Dec 2026", "XX4821"]
+    },
+    {
+      "id": "en_2fa_8digit",
+      "category": "positive_english",
+      "preview": true,
+      "text": "Your 2FA security code is 84920173",
+      "must_hide": ["84920173"],
+      "must_preserve": ["Your 2FA security code is "]
+    },
+    {
+      "id": "neg_bank_bill",
+      "category": "negative_bank",
+      "preview": true,
+      "text": "Paid Rs 1499 on 17 Dec 2026 at Metro Store",
+      "must_hide": [],
+      "must_preserve": ["Paid Rs 1499 on 17 Dec 2026 at Metro Store"]
+    },
+    {
+      "id": "neg_bank_debit_ref",
+      "category": "negative_bank",
+      "preview": true,
+      "text": "INR 25,000 debited from A/c XX4821 on 19-12-2026. Ref 991234",
+      "must_hide": [],
+      "must_preserve": ["INR 25,000 debited from A/c XX4821 on 19-12-2026. Ref 991234"]
+    },
+    {
+      "id": "neg_usd_amount",
+      "category": "negative_bank",
+      "preview": true,
+      "text": "Card charged $1200 at BestBuy",
+      "must_hide": [],
+      "must_preserve": ["Card charged $1200 at BestBuy"]
+    },
+    {
+      "id": "neg_phone_numbers",
+      "category": "negative_phone",
+      "preview": true,
+      "text": "Call +91 98765 43210 or 080-41234567 for support",
+      "must_hide": [],
+      "must_preserve": ["Call +91 98765 43210 or 080-41234567 for support"]
+    },
+    {
+      "id": "neg_order_awb",
+      "category": "negative_order",
+      "preview": true,
+      "text": "Order #849201 shipped via AWB 7741203",
+      "must_hide": [],
+      "must_preserve": ["Order #849201 shipped via AWB 7741203"]
+    },
+    {
+      "id": "neg_order_id",
+      "category": "negative_order",
+      "preview": true,
+      "text": "Order ID 552190 delivered today",
+      "must_hide": [],
+      "must_preserve": ["Order ID 552190 delivered today"]
+    },
+    {
+      "id": "neg_date_time",
+      "category": "negative_date",
+      "preview": true,
+      "text": "Meeting at 10:30 on 2026-12-19",
+      "must_hide": [],
+      "must_preserve": ["Meeting at 10:30 on 2026-12-19"]
+    },
+    {
+      "id": "neg_telemetry_ram",
+      "category": "negative_telemetry",
+      "preview": true,
+      "text": "RAM usage is 4096 MB",
+      "must_hide": [],
+      "must_preserve": ["RAM usage is 4096 MB"]
+    },
+    {
+      "id": "neg_normal_chat",
+      "category": "negative_chat",
+      "preview": true,
+      "text": "Meet me at gate 4 in 15 mins",
+      "must_hide": [],
+      "must_preserve": ["Meet me at gate 4 in 15 mins"]
+    }
+  ]
+}

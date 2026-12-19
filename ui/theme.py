@@ -160,6 +160,42 @@ class ThemeManager:
             return max(2, int(round(base * 0.72)))
         return int(base)
 
+    @staticmethod
+    def dpi_scale(root=None) -> float:
+        """Returns display DPI scale factor relative to 96 DPI (clamped 1.0..2.5)."""
+        scale = 1.0
+        if root is not None:
+            try:
+                px_per_in = float(root.winfo_fpixels("1i"))
+                if px_per_in > 0:
+                    scale = px_per_in / 96.0
+            except Exception:
+                pass
+        if scale <= 1.01:
+            try:
+                import ctypes
+                import sys
+
+                if sys.platform == "win32":
+                    dpi = 0
+                    if root is not None:
+                        try:
+                            dpi = int(ctypes.windll.user32.GetDpiForWindow(int(root.winfo_id())))
+                        except Exception:
+                            dpi = 0
+                    if dpi <= 0:
+                        dpi = int(ctypes.windll.user32.GetDpiForSystem())
+                    if dpi > 0:
+                        scale = dpi / 96.0
+            except Exception:
+                pass
+        return max(1.0, min(2.5, round(scale, 2)))
+
+    @classmethod
+    def scaled_px(cls, base: int, root=None, *, scale: float | None = None) -> int:
+        s = cls.dpi_scale(root) if scale is None else max(1.0, float(scale))
+        return max(1, int(round(base * s)))
+
     def subscribe(self, cb: Callable[[ThemePalette], None]):
         if cb not in self._listeners:
             self._listeners.append(cb)

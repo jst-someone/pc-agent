@@ -12,7 +12,7 @@ import time
 from typing import Any, Awaitable, Callable
 import uuid
 
-from assistant.audit import AuditLogger
+from assistant.audit import AuditLogger, redact_otp
 from assistant.brain import AssistantBrain, DailyBudgetTracker, TaskOutcome
 from assistant.config import AssistantConfig, load_api_key, load_config, save_config
 from assistant.gate import SafetyGate
@@ -1034,6 +1034,8 @@ class AssistantHub:
         said_last: list[str] = [""]
 
         async def _on_say(say_txt: str) -> None:
+            if self.config.privacy.redact_otp:
+                say_txt = redact_otp(say_txt)
             said_last[0] = say_txt
             speak_pref = self.config.assistant.speak_replies
             speak = False
