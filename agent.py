@@ -1084,7 +1084,12 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
             "muted": bool(pipe.muted) if pipe else False,
             "state": state,
             "detail": detail,
+            "wake_phrase": pipe.wake_phrase if pipe else cfg.wake_phrase,
+            "wake_unavailable": bool(pipe.wake_unavailable) if pipe else False,
+            "wake_to_capture_ms": pipe.last_wake_to_capture_ms if pipe else None,
         })
+        if pipe is not None and pipe.last_wake_to_capture_ms is not None and _pc_ai_session is not None:
+            hub.record_wake_capture_latency(_pc_ai_session.session_id, pipe.last_wake_to_capture_ms)
         if tray is not None:
             tray.update_menu()
         main_app_ui.notify_event("ai:voice")
@@ -1095,7 +1100,7 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
         tts_eng.warmup()
 
     _voice_pipeline = VoicePipeline(
-        audio_source=SoundDeviceSource(),
+        audio_source=SoundDeviceSource(input_device=getattr(cfg, "input_device", "") or None),
         wake_engine=wake_eng,
         provider=hub.provider,
         tts=tts_eng,
@@ -2482,14 +2487,99 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
             except Exception:
                 pass
 
-        def train_wake_sample(self, seconds: float = 1.4) -> dict:
+        def list_audio_inputs(self) -> list[dict]:
+            from assistant.voice.audio import list_input_devices
+
+            return list_input_devices()
+
+        def get_wake_settings(self) -> dict:
+            hub = get_or_create_assistant_hub()
+            a = hub.config.assistant
+            return {
+                "input_device": getattr(a, "input_device", "") or "",
+                "wake_phrase": getattr(a, "wake_phrase", "hey onyx") or "hey onyx",
+                "wake_sensitivity": float(getattr(a, "wake_sensitivity", 0.5)),
+                "training_count": self.get_wake_training_count(),
+                "listening": bool(self.get_voice_state().get("listening", False)),
+                "master_enabled": hub.is_master_enabled(),
+            }
+
+        def save_wake_settings(
+            self,
+            *,
+            input_device: str | None = None,
+            wake_phrase: str | None = None,
+            wake_sensitivity: float | None = None,
+        ) -> dict:
+            global _voice_pipeline
+            hub = get_or_create_assistant_hub()
+            if input_device is not None:
+                hub.config.assistant.input_device = str(input_device).strip()
+            if wake_phrase is not None and str(wake_phrase).strip():
+                hub.config.assistant.wake_phrase = str(wake_phrase).strip()
+            if wake_sensitivity is not None:
+                hub.config.assistant.wake_sensitivity = max(0.05, min(0.99, float(wake_sensitivity)))
+            try:
+                save_assistant_config(hub.config, DEFAULT_CONFIG_PATH)
+            except Exception:
+                pass
+            was_listening = bool(_voice_pipeline is not None and _voice_pipeline.listening)
+            if _voice_pipeline is not None:
+                try:
+                    asyncio.run_coroutine_threadsafe(_voice_pipeline.stop(), loop).result(timeout=5.0)
+                except Exception:
+                    pass
+                _voice_pipeline = None
+            _voice_ui_cache["wake_phrase"] = hub.config.assistant.wake_phrase
+            main_app_ui.notify_event("ai:voice")
+            if was_listening:
+                return self.set_voice_listening(True)
+            return {"ok": True}
+
+        def probe_mic_level(self, seconds: float = 0.12, input_device: str = "") -> float:
+            try:
+                from assistant.voice.audio import SoundDeviceSource, compute_pcm16_level
+
+                chunks: list[bytes] = []
+                dev = (input_device or getattr(get_or_create_assistant_hub().config.assistant, "input_device", "")) or None
+                src = SoundDeviceSource(input_device=dev)
+                src.start(chunks.append)
+                time.sleep(max(0.05, min(0.4, float(seconds))))
+                src.stop()
+                return compute_pcm16_level(b"".join(chunks))
+            except Exception:
+                return 0.0
+
+        def enable_hands_free(
+            self,
+            duration_minutes: int = 60,
+            *,
+            input_device: str | None = None,
+            wake_phrase: str | None = None,
+            wake_sensitivity: float | None = None,
+        ) -> dict:
+            self.save_wake_settings(
+                input_device=input_device,
+                wake_phrase=wake_phrase,
+                wake_sensitivity=wake_sensitivity,
+            )
+            hub = get_or_create_assistant_hub()
+            fut_sw = asyncio.run_coroutine_threadsafe(
+                asyncio.sleep(0, result=hub.set_master_switch(True, duration_minutes, persist=True)),
+                loop,
+            )
+            fut_sw.result(timeout=5.0)
+            return self.set_voice_listening(True)
+
+        def train_wake_sample(self, seconds: float = 1.4, input_device: str | None = None) -> dict:
             """Records a short local mic sample and enrolls it into the iPhone-style DTW voiceprint."""
             try:
                 from assistant.voice.audio import SoundDeviceSource
                 from assistant.voice.voiceprint import VoicePrintStore
 
                 chunks: list[bytes] = []
-                src = SoundDeviceSource()
+                dev = (input_device or getattr(get_or_create_assistant_hub().config.assistant, "input_device", "")) or None
+                src = SoundDeviceSource(input_device=dev)
                 src.start(chunks.append)
                 time.sleep(max(0.8, min(2.5, float(seconds))))
                 src.stop()
@@ -2498,7 +2588,8 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                 ok = store.add_sample_pcm16(pcm)
                 if ok and _voice_pipeline is not None and hasattr(_voice_pipeline.wake, "reload_voiceprint"):
                     _voice_pipeline.wake.reload_voiceprint()
-                return {"ok": ok, "count": store.count(), "error": "" if ok else "No clear speech heard — speak 'Hey Onyx' closer to mic."}
+                phrase = getattr(get_or_create_assistant_hub().config.assistant, "wake_phrase", "hey onyx")
+                return {"ok": ok, "count": store.count(), "error": "" if ok else f"No clear speech heard — speak {phrase!r} closer to mic."}
             except Exception as exc:
                 return {"ok": False, "count": 0, "error": str(exc)}
 

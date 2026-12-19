@@ -473,73 +473,179 @@ class AssistantPage:
             self.on_toast("Voice training unavailable in preview mode", "warn")
             return
         p = theme_mgr.palette
+        wcfg = self.ctrl.get_wake_settings() if hasattr(self.ctrl, "get_wake_settings") else {}
+        cur_phrase = str((wcfg or {}).get("wake_phrase") or "hey onyx").strip() or "hey onyx"
+        cur_sens = float((wcfg or {}).get("wake_sensitivity", 0.5))
+        cur_dev = str((wcfg or {}).get("input_device") or "")
+
         dlg = tk.Toplevel(self.parent)
-        dlg.title("Set Up 'Hey Onyx'")
+        dlg.title("Hands-Free Voice Setup")
         dlg.configure(bg=p.SURFACE)
-        dlg.minsize(380, 210)
+        dlg.minsize(430, 360)
         dlg.resizable(True, True)
         dlg.transient(self.parent.winfo_toplevel())
 
         tk.Label(
             dlg,
-            text="Train Your Voice ('Hey Onyx' / 'Onyx')",
+            text="Set Up Hands-Free Wake Word",
             bg=p.SURFACE,
             fg=p.FG,
             font=theme_mgr.font(12, bold=True),
         ).pack(anchor="w", padx=18, pady=(16, 4))
+
+        # 1. Microphone Picker + Level Meter
+        mic_row = tk.Frame(dlg, bg=p.SURFACE)
+        mic_row.pack(fill="x", padx=18, pady=(4, 6))
+        tk.Label(mic_row, text="Microphone", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9, bold=True), width=12, anchor="w").pack(side="left")
+        mics = self.ctrl.list_audio_inputs() if hasattr(self.ctrl, "list_audio_inputs") else []
+        mic_choices = ["System Default"] + [f"{m.get('index')}: {m.get('name')}" for m in mics]
+        mic_var = tk.StringVar(value="System Default")
+        if cur_dev:
+            for ch in mic_choices[1:]:
+                if cur_dev.lower() in ch.lower():
+                    mic_var.set(ch)
+                    break
+        mic_combo = ttk.Combobox(mic_row, textvariable=mic_var, values=tuple(mic_choices), state="readonly")
+        mic_combo.pack(side="left", fill="x", expand=True)
+
+        lvl_row = tk.Frame(dlg, bg=p.SURFACE)
+        lvl_row.pack(fill="x", padx=18, pady=(0, 8))
+        tk.Label(lvl_row, text="Mic Level", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9, bold=True), width=12, anchor="w").pack(side="left")
+        lvl_bar = ttk.Progressbar(lvl_row, mode="determinate", maximum=100, value=0)
+        lvl_bar.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        def _selected_dev() -> str:
+            val = mic_var.get()
+            if val == "System Default":
+                return ""
+            return val.split(":", 1)[0].strip()
+
+        def _test_mic_level() -> None:
+            if not hasattr(self.ctrl, "probe_mic_level"):
+                return
+            def _probe():
+                lvl = float(self.ctrl.probe_mic_level(0.14, _selected_dev()) or 0.0)
+                if dlg.winfo_exists():
+                    dlg.after(0, lambda v=int(round(lvl * 100)): lvl_bar.configure(value=v))
+            threading.Thread(target=_probe, daemon=True, name="mic-level-probe").start()
+
+        SecondaryButton(lvl_row, "Test Mic", _test_mic_level, padx=8, pady=3, size=8).pack(side="right")
+
+        # 2. Wake Phrase + Sensitivity
+        phr_row = tk.Frame(dlg, bg=p.SURFACE)
+        phr_row.pack(fill="x", padx=18, pady=(0, 6))
+        tk.Label(phr_row, text="Wake Phrase", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9, bold=True), width=12, anchor="w").pack(side="left")
+        phrase_var = tk.StringVar(value=cur_phrase)
+        phrase_entry = tk.Entry(phr_row, textvariable=phrase_var, bg=p.SURFACE_ALT, fg=p.FG, insertbackground=p.FG, font=theme_mgr.font(9))
+        phrase_entry.pack(side="left", fill="x", expand=True)
+
+        sens_row = tk.Frame(dlg, bg=p.SURFACE)
+        sens_row.pack(fill="x", padx=18, pady=(0, 8))
+        tk.Label(sens_row, text="Sensitivity", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9, bold=True), width=12, anchor="w").pack(side="left")
+        sens_var = tk.DoubleVar(value=cur_sens)
+        sens_scale = tk.Scale(
+            sens_row,
+            from_=0.10,
+            to=0.95,
+            resolution=0.05,
+            orient="horizontal",
+            variable=sens_var,
+            bg=p.SURFACE,
+            fg=p.FG,
+            highlightthickness=0,
+            troughcolor=p.SURFACE_ALT,
+        )
+        sens_scale.pack(side="left", fill="x", expand=True)
+
+        # 3. Enrollment Status & Progress
         existing = int(self.ctrl.get_wake_training_count()) if hasattr(self.ctrl, "get_wake_training_count") else 0
         info_lbl = tk.Label(
             dlg,
             text=(
-                f"Just like iPhone 'Set Up Hey Siri', say \"Hey Onyx\" 3 times so wake "
-                f"detection recognizes your voice offline.\nCurrent trained samples: {existing}"
+                f"Enroll 3 voice samples for your phrase (current samples: {existing}), "
+                f"or save your mic & sensitivity and turn on hands-free below."
             ),
             bg=p.SURFACE,
             fg=p.MUTED,
             font=theme_mgr.font(9),
             justify="left",
-            wraplength=theme_mgr.scaled_px(380, dlg),
+            wraplength=theme_mgr.scaled_px(390, dlg),
         )
-        info_lbl.pack(anchor="w", padx=18, pady=(0, 12))
-        prog_lbl = tk.Label(dlg, text="Click Start, then speak clearly after each prompt.", bg=p.SURFACE, fg=p.ACCENT, font=theme_mgr.font(10, bold=True))
-        prog_lbl.pack(anchor="w", padx=18, pady=(0, 14))
+        info_lbl.pack(anchor="w", padx=18, pady=(0, 8))
+        prog_lbl = tk.Label(dlg, text="Ready to enroll or enable hands-free.", bg=p.SURFACE, fg=p.ACCENT, font=theme_mgr.font(9, bold=True))
+        prog_lbl.pack(anchor="w", padx=18, pady=(0, 12))
 
         bar = tk.Frame(dlg, bg=p.SURFACE)
-        bar.pack(fill="x", padx=18)
+        bar.pack(fill="x", padx=18, pady=(0, 14))
 
         def _reset() -> None:
             if hasattr(self.ctrl, "clear_wake_training"):
                 self.ctrl.clear_wake_training()
             prog_lbl.configure(text="Cleared saved voiceprints (0/3).", fg=p.MUTED)
 
-        def _start() -> None:
-            start_btn.configure(state="disabled")
+        def _enroll() -> None:
+            enroll_btn.configure(state="disabled")
+            target_phrase = phrase_var.get().strip() or cur_phrase
 
             def _worker() -> None:
                 done_cnt = 0
                 for step_i in range(1, 4):
                     if not dlg.winfo_exists():
                         return
-                    dlg.after(0, lambda i=step_i: prog_lbl.configure(text=f"Listening ({i}/3)... Say \"Hey Onyx\"", fg=p.GOOD))
-                    res = self.ctrl.train_wake_sample(1.4)
+                    dlg.after(0, lambda i=step_i, tp=target_phrase: prog_lbl.configure(text=f"Listening ({i}/3)... Say \"{tp}\"", fg=p.GOOD))
+                    try:
+                        res = self.ctrl.train_wake_sample(1.4, _selected_dev())
+                    except TypeError:
+                        res = self.ctrl.train_wake_sample(1.4)
                     if res.get("ok"):
                         done_cnt = int(res.get("count", step_i))
                     else:
                         msg = str(res.get("error") or "No clear speech detected — try again.")
-                        dlg.after(0, lambda m=msg: (prog_lbl.configure(text=m, fg=p.WARN), start_btn.configure(state="normal")))
+                        dlg.after(0, lambda m=msg: (prog_lbl.configure(text=m, fg=p.WARN), enroll_btn.configure(state="normal")))
                         return
-                dlg.after(0, lambda c=done_cnt: (
+                dlg.after(0, lambda c=done_cnt, tp=target_phrase: (
                     prog_lbl.configure(text=f"All set! {c} voice samples enrolled locally.", fg=p.GOOD),
-                    start_btn.configure(state="normal", text="Re-train"),
-                    self.on_toast("Hey Onyx voice training complete!", "good"),
+                    enroll_btn.configure(state="normal", text="Re-train"),
+                    self.on_toast(f"'{tp}' voice training complete!", "good"),
                 ))
 
             threading.Thread(target=_worker, daemon=True, name="train-wake").start()
 
-        start_btn = PrimaryButton(bar, "Start (3×)", _start, padx=14, pady=6, size=9)
-        start_btn.pack(side="left", padx=(0, 8))
-        SecondaryButton(bar, "Reset", _reset, padx=12, pady=6, size=9).pack(side="left")
-        SecondaryButton(bar, "Done", dlg.destroy, padx=12, pady=6, size=9).pack(side="right")
+        def _turn_on_hands_free() -> None:
+            if not self._ensure_pc_disclosure():
+                return
+            if hasattr(self.ctrl, "enable_hands_free"):
+                res = self.ctrl.enable_hands_free(
+                    60,
+                    input_device=_selected_dev(),
+                    wake_phrase=phrase_var.get().strip() or "hey onyx",
+                    wake_sensitivity=float(sens_var.get()),
+                )
+            else:
+                if hasattr(self.ctrl, "set_assistant_enabled"):
+                    self.ctrl.set_assistant_enabled(True, 60)
+                res = self.ctrl.set_voice_listening(True) if hasattr(self.ctrl, "set_voice_listening") else {"ok": True}
+            if isinstance(res, dict) and res.get("error"):
+                prog_lbl.configure(text=str(res["error"]), fg=p.WARN)
+                self.on_toast(str(res["error"]), "warn")
+            else:
+                self.on_toast("Hands-free assistant enabled (60m)", "good")
+                self._safe_after_refresh(120)
+                dlg.destroy()
+
+        enroll_btn = SecondaryButton(bar, "Enroll (3×)", _enroll, padx=12, pady=6, size=9)
+        enroll_btn.pack(side="left", padx=(0, 6))
+        SecondaryButton(bar, "Reset", _reset, padx=10, pady=6, size=9).pack(side="left", padx=(0, 6))
+        PrimaryButton(bar, "Turn On Hands-Free", _turn_on_hands_free, padx=12, pady=6, size=9).pack(side="left")
+        SecondaryButton(bar, "Done", dlg.destroy, padx=10, pady=6, size=9).pack(side="right")
+
+        dlg._onboarding_widgets = {
+            "mic_combo": mic_combo,
+            "level_bar": lvl_bar,
+            "phrase_entry": phrase_entry,
+            "sens_scale": sens_scale,
+            "enroll_btn": enroll_btn,
+        }
 
     def _toggle_voice(self) -> None:
         if not hasattr(self.ctrl, "set_voice_listening"):

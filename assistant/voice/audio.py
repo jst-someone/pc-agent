@@ -74,12 +74,79 @@ class AudioSource(ABC):
         """Stops microphone capture cleanly."""
 
 
+def compute_pcm16_level(pcm16: bytes) -> float:
+    """Returns normalized 0.0..1.0 RMS microphone level for PCM16 audio."""
+    if not pcm16 or len(pcm16) < 2:
+        return 0.0
+    import numpy as np
+
+    samples = np.frombuffer(pcm16[: (len(pcm16) // 2) * 2], dtype=np.int16).astype(np.float32)
+    if samples.size == 0:
+        return 0.0
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    # Map conversational RMS (~300..9000) smoothly into 0.0..1.0
+    return max(0.0, min(1.0, rms / 9000.0))
+
+
+def list_input_devices() -> list[dict]:
+    """Lists available microphone input devices via sounddevice (returns [] if unavailable)."""
+    try:
+        import sounddevice as sd  # type: ignore
+
+        default_in = None
+        try:
+            d = sd.default.device
+            if isinstance(d, (list, tuple)) and len(d) >= 1:
+                default_in = int(d[0])
+        except Exception:
+            default_in = None
+        devices = sd.query_devices()
+        out: list[dict] = []
+        for idx, info in enumerate(devices):
+            if int(info.get("max_input_channels", 0) or 0) <= 0:
+                continue
+            out.append({
+                "index": idx,
+                "name": str(info.get("name") or f"Mic {idx}"),
+                "samplerate": int(round(float(info.get("default_samplerate") or SAMPLE_RATE))),
+                "default": idx == default_in,
+            })
+        return out
+    except Exception:
+        return []
+
+
+def _resolve_sd_input_index(sd_mod, input_device: str | int | None) -> int | None:
+    if input_device is None or input_device == "":
+        return None
+    if isinstance(input_device, int):
+        return input_device
+    raw = str(input_device).strip()
+    if raw.isdigit():
+        return int(raw)
+    low = raw.lower()
+    try:
+        for idx, info in enumerate(sd_mod.query_devices()):
+            if int(info.get("max_input_channels", 0) or 0) > 0 and low in str(info.get("name") or "").lower():
+                return idx
+    except Exception:
+        pass
+    return None
+
+
 class SoundDeviceSource(AudioSource):
     """Optional real microphone capture backed by `sounddevice` (in requirements-assistant.txt)."""
 
-    def __init__(self, *, sample_rate: int = SAMPLE_RATE, chunk_samples: int = CHUNK_SAMPLES) -> None:
+    def __init__(
+        self,
+        *,
+        sample_rate: int = SAMPLE_RATE,
+        chunk_samples: int = CHUNK_SAMPLES,
+        input_device: str | int | None = None,
+    ) -> None:
         self.sample_rate = int(sample_rate)
         self.chunk_samples = int(chunk_samples)
+        self.input_device = input_device
         self._stream = None
 
     def start(self, on_chunk: Callable[[bytes], None]) -> None:
@@ -92,8 +159,9 @@ class SoundDeviceSource(AudioSource):
 
         import numpy as np
 
+        dev_idx = _resolve_sd_input_index(sd, self.input_device)
         try:
-            dev = sd.query_devices(kind="input")
+            dev = sd.query_devices(device=dev_idx, kind="input") if dev_idx is not None else sd.query_devices(kind="input")
             native_rate = int(round(float((dev or {}).get("default_samplerate") or self.sample_rate)))
         except Exception:
             native_rate = self.sample_rate
@@ -117,23 +185,29 @@ class SoundDeviceSource(AudioSource):
             return _cb_resample
 
         try:
-            self._stream = sd.RawInputStream(
-                samplerate=self.sample_rate,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=self.chunk_samples,
-                callback=_make_cb(self.sample_rate),
-            )
+            stream_kw = {
+                "samplerate": self.sample_rate,
+                "channels": CHANNELS,
+                "dtype": "int16",
+                "blocksize": self.chunk_samples,
+                "callback": _make_cb(self.sample_rate),
+            }
+            if dev_idx is not None:
+                stream_kw["device"] = dev_idx
+            self._stream = sd.RawInputStream(**stream_kw)
             self._stream.start()
         except Exception:
             native_block = max(256, int(round(self.chunk_samples * (native_rate / float(self.sample_rate)))))
-            self._stream = sd.RawInputStream(
-                samplerate=native_rate,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=native_block,
-                callback=_make_cb(native_rate),
-            )
+            fallback_kw = {
+                "samplerate": native_rate,
+                "channels": CHANNELS,
+                "dtype": "int16",
+                "blocksize": native_block,
+                "callback": _make_cb(native_rate),
+            }
+            if dev_idx is not None:
+                fallback_kw["device"] = dev_idx
+            self._stream = sd.RawInputStream(**fallback_kw)
             self._stream.start()
 
     def stop(self) -> None:

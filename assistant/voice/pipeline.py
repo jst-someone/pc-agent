@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any, Awaitable, Callable
 
 from assistant.audit import redact_otp
@@ -36,6 +37,7 @@ class VoicePipeline:
         speak_replies: str = "voice_only",
         chime_enabled: bool = True,
         wake_unavailable: bool = False,
+        clock: Callable[[], float] | None = None,
         on_wake_arbitrate: Callable[[float, float, str], Awaitable[bool]] | None = None,
         on_transcript: Callable[[str, str, str], Awaitable[None]] | None = None,
         on_local_stop: Callable[[], Awaitable[None]] | None = None,
@@ -51,6 +53,7 @@ class VoicePipeline:
         self.speak_replies = speak_replies
         self.chime_enabled = chime_enabled
         self.wake_unavailable = bool(wake_unavailable)
+        self._clock = clock or time.monotonic
         self.on_wake_arbitrate = on_wake_arbitrate
         self.on_transcript = on_transcript
         self.on_local_stop = on_local_stop
@@ -68,6 +71,8 @@ class VoicePipeline:
         self.state: str = "wake_unavailable" if self.wake_unavailable else "idle"
         self.detail: str = "Wake word unavailable — using push-to-talk" if self.wake_unavailable else ""
         self._single_ptt_mode: bool = False
+        self._last_wake_trigger_ts: float | None = None
+        self.last_wake_to_capture_ms: float | None = None
 
     def state_snapshot(self) -> dict[str, Any]:
         return {
@@ -77,6 +82,7 @@ class VoicePipeline:
             "detail": self.detail,
             "wake_phrase": self.wake_phrase,
             "wake_unavailable": self.wake_unavailable,
+            "wake_to_capture_ms": self.last_wake_to_capture_ms,
         }
 
     def _set_state(self, state: str, detail: str = "") -> None:
@@ -186,6 +192,7 @@ class VoicePipeline:
 
         # Keep local 1s pre-roll buffer ONLY — never transmitted unless wake triggers!
         self._ring.append(pcm16)
+        t0 = float(self._clock())
         score = self.wake.process_chunk(pcm16)
         if score is not None:
             # Barge-in: stop speaking as soon as wake triggers!
@@ -196,6 +203,8 @@ class VoicePipeline:
             self._accumulator = UtteranceAccumulator(vad=self.vad, preroll_pcm=preroll)
             self._pending_origin = "wake"
             self._pending_score = float(score)
+            self._last_wake_trigger_ts = t0
+            self.last_wake_to_capture_ms = round(max(0.0, (float(self._clock()) - t0) * 1000.0), 2)
             self._set_state("capturing", "Wake word heard — listening...")
 
     def _enqueue_clip(self, clip: bytes, origin: str, score: float) -> None:

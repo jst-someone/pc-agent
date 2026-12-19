@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 import importlib.util
 from pathlib import Path
 import shutil
-from typing import Any
+import subprocess
+import sys
+from typing import Any, Callable
 
 from assistant.config import DEFAULT_CONFIG_PATH, AssistantConfig, load_api_key, load_config, save_config
 from assistant.providers.base import AssistantProvider, ModelInfo, ProviderError
@@ -239,7 +241,167 @@ async def run_doctor(
             else "Windows SAPI fallback (pyttsx3 / System.Speech)",
         )
     )
+    report.checks.extend(check_wake_diagnostics(cfg))
     return report
+
+
+def _probe_windows_mic_privacy() -> tuple[bool, str]:
+    if sys.platform != "win32":
+        return True, "Non-Windows microphone privacy check skipped"
+    try:
+        import winreg
+
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for sub in (
+                r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
+                r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged",
+            ):
+                try:
+                    with winreg.OpenKey(hive, sub) as k:
+                        val, _ = winreg.QueryValueEx(k, "Value")
+                        if str(val).strip().lower() == "deny":
+                            return False, f"Windows microphone privacy access is Deny ({sub})"
+                except OSError:
+                    continue
+        return True, "Windows microphone privacy permission allows desktop apps"
+    except Exception as exc:
+        return True, f"Mic privacy check inconclusive ({exc})"
+
+
+def _probe_sapi_recognizers() -> tuple[bool, str]:
+    if sys.platform != "win32":
+        return False, "System.Speech requires Windows"
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -AssemblyName System.Speech; "
+                "$r = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers(); "
+                "if ($r.Count -gt 0) { ($r | ForEach-Object { $_.Culture.Name }) -join ',' } else { '' }",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            creationflags=flags,
+        )
+        cultures = (res.stdout or "").strip()
+        if res.returncode == 0 and cultures:
+            return True, f"Windows Speech recognizers installed ({cultures})"
+        return False, "No Windows Speech recognizer installed"
+    except Exception as exc:
+        return False, f"Windows Speech probe failed ({exc})"
+
+
+def check_wake_diagnostics(
+    cfg: AssistantConfig,
+    *,
+    recognizer_probe: Callable[[], tuple[bool, str]] | None = None,
+    input_devices_probe: Callable[[], list[dict]] | None = None,
+    mic_privacy_probe: Callable[[], tuple[bool, str]] | None = None,
+    model_exists_probe: Callable[[str], bool] | None = None,
+) -> list[DoctorCheck]:
+    """Checks recognizer installation, input device availability, mic privacy permission, and wake model file."""
+    checks: list[DoctorCheck] = []
+    eng = str(getattr(cfg.assistant, "wake_engine", "sapi") or "sapi").strip().lower()
+    phrase = str(getattr(cfg.assistant, "wake_phrase", "hey onyx") or "hey onyx").strip()
+
+    # 1. Recognizer installed
+    if eng == "openwakeword":
+        oww_ok = importlib.util.find_spec("openwakeword") is not None and importlib.util.find_spec("onnxruntime") is not None
+        checks.append(
+            DoctorCheck(
+                "wake_recognizer",
+                oww_ok,
+                "openWakeWord + onnxruntime installed" if oww_ok else "openWakeWord or onnxruntime not installed",
+                "" if oww_ok else "Install extras via `pip install -r requirements-assistant.txt` or switch wake_engine='sapi'.",
+            )
+        )
+    else:
+        rec_ok, rec_msg = (recognizer_probe or _probe_sapi_recognizers)()
+        checks.append(
+            DoctorCheck(
+                "wake_recognizer",
+                rec_ok,
+                rec_msg,
+                "" if rec_ok else "Enable a Windows Speech Recognition language pack in Settings -> Time & language -> Speech.",
+            )
+        )
+
+    # 2. Input device available
+    if input_devices_probe is not None:
+        mics = input_devices_probe()
+    else:
+        from assistant.voice.audio import list_input_devices
+
+        mics = list_input_devices()
+    wanted_mic = str(getattr(cfg.assistant, "input_device", "") or "").strip()
+    if not mics:
+        checks.append(
+            DoctorCheck(
+                "wake_input_device",
+                False,
+                "No active microphone input device detected",
+                "Connect a microphone or install `sounddevice` and grant mic access.",
+            )
+        )
+    elif wanted_mic:
+        matched = any(wanted_mic.lower() in str(m.get("name", "")).lower() or str(m.get("index")) == wanted_mic for m in mics)
+        checks.append(
+            DoctorCheck(
+                "wake_input_device",
+                matched,
+                f"Configured microphone ready ({wanted_mic})" if matched else f"Configured microphone {wanted_mic!r} not found",
+                "" if matched else "Pick an available microphone in Assistant -> Hands-Free Setup.",
+            )
+        )
+    else:
+        default_name = next((m["name"] for m in mics if m.get("default")), mics[0]["name"])
+        checks.append(DoctorCheck("wake_input_device", True, f"{len(mics)} input device(s) available (default: {default_name})"))
+
+    # 3. Mic privacy permission
+    priv_ok, priv_msg = (mic_privacy_probe or _probe_windows_mic_privacy)()
+    checks.append(
+        DoctorCheck(
+            "wake_mic_privacy",
+            priv_ok,
+            priv_msg,
+            "" if priv_ok else "Enable 'Allow desktop apps to access your microphone' in Windows Settings -> Privacy -> Microphone.",
+        )
+    )
+
+    # 4. Wake model file / grammar
+    slug = phrase.lower().replace(" ", "_")
+    custom_dir = Path.home() / ".remote_pc_wake_models"
+    if model_exists_probe is not None:
+        has_model = bool(model_exists_probe(phrase))
+    elif eng == "sapi":
+        has_model = True  # Dynamic SAPI phrase grammar compiled at start()
+    else:
+        has_model = any((custom_dir / f"{n}.onnx").exists() for n in (slug, phrase))
+        if not has_model:
+            try:
+                import openwakeword  # type: ignore
+
+                has_model = slug in (getattr(openwakeword, "MODELS", {}) or {})
+            except Exception:
+                has_model = False
+
+    if eng == "sapi":
+        checks.append(DoctorCheck("wake_model_file", True, f"Dynamic SAPI grammar ready for {phrase!r}"))
+    else:
+        checks.append(
+            DoctorCheck(
+                "wake_model_file",
+                has_model,
+                f"ONNX wake model ready for {phrase!r}" if has_model else f"No ONNX model for {phrase!r} — using push-to-talk",
+                "" if has_model else f"Place custom model at {custom_dir / (slug + '.onnx')} or use built-in SAPI wake engine.",
+            )
+        )
+    return checks
 
 
 def main(argv: list[str] | None = None) -> int:

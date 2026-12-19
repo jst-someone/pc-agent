@@ -837,6 +837,14 @@ class AssistantHub:
         self.audit.log("wake_won", device_id=sess.device_id, decision="allow", summary=f"Wake won ({score:.2f})")
         return {"won": True, "score": float(score)}
 
+    def record_wake_capture_latency(self, session_id: str, ms: float) -> None:
+        prev = self._voice_timings.get(session_id)
+        if prev is not None and len(prev) >= 2:
+            self._voice_timings[session_id] = (prev[0], prev[1], float(ms))
+        else:
+            now = float(self._clock())
+            self._voice_timings[session_id] = (now, now, float(ms))
+
     def is_wake_active(self, session_id: str) -> bool:
         for c in reversed(self._wake_candidates):
             if c["session_id"] == session_id:
@@ -917,7 +925,7 @@ class AssistantHub:
         await self._safe_send(sess, say_env)
         self._notify_ui_listeners("say", say_env["data"])
 
-        self._voice_timings[sess.session_id] = (speech_end_ts, transcript_ready_ts)
+        self._voice_timings[sess.session_id] = (speech_end_ts, transcript_ready_ts, None)
         return await self._handle_task_start(
             sess,
             {
@@ -1310,6 +1318,7 @@ class AssistantHub:
                     speech_end_ts=v_timing[0] if v_timing else None,
                     transcript_ready_ts=v_timing[1] if v_timing else None,
                     first_action_ts=outcome.first_action_ts or done_ts,
+                    wake_to_capture_ms=(v_timing[2] if (v_timing and len(v_timing) > 2) else None),
                 )
                 self.metrics.record(sample)
                 self.audit.log(

@@ -26,6 +26,7 @@ class LatencySample:
     speech_end_ts: float | None = None
     transcript_ready_ts: float | None = None
     first_action_ts: float | None = None
+    wake_to_capture_ms: float | None = None
 
     @property
     def stt_ms(self) -> float | None:
@@ -78,6 +79,7 @@ class LatencyRecorder:
             first_vals = [x.first_action_ms for x in items]
             total_vals = [x.total_ms for x in items]
             stt_vals = [x.stt_ms for x in items if x.stt_ms is not None]
+            wake_cap_vals = [x.wake_to_capture_ms for x in items if x.wake_to_capture_ms is not None]
             med_first = round(statistics.median(first_vals), 2)
             target = TIER_TARGETS_MS.get(tier, 5000)
             out[tier] = {
@@ -85,6 +87,7 @@ class LatencyRecorder:
                 "median_first_action_ms": med_first,
                 "median_total_ms": round(statistics.median(total_vals), 2),
                 "median_stt_ms": round(statistics.median(stt_vals), 2) if stt_vals else None,
+                "median_wake_to_capture_ms": round(statistics.median(wake_cap_vals), 2) if wake_cap_vals else None,
                 "target_ms": target,
                 "within_target": med_first <= target,
             }

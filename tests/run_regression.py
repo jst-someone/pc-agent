@@ -22,6 +22,8 @@ REGRESSION_MODULES = [
     "tests.test_phase2_permission_mismatch",
     # Phase 3.1 Wake phrase unification, no silent fallback & WAV eval harness
     "tests.test_phase3_wake_harness",
+    # Phase 3.2 PC wake doctor, onboarding wizard, wake->capture latency & soak
+    "tests.test_phase3_pc_onboarding",
 ]
 
 
