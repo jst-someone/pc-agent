@@ -425,8 +425,11 @@ class AssistantPage:
         if enabled and not self._ensure_pc_disclosure():
             return
         self.ctrl.set_assistant_enabled(enabled, minutes)
+        scope = (self.scope_var.get().strip() or "private") if hasattr(self, "scope_var") else "private"
+        timer_txt = f"{minutes}m" if (enabled and minutes) else ("until turned off" if enabled else "")
+        detail_txt = f" ({timer_txt}, scope={scope})" if timer_txt else ""
         self.on_toast(
-            f"AI Control {'enabled' if enabled else 'disabled'}" + (f" ({minutes}m)" if enabled and minutes else ""),
+            f"AI Control {'enabled' if enabled else 'disabled'}{detail_txt}",
             "good" if enabled else "muted",
         )
         self._safe_after_refresh(120)

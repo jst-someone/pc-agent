@@ -255,11 +255,15 @@ class AssistantHub:
                     pass
 
         st = self.master_switch_state()
+        scope = self.config.privacy.scope
+        if st["enabled"]:
+            timer_desc = f"{int(duration_minutes)}m" if (duration_minutes and int(duration_minutes) > 0) else "until turned off"
+        else:
+            timer_desc = "off"
         self.audit.log(
             "master_switch",
             decision="allow",
-            summary=f"AI Control {'enabled' if st['enabled'] else 'disabled'}"
-            + (f" ({duration_minutes}m)" if st["enabled"] and duration_minutes else ""),
+            summary=f"AI Control {'enabled' if st['enabled'] else 'disabled'} ({timer_desc}, scope={scope})",
         )
         self._notify_ui_listeners("master_switch", st)
         try:
@@ -604,6 +608,20 @@ class AssistantHub:
 
     async def arbitrate_wake(self, sess: ClientSession, score: float, ts: float, phrase: str) -> dict[str, Any]:
         """Resolves cross-device wake detections within 700 ms (highest score wins, tie: PC)."""
+        if not self.is_master_enabled():
+            reason = "PC assistant is turned off. Enable AI Control first."
+            env = make_envelope(
+                "ai.wake.ignore",
+                f"wi-{uuid.uuid4().hex[:10]}",
+                {"reason": reason[:250]},
+                session=sess.session_id,
+                ts=float(self._clock()),
+            )
+            await self._safe_send(sess, env)
+            self._audio_buffers.pop(sess.session_id, None)
+            self.audit.log("wake_ignored", device_id=sess.device_id, decision="deny", summary=reason)
+            return {"won": False, "reason": reason, "envelope": env}
+
         window_s = 0.700
         self._wake_candidates = [c for c in self._wake_candidates if abs(ts - float(c["ts"])) <= window_s]
         my_rank = self._wake_rank(score, sess.is_remote)
@@ -679,6 +697,32 @@ class AssistantHub:
 
     async def _handle_audio_end(self, sess: ClientSession, data: dict[str, Any]) -> dict[str, Any] | None:
         buf = bytes(self._audio_buffers.pop(sess.session_id, b""))
+        if sess.is_remote and not self._get_permissions(sess.device_id, is_remote=True).get("ai_control", False):
+            self.audit.log(
+                "audio_rejected",
+                device_id=sess.device_id,
+                decision="deny",
+                risk="R2",
+                summary="Rejected ai.audio.end: device missing ai_control permission",
+            )
+            return await self._send_error(
+                sess,
+                "permission_denied",
+                "AI Control permission is disabled for this phone. Enable it on the PC Devices page.",
+            )
+        if not self.is_master_enabled():
+            self.audit.log(
+                "audio_rejected",
+                device_id=sess.device_id,
+                decision="deny",
+                risk="R1",
+                summary="Rejected audio because PC assistant master switch is OFF",
+            )
+            return await self._send_error(
+                sess,
+                "assistant_disabled",
+                "PC assistant is turned off. Enable AI Control on the PC first.",
+            )
         if not self.is_wake_active(sess.session_id):
             env = make_envelope(
                 "ai.wake.ignore",

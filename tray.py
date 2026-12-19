@@ -93,7 +93,7 @@ class TrayIcon:
         self.icon = pystray.Icon(
             "RemotePCAgent",
             self._idle_icon,
-            "PC Agent — Disconnected (Idle)",
+            self._build_title(),
             menu=pystray.Menu(
                 pystray.MenuItem("PC Agent", None, enabled=False),
                 pystray.Menu.SEPARATOR,
@@ -172,8 +172,18 @@ class TrayIcon:
         # Never expose the pairing PIN in the tray menu label (visible over lock/screen-share).
         return "Show pairing PIN…"
 
+    def _build_title(self) -> str:
+        if self._connected and self._device_name:
+            base = f"PC Agent — Connected ({self._device_name[:28]})"
+        elif self._connected:
+            base = "PC Agent — Connected"
+        else:
+            base = "PC Agent — Disconnected (Idle)"
+        return f"{base} · {self._ai_line()}"
+
     def update_menu(self):
         try:
+            self.icon.title = self._build_title()
             self.icon.update_menu()
         except Exception:
             pass
@@ -183,10 +193,7 @@ class TrayIcon:
         self._device_name = str(device_name or "") if connected else ""
         try:
             self.icon.icon = self._active_icon if connected else self._idle_icon
-            if connected and self._device_name:
-                self.icon.title = f"PC Agent — Connected ({self._device_name[:32]})"
-            else:
-                self.icon.title = "PC Agent — Connected" if connected else "PC Agent — Disconnected (Idle)"
+            self.icon.title = self._build_title()
             self.icon.update_menu()
         except Exception:
             log.exception("tray update failed")

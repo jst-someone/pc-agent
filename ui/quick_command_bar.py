@@ -271,7 +271,7 @@ class QuickCommandBar:
         enabled = bool(sw.get("enabled", False))
         rem = sw.get("remaining_s")
         if enabled:
-            lbl = f"ON · {max(1, (int(rem) + 59) // 60)}m" if rem is not None else "ON · Until turned off"
+            lbl = f"ON · {max(1, (int(rem) + 59) // 60)}m · Private" if rem is not None else "ON · Until turned off · Private"
             self.switch_badge.set_status(lbl, "good")
             self.enable_btn.pack_forget()
         else:
@@ -306,6 +306,8 @@ class QuickCommandBar:
         summary = str(latest.get("summary") or snap.get("latest_say") or "").strip()
         if summary:
             self.status_lbl.configure(text=summary[:220])
+        elif not enabled:
+            self.status_lbl.configure(text="Assistant is OFF — click Enable (60m, private) to run PC commands.")
         elif v_state == "capturing":
             self.status_lbl.configure(text="Listening now... speak your command or type in the bar above.")
         else:

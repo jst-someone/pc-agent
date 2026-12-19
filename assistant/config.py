@@ -144,6 +144,21 @@ def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
         return default
 
 
+def _as_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off", ""):
+            return False
+        return default
+    return default
+
+
 def _check_no_secrets(raw: dict[str, Any]) -> None:
     for sec_val in raw.values():
         if isinstance(sec_val, dict):
@@ -181,8 +196,8 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         scope = "private"
 
     assistant_cfg = AssistantSettings(
-        enabled=bool(a_raw.get("enabled", False)),
-        wake_enabled=bool(a_raw.get("wake_enabled", False)),
+        enabled=_as_bool(a_raw.get("enabled", False), False),
+        wake_enabled=_as_bool(a_raw.get("wake_enabled", False), False),
         language=lang,
         wake_phrase=str(a_raw.get("wake_phrase", "hey onyx")).strip() or "hey onyx",
         wake_engine=str(a_raw.get("wake_engine", "sapi")).strip() or "sapi",
@@ -196,7 +211,7 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         tts_python=str(a_raw.get("tts_python", "")).strip(),
         default_mode=mode,
         confirm_countdown_s=_clamp_int(a_raw.get("confirm_countdown_s", 30), 30, 5, 300),
-        allow_terminal_tool=bool(a_raw.get("allow_terminal_tool", False)),
+        allow_terminal_tool=_as_bool(a_raw.get("allow_terminal_tool", False), False),
         master_switch_default_minutes=_clamp_int(a_raw.get("master_switch_default_minutes", 60), 60, 1, 1440),
     )
 
@@ -210,7 +225,7 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         decider_model=str(g_raw.get("decider_model", "")).strip(),
         stt_model=str(g_raw.get("stt_model", "")).strip(),
         live_model=str(g_raw.get("live_model", "")).strip(),
-        use_decider_model=bool(g_raw.get("use_decider_model", False)),
+        use_decider_model=_as_bool(g_raw.get("use_decider_model", False), False),
         max_frame_px=_clamp_int(g_raw.get("max_frame_px", 1280), 1280, 320, 1920),
         jpeg_quality=_clamp_int(g_raw.get("jpeg_quality", 60), 60, 20, 95),
         daily_request_budget=_clamp_int(g_raw.get("daily_request_budget", 500), 500, 0, 100000),
@@ -218,9 +233,9 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
 
     privacy_cfg = PrivacySettings(
         scope=scope,
-        store_debug_frames=bool(p_raw.get("store_debug_frames", False)),
-        redact_otp=bool(p_raw.get("redact_otp", True)),
-        disclosure_accepted=bool(p_raw.get("disclosure_accepted", False)),
+        store_debug_frames=_as_bool(p_raw.get("store_debug_frames", False), False),
+        redact_otp=_as_bool(p_raw.get("redact_otp", True), True),
+        disclosure_accepted=_as_bool(p_raw.get("disclosure_accepted", False), False),
     )
 
     devices_cfg = {

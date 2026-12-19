@@ -794,6 +794,36 @@ _assistant_ui_cache: dict = {
 }
 
 
+def should_auto_start_wake(hub: AssistantHub | None) -> bool:
+    """Wake listening may auto-start ONLY when both master switch and wake opt-in are enabled."""
+    if hub is None:
+        return False
+    return bool(hub.is_master_enabled() and getattr(hub.config.assistant, "wake_enabled", False))
+
+
+def maybe_stop_voice_on_master_off(voice_pipeline, loop=None) -> bool:
+    """Stops active mic/wake capture immediately when master switch turns OFF."""
+    if voice_pipeline is None:
+        return False
+    is_active = bool(getattr(voice_pipeline, "listening", False) or getattr(voice_pipeline, "state", "idle") == "capturing")
+    if not is_active:
+        return False
+    try:
+        running_loop = loop or asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is not None:
+        running_loop.create_task(voice_pipeline.stop())
+    else:
+        voice_pipeline.cancel_capture()
+        voice_pipeline.listening = False
+        try:
+            voice_pipeline.audio.stop()
+        except Exception:
+            pass
+    return True
+
+
 def _on_assistant_hub_event(kind: str, payload: dict) -> None:
     if kind == "task_updated":
         _assistant_ui_cache["latest_task"] = dict(payload)
@@ -835,8 +865,11 @@ def _on_assistant_hub_event(kind: str, payload: dict) -> None:
         cur = _assistant_ui_cache.get("pending_confirm")
         if isinstance(cur, dict) and cur.get("confirm_id") == payload.get("confirm_id"):
             _assistant_ui_cache["pending_confirm"] = None
-    elif kind == "master_switch" and tray is not None:
-        tray.update_menu()
+    elif kind == "master_switch":
+        if not payload.get("enabled"):
+            maybe_stop_voice_on_master_off(_voice_pipeline)
+        if tray is not None:
+            tray.update_menu()
     elif kind == "error":
         _assistant_ui_cache["latest_say"] = str(payload.get("message") or "")
     main_app_ui.notify_event(f"ai:{kind}")
@@ -2321,6 +2354,8 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                 try:
                     hub = get_or_create_assistant_hub()
                     if enabled:
+                        if not hub.is_master_enabled():
+                            return {"ok": False, "error": "Enable AI Control before starting wake listening."}
                         pipe = _build_pc_voice_pipeline(require_wake_model=True)
                         await pipe.start()
                         want = True
@@ -2448,7 +2483,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
     )
     _start_voice_hotkey(hub.config.assistant.hotkey, lambda: app_controller.open_quick_command())
     _start_kill_switch(loop, hub)
-    if getattr(hub.config.assistant, "wake_enabled", False):
+    if should_auto_start_wake(hub):
         async def _auto_wake():
             try:
                 pipe = _build_pc_voice_pipeline(require_wake_model=False)
