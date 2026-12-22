@@ -25,7 +25,7 @@ COMMON_VERBS = frozenset({
     "look",
     "tool",
 })
-WINDOWS_VERBS = frozenset({"double", "drag", "hold", "release", "move"})
+WINDOWS_VERBS = frozenset({"double", "triple", "rightclick", "middleclick", "drag", "hold", "release", "move", "mousedown", "mouseup"})
 ANDROID_VERBS = frozenset({"tap", "long", "swipe", "notifications", "quicksettings"})
 GUIDE_VERBS = frozenset({"point", "circle", "arrow", "highlight", "clear"})
 ALL_VERBS = COMMON_VERBS | WINDOWS_VERBS | ANDROID_VERBS | GUIDE_VERBS
@@ -341,13 +341,27 @@ def parse_command_line(
         elem, coords, idx = _parse_target_ref(rest, 0)
         button = "left"
         if idx < len(rest):
-            if idx == len(rest) - 1 and rest[idx][0].lower() == "right":
-                if plat != "windows" or elem is not None:
-                    raise CommandParseError("click ... right is only valid as `click X Y right` on Windows")
-                button = "right"
+            btn_tok = rest[idx][0].lower()
+            if idx == len(rest) - 1 and btn_tok in ("left", "right", "middle"):
+                if btn_tok != "left" and plat != "windows":
+                    raise CommandParseError(f"click ... {btn_tok} is only valid on Windows")
+                button = btn_tok
             else:
                 raise CommandParseError(f"Unexpected trailing arguments for click: {raw!r}")
         return ParsedCommand(raw=raw, verb=verb, args=(elem or coords[0],), element=elem, coords=coords, button=button)
+
+    if verb in ("rightclick", "middleclick"):
+        elem, coords, idx = _parse_target_ref(rest, 0)
+        if idx != len(rest):
+            raise CommandParseError(f"Unexpected extra arguments for {verb}: {raw!r}")
+        btn = "right" if verb == "rightclick" else "middle"
+        return ParsedCommand(raw=raw, verb="click", args=(elem or coords[0],), element=elem, coords=coords, button=btn)
+
+    if verb in ("mousedown", "mouseup"):
+        btn = rest[0][0].lower() if rest else "left"
+        if len(rest) > 1 or btn not in ("left", "right", "middle"):
+            raise CommandParseError(f"{verb} takes optional left|right|middle button")
+        return ParsedCommand(raw=raw, verb=verb, args=(btn,), button=btn)
 
     if verb == "scroll":
         elem, coords, idx = _parse_target_ref(rest, 0)
@@ -357,18 +371,20 @@ def parse_command_line(
         dy = _parse_int(rest[idx + 1][0], "DY", min_val=-5000, max_val=5000)
         return ParsedCommand(raw=raw, verb=verb, args=(dx, dy), element=elem, coords=coords + (dx, dy))
 
-    if verb == "double" or verb == "move":
-        if len(rest) != 2:
-            raise CommandParseError(f"{verb} requires X Y")
-        x = _parse_int(rest[0][0], "X", min_val=0)
-        y = _parse_int(rest[1][0], "Y", min_val=0)
-        return ParsedCommand(raw=raw, verb=verb, args=(x, y), coords=(x, y))
+    if verb in ("double", "triple", "move"):
+        elem, coords, idx = _parse_target_ref(rest, 0)
+        if idx != len(rest):
+            raise CommandParseError(f"{verb} requires #N or X Y")
+        return ParsedCommand(raw=raw, verb=verb, args=(elem,) if elem is not None else coords, element=elem, coords=coords)
 
     if verb == "drag":
-        if len(rest) != 4:
-            raise CommandParseError("drag requires X1 Y1 X2 Y2")
+        if len(rest) not in (4, 5):
+            raise CommandParseError("drag requires X1 Y1 X2 Y2 [left|right]")
         c = tuple(_parse_int(rest[i][0], f"coord{i}", min_val=0) for i in range(4))
-        return ParsedCommand(raw=raw, verb=verb, args=c, coords=c)
+        btn = rest[4][0].lower() if len(rest) == 5 else "left"
+        if btn not in ("left", "right"):
+            raise CommandParseError(f"Unsupported drag button: {btn!r}")
+        return ParsedCommand(raw=raw, verb=verb, args=c, coords=c, button=btn)
 
     if verb in ("tap", "long"):
         elem, coords, idx = _parse_target_ref(rest, 0)

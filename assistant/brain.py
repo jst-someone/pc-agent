@@ -14,11 +14,13 @@ from typing import Any, Awaitable, Callable
 
 from assistant.audit import AuditLogger, redact_otp, sanitize_untrusted_text
 from assistant.cognitive import (
+    CompletionVerifier,
     ReflectionEngine,
     TaskBlackboard,
     TrajectoryCompactor,
     annotate_set_of_mark,
     crop_zoom_region,
+    is_complex_multi_step_prompt,
     should_auto_observe_first,
 )
 from assistant.commands import MAX_COMMANDS_PER_TURN, ParsedCommand, parse_command_lines
@@ -32,9 +34,9 @@ from assistant.tools import ToolContext, ToolRegistry, ToolResult
 
 MAX_TASK_STEPS = 25
 MAX_TASK_DURATION_S = 300.0
-MAX_TASK_FRAMES = 30
-MAX_TASK_STEPS_CEILING = 50
-MAX_TASK_DURATION_S_CEILING = 600.0
+MAX_TASK_FRAMES = 60
+MAX_TASK_STEPS_CEILING = 100
+MAX_TASK_DURATION_S_CEILING = 1200.0
 
 
 def resolve_task_limits(
@@ -268,6 +270,30 @@ def _planner_meta_tools(*, tools_only: bool = False) -> list[dict[str, Any]]:
                 },
             },
             {
+                "name": "plan",
+                "description": "Create or update your long-horizon sub-task checklist (with observable success_criteria) and working-memory variables across multi-app workflows.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "description": {"type": "string"},
+                                    "success_criteria": {"type": "string"},
+                                    "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "blocked"]},
+                                },
+                            },
+                        },
+                        "update_index": {"type": "integer"},
+                        "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "blocked"]},
+                        "evidence": {"type": "string"},
+                        "variables": {"type": "object"},
+                    },
+                },
+            },
+            {
                 "name": "zoom",
                 "description": "Crop and upscale a small region (x, y, w, h) of the latest screenshot for close inspection of dense buttons/labels.",
                 "parameters": {
@@ -333,14 +359,18 @@ def build_system_prompt(
         )
     else:
         conventions = (
-            "PLATFORM CONVENTIONS (Windows PC):\n"
+            "PLATFORM CONVENTIONS (Windows PC — Full UI Mouse, Keyboard & Native Tools):\n"
             "- Laptop battery -> `battery`; PC CPU/RAM/processes -> `get_stats` + `list_processes`.\n"
             "- Phone battery/charging/network/DND -> `phone_status` (works while targeting PC when phone is linked).\n"
             '- Known folders (Downloads, Documents, Desktop, Pictures, Music, Videos) -> '
-            '`app_action(app="file_explorer", action="open", params={"target": "Downloads"})` '
-            'or `adapter.file_explorer.open` — NOT `launch_app("Explorer Downloads")`.\n'
+            '`app_action(app="file_explorer", action="open", params={"target": "Downloads"})` — NOT `launch_app("Explorer Downloads")`.\n'
             '- Apps -> `launch_app(target="<AppName>")`; websites -> `open_url(url="https://...")`.\n'
-            "- Keyboard shortcuts: `ctrl+c`, `ctrl+v`, `ctrl+s`, `win`, `alt+tab`, `pagedown`, `pageup`."
+            "- FULL MOUSE & KEYBOARD DSL in `act(lines=[...])` (Drive mode):\n"
+            "  * Mouse: `click X Y [left|right|middle]`, `click #N [left|right|middle]`, `rightclick X Y`, `middleclick X Y`, "
+            "`double X Y|#N`, `triple X Y|#N` (select line), `move X Y|#N` (hover menus), `drag X1 Y1 X2 Y2 [left|right]` (smooth drag), "
+            "`mousedown left|right`, `mouseup left|right`, `scroll X Y DX DY` or `scroll #N DX DY`.\n"
+            '  * Keyboard: `type "text"`, `type #N "text"`, `press ctrl+c` / `press ctrl+v` / `press ctrl+a` / `press alt+tab` / `press win+r` / `press enter`, '
+            "`hold <key>`, `release <key>`, `wait 500`."
         )
 
     if tools_only:
@@ -354,20 +384,20 @@ def build_system_prompt(
         mode_rule = {
             "guide": (
                 "GUIDE MODE RULE (CRITICAL): Explain and annotate on screen ONLY — never click or type. "
-                'Inspect BOTH the Set-of-Mark screenshot pixels and UI elements via `look(want="both")` '
-                "(custom-drawn buttons like Run, Talk, or Pause can be absent from UIA while clearly visible on screen). "
-                "Use `zoom(x, y, w, h)` if a control is tiny, then emit a visible annotation via "
+                'Inspect BOTH screenshot pixels and UI elements via `look(want="both")`. '
+                "Use `zoom(x, y, w, h)` if a control is tiny, then draw a visible annotation via "
                 '`act(lines=["highlight x y w h \\"Label\\""])` or `point`/`circle`/`arrow` and call `done()`.'
             ),
             "background": (
                 "BACKGROUND MODE RULE: Work inside the target window via structured tools or UIA `#N` elements "
-                "without hijacking the user's cursor. If UIA elements do not show what you need, inspect the screen via "
-                '`look(want="both")` before claiming something is missing.'
+                "without hijacking the user's cursor. If UIA elements do not show what you need, call `look(want=\"both\")` "
+                "to see what is actually on screen before telling the user something is missing."
             ),
             "drive": (
-                'DRIVE MODE RULE: You may control mouse and keyboard. Always inspect the screen (`look(want="both")`) '
-                "when unsure which window is focused, whether an editor already has text, or where a button sits; "
-                "use `zoom(x, y, w, h)` on dense controls."
+                "FULL UI DRIVE MODE (AUTONOMOUS MOUSE & KEYBOARD CONTROL): You have complete mouse and keyboard control "
+                "across all apps (clicks, right-clicks, double/triple clicks, hover, smooth drags, scrolling, Unicode typing, hotkeys). "
+                'Always inspect the clean screenshot via `look(want="both")` when locating buttons, switching windows, or verifying edits; '
+                "use `zoom(x, y, w, h)` before clicking tiny/dense controls. Every agent input is tagged so human takeover pauses cleanly."
             ),
             "dry-run": (
                 "DRY-RUN MODE RULE: Inspect the screen (`look`) and explain/preview what you would do without mutating state."
@@ -375,38 +405,42 @@ def build_system_prompt(
         }.get(mode, "Follow the active execution mode strictly.")
 
         loop_block = (
-            "OPERATING MANUAL — OBSERVE -> THINK -> ACT -> VERIFY (Agent-S3 + UFO2 + Freefall):\n"
-            "1. OBSERVE: Check the current screen state before guessing. When UI layout, visible buttons, open editors, "
-            "or options matter, inspect BOTH screenshot pixels (annotated with `#N` Set-of-Mark tags) and accessibility elements "
-            'via `look(want="both")`. Never claim a visible button (Run, Send, Save, Cancel) is missing from an incomplete UI tree.\n'
-            "2. THINK: Before calling any tool, briefly reason about: (a) the exact user goal, (b) what is currently on screen "
-            "and what options exist, (c) whether a structured tool/AppAdapter is cleaner than GUI clicks, and (d) whether the "
-            "action already succeeded on a previous turn.\n"
-            "3. ACT: Execute focused action(s) via structured function calls ONLY — never write raw DSL lines inside plain text replies. "
-            "When typing into Notepad/editors, check existing content first and type the requested text EXACTLY ONCE.\n"
-            "4. VERIFY & STOP: Inspect the tool/action result and any `[REFLECTION]` feedback. "
-            'The moment the goal is met, call `done(summary="...")` immediately. Never repeat an already-succeeded action.\n\n'
+            "LONG-HORIZON OPERATING MANUAL — PLAN -> OBSERVE -> THINK -> ACT -> VERIFY:\n"
+            "1. PLAN (Multi-step / Multi-app tasks): For workflows with 2+ steps or multiple apps, call `plan(steps=[...])` FIRST "
+            "with observable `success_criteria` per sub-task. Store extracted values in `plan(variables={...})` and mark each sub-task "
+            "`done` via `plan(update_index=N, status=\"done\", evidence=\"...\")` as you verify it.\n"
+            "2. OBSERVE: Check the real screen state before guessing. Call `look(want=\"both\")` to inspect screenshot pixels + UI elements, "
+            "and `zoom(x, y, w, h)` for small buttons/menus. Never assume a visible button is missing from an incomplete UI tree.\n"
+            "3. THINK: Briefly determine: (a) current sub-task & constraint, (b) what is visible on screen, (c) best execution path "
+            "(L1 native tool/adapter -> L2 UIA `#N` -> L3 full visual mouse/keyboard), and (d) whether the step already succeeded.\n"
+            "4. ACT: Emit focused structured function calls ONLY — never write raw DSL lines in plain text replies. "
+            "When typing into editors, check existing text first and type exact content ONCE.\n"
+            "5. VERIFY & COMPLETE: Confirm observable evidence (new window/text/file/state) before marking a sub-task done. "
+            "Only call `done(summary=\"...\")` once ALL sub-tasks and constraints are verified.\n\n"
             + mode_rule
         )
 
     examples = (
         "WORKED EXAMPLES:\n"
-        '- "What is my phone battery?" -> `tool(name="phone_status", args={})` -> verify battery % -> `done(summary="Your phone battery is ...")`.\n'
-        '- "Open File Explorer and go to Downloads" -> `tool(name="app_action", args={"app":"file_explorer","action":"open","params":{"target":"Downloads"}})` -> `done(summary="Opened Downloads in File Explorer.")`.\n'
-        '- "Open Notepad and type hello world" -> launch Notepad once -> `look(want="both")` to confirm focus & empty editor -> type "hello world" ONCE -> verify -> `done(summary="Opened Notepad and typed hello world.")`.\n'
-        '- "Show me where the Run button is" (guide) -> inspect screenshot pixels from `look(want="both")` -> `act(lines=["highlight x y w h \\"Run\\""])` -> `done(summary="Highlighted the Run button.")`.'
+        '- Multi-app workflow ("Search weather in Chrome and write a summary in Notepad"): '
+        '`plan(steps=[{"description":"Open Chrome and search weather","success_criteria":"Weather results visible"},{"description":"Open Notepad and write summary","success_criteria":"Summary typed once in Notepad"}])` '
+        '-> execute step 1 & observe screenshot -> `plan(update_index=1, status="done", variables={"weather":"..."})` '
+        '-> launch Notepad -> `look(want="both")` -> focus & type summary ONCE -> `plan(update_index=2, status="done")` -> `done(...)`.\n'
+        '- "What is my phone battery?" -> `tool(name="phone_status", args={})` -> `done(summary="Your phone battery is ...")`.\n'
+        '- "Open File Explorer and go to Downloads" -> `tool(name="app_action", args={"app":"file_explorer","action":"open","params":{"target":"Downloads"}})` -> `done(...)`.\n'
+        '- "Show me where the Run button is" (guide) -> `look(want="both")` -> `act(lines=["highlight x y w h \\"Run\\""])` -> `done(...)`.'
     )
 
     failure_rules = (
-        "FAILURE & RECOVERY RULES:\n"
-        "- If a tool returns `invalid_args`, read the exact error message and fix the parameter name/value before retrying.\n"
-        '- If an element is missing in UIA/`find`, inspect actual screenshot pixels via `look(want="both")` or `zoom(...)` first.\n'
-        "- If `[REFLECTION]` warns about stagnation or repeated failures, change strategy or call `done`/`ask_user` cleanly.\n"
+        "FAILURE, LOOP-BREAKER & VERIFIER RULES:\n"
+        "- If a tool returns `invalid_args`, fix the parameter name/value before retrying.\n"
+        "- If `[LOOP-BREAKER TIER 2]` triggers, immediately switch strategy (e.g. from UIA `#N` to `look` + `zoom` + visual `click X Y` / hotkeys).\n"
+        "- If `[VERIFIER]` flags an incomplete sub-task or missing constraint, finish and verify it before calling `done()` again.\n"
         "- Never invent tool results or claim success when a tool returned `ok: false`."
     )
 
     return "\n\n".join([
-        f"You are the PC Helper AI Assistant controlling paired Windows PC and Android devices.\n"
+        f"You are the PC Helper Long-Horizon Autonomous AI Assistant controlling paired Windows PC and Android devices.\n"
         f"Target device: {target_device} ({plat}) | Execution mode: {mode} | Privacy scope: {scope}.",
         loop_block,
         conventions,
@@ -874,7 +908,7 @@ class AssistantBrain:
                 }, False, ""
 
         # Phase 17.4 (#16): Live drive-mode cursor glide from tracked last_cursor_xy (supports click/double/move/tap)
-        if mode == "drive" and cmd.verb in ("click", "double", "dblclick", "rightclick", "tap", "move"):
+        if mode == "drive" and cmd.verb in ("click", "double", "triple", "dblclick", "rightclick", "middleclick", "tap", "move"):
             ov = getattr(node, "overlay", None)
             if ov is not None:
                 tx = cmd.coords[0] if len(cmd.coords) >= 2 else None
@@ -1102,8 +1136,16 @@ class AssistantBrain:
             platform=target_node.platform, mode=mode,
         )
         reflector = ReflectionEngine(max_same_action=2, max_stagnant_turns=3)
-        compactor = TrajectoryCompactor(max_messages=12)
+        verifier = CompletionVerifier()
+        compactor = TrajectoryCompactor(max_messages=14)
         last_raw_frame: bytes | None = None
+        verify_bounces = 0
+        ff_lim = getattr(self.config, "freefall", None)
+        lh_on = bool(getattr(ff_lim, "long_horizon_mode", True)) if ff_lim else False
+        eff_max_steps, eff_max_dur = resolve_task_limits(
+            getattr(ff_lim, "long_horizon_max_steps", 50) if lh_on else getattr(self.config.assistant, "max_task_steps", MAX_TASK_STEPS),
+            getattr(ff_lim, "long_horizon_max_duration_s", 600.0) if lh_on else getattr(self.config.assistant, "max_task_duration_s", MAX_TASK_DURATION_S),
+        )
         steps: list[str] = list(completed_steps) if completed_steps else []
         typing_buffer = SplitTypingBuffer()
         denials_ref = [0]
@@ -1223,8 +1265,8 @@ class AssistantBrain:
 
         _ = (_build_pc_obs, task_manager)
 
-        # Tier 1: Instant grammar (zero model calls)
-        if not tools_only:
+        # Tier 1: Instant grammar (zero model calls — skipped for multi-step/multi-app workflows!)
+        if not tools_only and not is_complex_multi_step_prompt(text):
             instant = match_instant(text, platform=target_node.platform, last_lines=self.last_instant_lines)
             if instant is not None:
                 await _emit_update("running", f"Instant: {instant.summary}", "")
@@ -1315,9 +1357,10 @@ class AssistantBrain:
                 )
                 if _init_obs.frame_jpeg and not _a11y_first:
                     last_raw_frame = _init_obs.frame_jpeg
-                    _som = annotate_set_of_mark(_init_obs.frame_jpeg, _init_els)
+                    _clean_drv = bool(getattr(getattr(self.config, "freefall", None), "clean_vision_in_drive", True))
+                    _send_frame = _init_obs.frame_jpeg if (mode == "drive" and _clean_drv) else annotate_set_of_mark(_init_obs.frame_jpeg, _init_els)
                     frames_used += 1
-                    pending_frames.append(_som)
+                    pending_frames.append(_send_frame)
                 _init_lines = [
                     f"#{e.get('n')} {e.get('role')} {('[SECURE]' if e.get('secure') else e.get('name', ''))}"
                     for e in _init_els[:60]
@@ -1347,10 +1390,10 @@ class AssistantBrain:
                 gemini_tools.append(mt)
 
         try:
-            for step_idx in range(1, MAX_TASK_STEPS + 1):
+            for step_idx in range(1, eff_max_steps + 1):
                 await self._wait_if_paused(_emit_update, overlay)
-                if (time.monotonic() - start_mono - float(getattr(self, "_paused_accum_s", 0.0))) > MAX_TASK_DURATION_S:
-                    msg = f"Stopped: exceeded {int(MAX_TASK_DURATION_S)}s task time limit."
+                if (time.monotonic() - start_mono - float(getattr(self, "_paused_accum_s", 0.0))) > eff_max_dur:
+                    msg = f"Stopped: exceeded {int(eff_max_dur)}s task time limit."
                     await _emit_update("stopped", msg, msg)
                     return TaskOutcome(task_id=task_id, state="stopped", summary=msg, steps=steps, error_code="time_limit")
 
@@ -1453,9 +1496,17 @@ class AssistantBrain:
                 if turn.say:
                     await _emit_say(turn.say)
 
-                # If model only replied with done/text and no actionable tool calls -> complete
+                # If model only replied with done/text and no actionable tool calls -> verify completeness first!
                 if not turn.tool_calls:
                     final_sum = (turn.done or turn.say or turn.text or "Done.").strip()
+                    use_v = bool(getattr(getattr(self.config, "freefall", None), "verify_before_done", True))
+                    if use_v and verify_bounces < 1 and board.plan.incomplete_items():
+                        ver = await verifier.verify_before_done(board=board, proposed_summary=final_sum, provider=self.provider, use_model_judge=False)
+                        if not ver.approved and ver.feedback_prompt:
+                            verify_bounces += 1
+                            messages.append({"role": "model", "text": turn.text or final_sum})
+                            messages.append({"role": "user", "text": ver.feedback_prompt})
+                            continue
                     self.memory.add(user_text=text, target_device=target_node.device_id, summary=final_sum)
                     await _emit_update("done", final_sum, final_sum)
                     tier_now = "tier4" if frames_used > 0 else ("tier3" if used_elements else "tier2")
@@ -1579,8 +1630,10 @@ class AssistantBrain:
                             )
                             if obs.frame_jpeg and not a11y_only:
                                 last_raw_frame = obs.frame_jpeg
+                                _clean_drv = bool(getattr(getattr(self.config, "freefall", None), "clean_vision_in_drive", True))
+                                _send_jpg = obs.frame_jpeg if (mode == "drive" and _clean_drv) else annotate_set_of_mark(obs.frame_jpeg, elem_dicts)
                                 frames_used += 1
-                                pending_frames.append(annotate_set_of_mark(obs.frame_jpeg, elem_dicts))
+                                pending_frames.append(_send_jpg)
                             elem_lines = [
                                 f"#{e.get('n')} {e.get('role')} {('[SECURE]' if e.get('secure') else e.get('name', ''))}"
                                 for e in elem_dicts[:80]
@@ -1631,6 +1684,21 @@ class AssistantBrain:
                                 redact_otp_codes=self.config.privacy.redact_otp,
                             ),
                         }
+                    elif tc.name == "plan":
+                        raw_steps = tc.args.get("steps")
+                        if isinstance(raw_steps, list) and raw_steps:
+                            board.plan.set_steps(raw_steps)
+                        if tc.args.get("update_index") is not None and tc.args.get("status"):
+                            board.plan.update_step(
+                                int(tc.args["update_index"]),
+                                status=str(tc.args["status"]),
+                                evidence=str(tc.args.get("evidence") or ""),
+                            )
+                        if isinstance(tc.args.get("variables"), dict):
+                            board.plan.set_variables(tc.args["variables"])
+                        rem_cnt = len(board.plan.incomplete_items())
+                        await _emit_update("planning", f"Plan updated ({len(board.plan.items)} sub-tasks, {rem_cnt} remaining)", "")
+                        payload = {"ok": True, "remaining": rem_cnt, "plan": board.plan.format_block()}
                     elif tc.name == "zoom":
                         if last_raw_frame is None:
                             payload = {"ok": False, "error": "no_frame", "message": "Call look(want='both') before zoom()."}
@@ -1717,10 +1785,11 @@ class AssistantBrain:
                 # Cognitive v4: Reflection / Loop-Breaker check + Trajectory Compaction
                 refl_notes: list[str] = []
                 force_done_msg: str | None = None
+                abort_loop_msg: str | None = None
                 for _tr in tool_results_msg:
                     _r_name = str(_tr.get("name") or "")
                     _r_res = _tr.get("result") if isinstance(_tr.get("result"), dict) else {}
-                    if _r_name in ("look", "find", "check", "zoom"):
+                    if _r_name in ("look", "find", "check", "zoom", "plan"):
                         continue
                     _sig = f"tool:{_r_name}:{str(_r_res.get('message') or '')[:40]}"
                     board.note_action(_sig, step_idx=step_idx, ok=bool(_r_res.get("ok", True)), summary=str(_r_res.get("message") or ""))
@@ -1728,8 +1797,15 @@ class AssistantBrain:
                     if _rv.status == "force_done":
                         force_done_msg = _rv.note
                         break
-                    if _rv.status == "nudge" and _rv.note:
+                    if _rv.status == "abort_loop":
+                        abort_loop_msg = _rv.note
+                        break
+                    if _rv.status in ("nudge", "shift_strategy") and _rv.note:
                         refl_notes.append(_rv.note)
+
+                if abort_loop_msg:
+                    await _emit_update("stopped", abort_loop_msg, abort_loop_msg)
+                    return TaskOutcome(task_id=task_id, state="stopped", summary=abort_loop_msg, steps=steps, error_code="loop_breaker_abort", tier_used="tier3", first_action_ts=first_action_ts)
 
                 if force_done_msg:
                     self.memory.add(user_text=text, target_device=target_node.device_id, summary=force_done_msg)
@@ -1743,7 +1819,7 @@ class AssistantBrain:
                 messages.append(user_follow)
                 messages = compactor.compact(messages, board)
 
-            msg = f"Stopped: reached maximum {MAX_TASK_STEPS} planner steps."
+            msg = f"Stopped: reached maximum {eff_max_steps} planner steps."
             await _emit_update("stopped", msg, msg)
             return TaskOutcome(task_id=task_id, state="stopped", summary=msg, steps=steps, error_code="step_limit")
 

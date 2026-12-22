@@ -374,27 +374,43 @@ class WindowsPCNode(BaseNode):
             await self._type_text_slowly(ctrl, cmd.text)
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Typed {len(cmd.text)} chars")
 
+        async def _call_tagged(fn: Any, *a: Any) -> None:
+            try:
+                await asyncio.to_thread(fn, *a, AGENT_INJECTED_TAG)
+            except TypeError:
+                await asyncio.to_thread(fn, *a)
+
         if cmd.verb == "press":
             keys = [_map_key_for_input(k) for k in cmd.key_chord]
             if len(keys) == 1:
-                await asyncio.to_thread(ctrl.press_key, keys[0])
+                await _call_tagged(ctrl.press_key, keys[0])
             else:
-                await asyncio.to_thread(ctrl.hotkey, keys)
+                await _call_tagged(ctrl.hotkey, keys)
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Pressed {'+'.join(keys)}")
 
         if cmd.verb == "hold":
             k = _map_key_for_input(cmd.key_chord[0])
-            await asyncio.to_thread(ctrl.key_down, k)
+            await _call_tagged(ctrl.key_down, k)
             self._held_keys.add(k)
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Held {k}")
 
         if cmd.verb == "release":
             k = _map_key_for_input(cmd.key_chord[0])
-            await asyncio.to_thread(ctrl.key_up, k)
+            await _call_tagged(ctrl.key_up, k)
             self._held_keys.discard(k)
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Released {k}")
 
-        if cmd.verb in ("click", "double", "move"):
+        if cmd.verb == "mousedown":
+            await _call_tagged(ctrl.mouse_down, cmd.button)
+            self._held_buttons.add(cmd.button)
+            return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Mouse down ({cmd.button})")
+
+        if cmd.verb == "mouseup":
+            await _call_tagged(ctrl.mouse_up, cmd.button)
+            self._held_buttons.discard(cmd.button)
+            return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Mouse up ({cmd.button})")
+
+        if cmd.verb in ("click", "double", "triple", "move"):
             if snap is not None:
                 sx = (snap.rect[0] + snap.rect[2]) // 2
                 sy = (snap.rect[1] + snap.rect[3]) // 2
@@ -407,27 +423,44 @@ class WindowsPCNode(BaseNode):
             if cmd.verb == "move":
                 return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Moved to ({sx}, {sy})")
             if cmd.verb == "double":
-                await asyncio.to_thread(ctrl.double_click)
+                try:
+                    await asyncio.to_thread(ctrl.double_click, "left", AGENT_INJECTED_TAG)
+                except TypeError:
+                    await asyncio.to_thread(ctrl.double_click)
                 return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Double clicked ({sx}, {sy})")
-            try:
-                await asyncio.to_thread(ctrl.click, cmd.button, AGENT_INJECTED_TAG)
-            except TypeError:
-                await asyncio.to_thread(ctrl.click, cmd.button)
-            return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Clicked ({sx}, {sy})")
+            if cmd.verb == "triple":
+                if hasattr(ctrl, "triple_click"):
+                    try:
+                        await asyncio.to_thread(ctrl.triple_click, "left", AGENT_INJECTED_TAG)
+                    except TypeError:
+                        await asyncio.to_thread(ctrl.triple_click)
+                else:
+                    for _ in range(3):
+                        await _call_tagged(ctrl.click, "left")
+                return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Triple clicked ({sx}, {sy})")
+            await _call_tagged(ctrl.click, cmd.button)
+            return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Clicked {cmd.button} ({sx}, {sy})")
 
         if cmd.verb == "drag":
             x1, y1 = self._frame_to_screen_xy(cmd.coords[0], cmd.coords[1], expect_frame_seq)
             x2, y2 = self._frame_to_screen_xy(cmd.coords[2], cmd.coords[3], expect_frame_seq)
             ctrl_move = getattr(ctrl, "move_abs_px", None)
+            btn = cmd.button if cmd.button in ("left", "right") else "left"
             if ctrl_move:
                 await asyncio.to_thread(ctrl_move, x1, y1, AGENT_INJECTED_TAG)
-            await asyncio.to_thread(ctrl.mouse_down, "left")
-            self._held_buttons.add("left")
+            await _call_tagged(ctrl.mouse_down, btn)
+            self._held_buttons.add(btn)
             if ctrl_move:
-                await asyncio.to_thread(ctrl_move, x2, y2, AGENT_INJECTED_TAG)
-            await asyncio.to_thread(ctrl.mouse_up, "left")
-            self._held_buttons.discard("left")
-            return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Dragged ({x1},{y1})->({x2},{y2})")
+                # Smooth multi-step interpolated drag so Windows sliders, scrollbars & selections track cleanly
+                drag_steps = 8
+                for i in range(1, drag_steps + 1):
+                    ix = int(round(x1 + (x2 - x1) * (i / drag_steps)))
+                    iy = int(round(y1 + (y2 - y1) * (i / drag_steps)))
+                    await asyncio.to_thread(ctrl_move, ix, iy, AGENT_INJECTED_TAG)
+                    await asyncio.sleep(0.015)
+            await _call_tagged(ctrl.mouse_up, btn)
+            self._held_buttons.discard(btn)
+            return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail=f"Dragged {btn} ({x1},{y1})->({x2},{y2})")
 
         if cmd.verb == "scroll":
             if snap is not None:
@@ -438,9 +471,9 @@ class WindowsPCNode(BaseNode):
                     await asyncio.to_thread(ctrl.move_abs_px, sx, sy, AGENT_INJECTED_TAG)
                 dx, dy = cmd.coords[2], cmd.coords[3]
             if dy:
-                await asyncio.to_thread(ctrl.scroll, dy)
+                await _call_tagged(ctrl.scroll, dy)
             if dx:
-                await asyncio.to_thread(ctrl.hscroll, dx)
+                await _call_tagged(ctrl.hscroll, dx)
             return ActionResult(cmd_id=cmd_id, ok=True, observed_via="input-events", detail="Scrolled")
 
         return ActionResult(cmd_id=cmd_id, ok=False, observed_via="noop", error="bad_command", detail=f"Unhandled drive verb {cmd.verb}")

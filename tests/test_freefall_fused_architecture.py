@@ -436,5 +436,123 @@ class FusedAssistantArchitectureTests(unittest.TestCase):
         asyncio.run(_run())
 
 
+
+    def test_brain_v5_long_horizon_planner_verifier_and_full_ui_mouse_keyboard(self) -> None:
+        from assistant.cognitive import (
+            CompletionVerifier,
+            ReflectionEngine,
+            SubtaskPlan,
+            TaskBlackboard,
+            is_complex_multi_step_prompt,
+        )
+        from assistant.commands import parse_command_line
+        from assistant.pc.frames import FakeFrameGrabber, ScreenObserver
+        from assistant.pc.kill_switch import AGENT_INJECTED_TAG
+        from assistant.pc.pc_node import WindowsPCNode
+        from assistant.pc.uia import FakeUIABackend
+        from assistant.providers.fake import FakeProvider
+
+        # 1. Full UI mouse & keyboard verbs parse cleanly
+        c_rc = parse_command_line("rightclick 120 240", platform="windows", mode="drive")
+        self.assertEqual((c_rc.verb, c_rc.button, c_rc.coords), ("click", "right", (120, 240)))
+        c_mc = parse_command_line("middleclick 300 400", platform="windows", mode="drive")
+        self.assertEqual((c_mc.verb, c_mc.button, c_mc.coords), ("click", "middle", (300, 400)))
+        c_cm = parse_command_line("click #2 middle", platform="windows", mode="drive")
+        self.assertEqual((c_cm.verb, c_cm.element, c_cm.button), ("click", 2, "middle"))
+        c_tr = parse_command_line("triple 150 250", platform="windows", mode="drive")
+        self.assertEqual((c_tr.verb, c_tr.coords), ("triple", (150, 250)))
+        c_md = parse_command_line("mousedown right", platform="windows", mode="drive")
+        self.assertEqual((c_md.verb, c_md.button), ("mousedown", "right"))
+        c_mu = parse_command_line("mouseup right", platform="windows", mode="drive")
+        self.assertEqual((c_mu.verb, c_mu.button), ("mouseup", "right"))
+        c_dr = parse_command_line("drag 10 20 300 400 right", platform="windows", mode="drive")
+        self.assertEqual((c_dr.verb, c_dr.button, c_dr.coords), ("drag", "right", (10, 20, 300, 400)))
+
+        # 2. Multi-step prompts bypass single-action Tier 1 regexes
+        self.assertTrue(is_complex_multi_step_prompt("open Chrome and then search weather and write it in Notepad"))
+        self.assertFalse(is_complex_multi_step_prompt("open Chrome"))
+
+        # 3. 3-Tier Loop Breaker escalation (Tier 1 -> Tier 2 -> Tier 3)
+        board = TaskBlackboard(task_id="lh1", goal="Multi-app workflow", target_device="pc", platform="windows", mode="drive")
+        refl = ReflectionEngine(max_same_action=2, max_stagnant_turns=2)
+        for attempt, want_tier in ((1, 0), (2, 1), (3, 2), (4, 3)):
+            board.note_action("tool:bad", step_idx=attempt, ok=False, summary="err")
+            v = refl.reflect(board, action_sig="tool:bad", action_ok=False, last_message="err")
+            self.assertEqual(v.tier, want_tier)
+
+        # 4. Async end-to-end: full tagged mouse+keyboard execution + `plan` checklist + CompletionVerifier bounce!
+        class _TaggedMockInput:
+            def __init__(self) -> None:
+                self.log: list[tuple] = []
+            def move_abs_px(self, x, y, extra_info=0): self.log.append(("move", x, y, extra_info))
+            def click(self, button="left", extra_info=0): self.log.append(("click", button, extra_info))
+            def double_click(self, button="left", extra_info=0): self.log.append(("double", button, extra_info))
+            def triple_click(self, button="left", extra_info=0): self.log.append(("triple", button, extra_info))
+            def mouse_down(self, button="left", extra_info=0): self.log.append(("mdown", button, extra_info))
+            def mouse_up(self, button="left", extra_info=0): self.log.append(("mup", button, extra_info))
+            def scroll(self, amt, extra_info=0): self.log.append(("scroll", amt, extra_info))
+            def hscroll(self, amt, extra_info=0): self.log.append(("hscroll", amt, extra_info))
+            def press_key(self, key, extra_info=0): self.log.append(("press", key, extra_info))
+            def hotkey(self, keys, extra_info=0): self.log.append(("hotkey", tuple(keys), extra_info))
+            def key_down(self, key, extra_info=0): self.log.append(("kdown", key, extra_info))
+            def key_up(self, key, extra_info=0): self.log.append(("kup", key, extra_info))
+            def type_text(self, text, extra_info=0): self.log.append(("type", text, extra_info))
+
+        async def _run() -> None:
+            inp = _TaggedMockInput()
+            ov = FakeOverlay()
+            node = WindowsPCNode(
+                "pc-local",
+                observer=ScreenObserver(FakeFrameGrabber()),
+                uia=FakeUIABackend(),
+                overlay=ov,
+                input_ctrl=inp,
+                uac_checker=lambda: (False, ""),
+                type_char_delay_s=0.0,
+            )
+            # Execute full mouse + keyboard suite and verify every single call carries AGENT_INJECTED_TAG!
+            for line in (
+                "rightclick 200 300",
+                "triple 200 300",
+                "drag 100 100 260 260 left",
+                "press ctrl+shift+p",
+                "scroll 200 300 0 -120",
+            ):
+                ar = await node.act(cmd_id="v5", line=line, mode="drive")
+                self.assertTrue(ar.ok, f"Failed {line}: {ar}")
+            # Confirm smooth drag interpolated multiple move steps + AGENT_INJECTED_TAG on all calls!
+            move_events = [e for e in inp.log if e[0] == "move"]
+            self.assertGreaterEqual(len(move_events), 10)
+            self.assertTrue(all(e[-1] == AGENT_INJECTED_TAG for e in inp.log), f"Untagged input found: {inp.log}")
+
+            # Verify CompletionVerifier blocks premature `done` when sub-task #2 is still pending!
+            cfg = AssistantConfig()
+            cfg.assistant.default_mode = "drive"
+            cfg.freefall.log_runs = False
+            cfg.freefall.verify_before_done = True
+            prov = FakeProvider()
+            hub = AssistantHub(config=cfg, provider=prov, overlay=ov)
+            hub.set_master_switch(True, None, persist=False)
+            hub.register_node(node, aliases=("pc",))
+            sess, _ = await hub.create_session(client="pc_ui", device_id="local", platform="windows", capabilities=(), mode="drive", scope="full", is_remote=False)
+
+            prov.queue_tool_call("plan", {
+                "steps": [
+                    {"description": "Step 1: focus window", "success_criteria": "focused", "status": "done"},
+                    {"description": "Step 2: write final note", "success_criteria": "note written", "status": "pending"},
+                ],
+                "variables": {"topic": "OSWorld"},
+            }, call_id="p1")
+            prov.queue_done("Premature done before step 2.")  # Should be bounced by CompletionVerifier!
+            prov.queue_tool_call("plan", {"update_index": 2, "status": "done", "evidence": "Note written"}, call_id="p2")
+            prov.queue_done("All 2 sub-tasks verified and completed.")
+
+            res = await hub.start_task_and_wait(sess, text="First open Chrome and then summarize into Notepad", target="pc", mode="drive")
+            self.assertEqual(res["data"]["state"], "done")
+            self.assertIn("All 2 sub-tasks verified", res["data"]["summary"])
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

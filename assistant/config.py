@@ -222,6 +222,11 @@ class FreefallSettings:
     reject_on_human_activity: bool = True  # OpenDive pre-action human takeover staleness guard
     exclude_hud_from_capture: bool = True  # DeskDive automatic HUD exclusion
     accessibility_first: bool = False  # Fazm/Sai mode: UIA tree only unless vision fallback explicitly needed
+    long_horizon_mode: bool = True  # Brain v5: sub-task checklist + 50-step / 600s autonomous multi-app budget
+    long_horizon_max_steps: int = 50
+    long_horizon_max_duration_s: float = 600.0
+    verify_before_done: bool = True  # Brain v5: checklist & verifier judge before accepting done()
+    clean_vision_in_drive: bool = True  # Brain v5: clean screenshot + zoom() in Drive mode (no SoM box clutter)
     assistive_pointer_tolerance: bool = False
     runs_dir: str = "runs"
     log_runs: bool = True
@@ -475,6 +480,11 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         reject_on_human_activity=_as_bool(f_raw.get("reject_on_human_activity", True), True),
         exclude_hud_from_capture=_as_bool(f_raw.get("exclude_hud_from_capture", True), True),
         accessibility_first=_as_bool(f_raw.get("accessibility_first", False), False),
+        long_horizon_mode=_as_bool(f_raw.get("long_horizon_mode", True), True),
+        long_horizon_max_steps=_clamp_int(f_raw.get("long_horizon_max_steps", 50), 50, 10, 100),
+        long_horizon_max_duration_s=_clamp_float(f_raw.get("long_horizon_max_duration_s", 600.0), 600.0, 60.0, 1200.0),
+        verify_before_done=_as_bool(f_raw.get("verify_before_done", True), True),
+        clean_vision_in_drive=_as_bool(f_raw.get("clean_vision_in_drive", True), True),
         assistive_pointer_tolerance=_as_bool(f_raw.get("assistive_pointer_tolerance", False), False),
         runs_dir=str(f_raw.get("runs_dir", "runs")).strip() or "runs",
         log_runs=_as_bool(f_raw.get("log_runs", True), True),

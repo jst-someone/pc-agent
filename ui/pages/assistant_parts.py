@@ -1189,7 +1189,13 @@ def open_freefall_settings_dialog(parent: tk.Misc, ctrl: Any, *, on_toast: Calla
     tk.Checkbutton(dlg, text="Abort stale actions immediately on human mouse/key takeover (OpenDive)", variable=stale_var, bg=p.SURFACE, fg=p.FG, selectcolor=p.SURFACE_ALT, activebackground=p.SURFACE, font=theme_mgr.font(8)).pack(anchor="w", padx=pad_x, pady=(0, px(2, dlg)))
 
     a11y_var = tk.BooleanVar(value=bool(cur.get("accessibility_first", False)))
-    tk.Checkbutton(dlg, text="Accessibility-first privacy mode (UIA tree only, no cloud screenshots)", variable=a11y_var, bg=p.SURFACE, fg=p.FG, selectcolor=p.SURFACE_ALT, activebackground=p.SURFACE, font=theme_mgr.font(8)).pack(anchor="w", padx=pad_x, pady=(0, px(10, dlg)))
+    tk.Checkbutton(dlg, text="Accessibility-first privacy mode (UIA tree only, no cloud screenshots)", variable=a11y_var, bg=p.SURFACE, fg=p.FG, selectcolor=p.SURFACE_ALT, activebackground=p.SURFACE, font=theme_mgr.font(8)).pack(anchor="w", padx=pad_x, pady=(0, px(2, dlg)))
+
+    lh_var = tk.BooleanVar(value=bool(cur.get("long_horizon_mode", True)))
+    tk.Checkbutton(dlg, text="Long-horizon multi-app planner (50 steps, sub-task checklist & verifier)", variable=lh_var, bg=p.SURFACE, fg=p.FG, selectcolor=p.SURFACE_ALT, activebackground=p.SURFACE, font=theme_mgr.font(8)).pack(anchor="w", padx=pad_x, pady=(0, px(2, dlg)))
+
+    clean_drv_var = tk.BooleanVar(value=bool(cur.get("clean_vision_in_drive", True)))
+    tk.Checkbutton(dlg, text="Clean screenshots + zoom() in full Drive mouse/keyboard mode", variable=clean_drv_var, bg=p.SURFACE, fg=p.FG, selectcolor=p.SURFACE_ALT, activebackground=p.SURFACE, font=theme_mgr.font(8)).pack(anchor="w", padx=pad_x, pady=(0, px(10, dlg)))
 
     bar = tk.Frame(dlg, bg=p.SURFACE)
     bar.pack(fill="x", padx=pad_x, pady=(0, px(14, dlg)))
@@ -1207,6 +1213,9 @@ def open_freefall_settings_dialog(parent: tk.Misc, ctrl: Any, *, on_toast: Calla
             "streaming_lines": bool(stream_var.get()),
             "reject_on_human_activity": bool(stale_var.get()),
             "accessibility_first": bool(a11y_var.get()),
+            "long_horizon_mode": bool(lh_var.get()),
+            "verify_before_done": bool(lh_var.get()),
+            "clean_vision_in_drive": bool(clean_drv_var.get()),
         }
         if hasattr(ctrl, "save_freefall_settings"):
             res = ctrl.save_freefall_settings(updates, api_key=key_var.get().strip(), api_vendor=key_vendor_var.get().strip())

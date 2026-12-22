@@ -245,6 +245,10 @@ class AssistantHub:
             "reject_on_human_activity": bool(getattr(ff, "reject_on_human_activity", True)) if ff else True,
             "exclude_hud_from_capture": bool(getattr(ff, "exclude_hud_from_capture", True)) if ff else True,
             "accessibility_first": bool(getattr(ff, "accessibility_first", False)) if ff else False,
+            "long_horizon_mode": bool(getattr(ff, "long_horizon_mode", True)) if ff else True,
+            "long_horizon_max_steps": int(getattr(ff, "long_horizon_max_steps", 50)) if ff else 50,
+            "verify_before_done": bool(getattr(ff, "verify_before_done", True)) if ff else True,
+            "clean_vision_in_drive": bool(getattr(ff, "clean_vision_in_drive", True)) if ff else True,
             "assistive_pointer_tolerance": bool(getattr(ff, "assistive_pointer_tolerance", False)) if ff else False,
             "excluded_apps": list(getattr(ff, "excluded_apps", [])) if ff else [],
             "default_mode": str(getattr(self.config.assistant, "default_mode", "dry-run")),
@@ -257,7 +261,7 @@ class AssistantHub:
             for field_name in ("provider", "decider", "verifier", "stt_backend", "whisper_local_url", "openai_base_url", "ollama_url", "lmstudio_url", "pointer_backend", "dexter_url"):
                 if field_name in updates and updates[field_name] is not None:
                     setattr(ff, field_name, str(updates[field_name]).strip())
-            for bool_field in ("streaming_lines", "strict_snapshot_refs", "reject_on_human_activity", "exclude_hud_from_capture", "accessibility_first", "assistive_pointer_tolerance"):
+            for bool_field in ("streaming_lines", "strict_snapshot_refs", "reject_on_human_activity", "exclude_hud_from_capture", "accessibility_first", "long_horizon_mode", "verify_before_done", "clean_vision_in_drive", "assistive_pointer_tolerance"):
                 if bool_field in updates:
                     setattr(ff, bool_field, bool(updates[bool_field]))
             if "excluded_apps" in updates:
