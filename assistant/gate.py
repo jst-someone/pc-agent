@@ -513,6 +513,39 @@ class SafetyGate:
                 rule="hard_deny:terminal_disabled",
             )
 
+        if spec.name == "app_action":
+            app_id = str(args.get("app") or "").strip().lower()
+            action_id = str(args.get("action") or "").strip().lower()
+            params = args.get("params") if isinstance(args.get("params"), dict) else {}
+            if app_id == "browser" and any(k in action_id for k in ("password", "cookie", "autofill", "credential")):
+                return GateVerdict(
+                    "deny",
+                    "Blocked: browser adapter never reads saved passwords, cookies, or autofill.",
+                    risk="R3",
+                    risk_score=4,
+                    rule="hard_deny:browser_secrets",
+                )
+            if (app_id == "file_explorer" and action_id in ("delete", "permanent_delete", "rmdir")) or (
+                app_id == "vscode" and action_id in ("run_terminal", "run_task", "terminal")
+            ):
+                if app_id == "vscode" and action_id in ("run_terminal", "run_task", "terminal") and not allow_terminal_setting:
+                    return GateVerdict(
+                        "deny",
+                        "Blocked: 'Assistant may use terminal' is disabled in settings.",
+                        risk="R3",
+                        risk_score=4,
+                        rule="hard_deny:vscode_terminal_disabled",
+                    )
+                target_desc = str(params.get("path") or params.get("command") or params.get("target") or action_id)
+                return GateVerdict(
+                    "confirm",
+                    f"Consequential adapter action requires confirmation: {app_id}.{action_id}",
+                    risk="R3",
+                    risk_score=4,
+                    rule=f"adapter_r3:{app_id}.{action_id}",
+                    confirm_summary=f"Allow {app_id}.{action_id} ({target_desc[:80]}) on {target_label}?",
+                )
+
         # Check string arguments against hard-deny shell/settings/credential/banking rules
         arg_strings = [str(v) for v in args.values() if isinstance(v, str)]
         for s in arg_strings:

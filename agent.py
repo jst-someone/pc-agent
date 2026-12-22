@@ -975,6 +975,8 @@ def get_or_create_assistant_hub(provider_override=None) -> AssistantHub:
         res = synth(text, lang=lang)
         return res[1] if res else None
 
+    from assistant.pc.overlay import create_default_overlay
+
     hub = AssistantHub(
         config=cfg,
         provider=provider_override,
@@ -985,6 +987,7 @@ def get_or_create_assistant_hub(provider_override=None) -> AssistantHub:
         android_dispatcher=_dispatch_android_tool,
         voice_out_synthesizer=_synthesize_voice_out,
         config_path=DEFAULT_CONFIG_PATH,
+        overlay=create_default_overlay(ttl_s=8.0),
     )
     pc_id = pairing.pc_id or "pc-local"
     hub.register_node(_LocalPCNode(pc_id), aliases=("pc", "laptop", pc_id))
@@ -1090,15 +1093,27 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
         return bool(res.get("won"))
 
     async def _on_transcript(text: str, origin: str, lang: str) -> None:
+        from assistant.instant import is_steering_phrase
+
         sess = await _ensure_pc_ai_session(hub)
         _assistant_ui_cache["latest_say"] = f'Heard: "{text}"'
         main_app_ui.notify_event("ai:say")
-        # Voice commands should execute real safe tools ("background") rather than silent "dry-run" no-ops.
-        exec_mode = "background" if (sess.mode == "dry-run" and origin in ("wake", "voice")) else sess.mode
-        env_res = await hub._handle_task_start(
-            sess,
-            {"text": text, "origin": origin, "target": "pc", "mode": exec_mode, "lang": lang or "auto"},
-        )
+        # Voice commands execute live rather than silent "dry-run" no-ops.
+        exec_mode = "drive" if (sess.mode == "dry-run" and origin in ("wake", "voice")) else sess.mode
+        conv = sess.ensure_conversation(hub.config.assistant.follow_up_window_s)
+        active_tid = conv.active_task_id or hub.brain.memory.active_task_id or ""
+        active_rec = hub._tasks.get(active_tid) if active_tid else None
+        is_active = active_rec is not None and active_rec.state in ("planning", "running", "waiting_confirm")
+        if is_steering_phrase(text) and (is_active or conv.in_follow_up_window(time.time())):
+            env_res = await hub._handle_task_steer(
+                sess,
+                {"task_id": active_tid, "text": text, "origin": origin, "lang": lang or "auto"},
+            )
+        else:
+            env_res = await hub._handle_task_start(
+                sess,
+                {"text": text, "origin": origin, "target": "", "mode": exec_mode, "lang": lang or "auto"},
+            )
         if isinstance(env_res, dict) and env_res.get("type") == "ai.error":
             err_data = env_res.get("data") or {}
             err_code = str(err_data.get("code") or "")
@@ -2435,11 +2450,23 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                     else:
                         _pc_ai_session.mode = mode
                         _pc_ai_session.scope = scope
+                    conv = _pc_ai_session.ensure_conversation(hub.config.assistant.follow_up_window_s)
+                    active_tid = conv.active_task_id or hub.brain.memory.active_task_id or ""
+                    active_rec = hub._tasks.get(active_tid) if active_tid else None
+                    is_active = active_rec is not None and active_rec.state in ("planning", "running", "waiting_confirm")
+                    from assistant.instant import is_steering_phrase
+
+                    if is_active and is_steering_phrase(text):
+                        env_type = "ai.task.steer"
+                        env_data = {"task_id": active_tid, "text": text, "origin": "text", "lang": "auto"}
+                    else:
+                        env_type = "ai.task.start"
+                        env_data = {"text": text, "origin": "text", "target": target, "mode": mode, "lang": "auto"}
                     await hub.handle_envelope(
                         make_envelope(
-                            "ai.task.start",
+                            env_type,
                             f"pc-{uuid.uuid4().hex[:10]}",
-                            {"text": text, "origin": "text", "target": target, "mode": mode, "lang": "auto"},
+                            env_data,
                             session=_pc_ai_session.session_id,
                         ),
                         session=_pc_ai_session,
@@ -2464,6 +2491,18 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         def stop_assistant(self):
             hub = get_or_create_assistant_hub()
             asyncio.run_coroutine_threadsafe(hub.stop_all(reason="pc_ui_stop"), loop)
+
+        def set_cursor_speed(self, speed: float) -> float:
+            hub = get_or_create_assistant_hub()
+            val = max(0.25, min(3.0, float(speed)))
+            hub.config.assistant.cursor_speed = val
+            try:
+                from assistant.config import save_config
+
+                save_config(hub.config, DEFAULT_CONFIG_PATH)
+            except Exception:
+                pass
+            return val
 
         def reply_assistant_confirm(self, confirm_id: str, approve: bool):
             hub = get_or_create_assistant_hub()

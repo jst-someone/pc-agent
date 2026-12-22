@@ -116,9 +116,13 @@ class AssistantHub:
         risky_voice_delay_s: float = 1.5,
         voice_out_synthesizer: Callable[[str, str], bytes | None] | None = None,
         config_path: Path | None = None,
+        checkpoint_path: Path | None = None,
+        overlay: Any = None,
     ) -> None:
         self.config = config or load_config()
         self.config_path = config_path
+        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else (Path.home() / ".remote_pc_task_checkpoints.json")
+        self.overlay = overlay
         self.nodes = nodes or NodeRegistry(aliases=self.config.devices)
         self.tools = tools or build_default_tool_registry()
         self.pairing = pairing
@@ -168,6 +172,23 @@ class AssistantHub:
         self._voice_timings: dict[str, tuple[float, float]] = {}
         self.metrics = LatencyRecorder()
         self._state_listeners: list[Callable[[str, dict[str, Any]], Any]] = []
+        # Phase 17.1: Real TaskManager + redacted TaskCheckpointStore wired into AssistantHub
+        self.checkpoint_store = TaskCheckpointStore(self.checkpoint_path)
+        self.task_manager = TaskManager(store=self.checkpoint_store, clock=self._clock)
+
+    def list_interrupted_tasks(self) -> list[dict[str, Any]]:
+        """Returns interrupted tasks loaded from TaskCheckpointStore for restart surfacing."""
+        return [r.to_dict() for r in self.task_manager.interrupted_tasks()]
+
+    def _ensure_overlay(self) -> Any:
+        if self.overlay is not None:
+            return self.overlay
+        pc_node = self._first_node_of_platform("windows")
+        ov = getattr(pc_node, "overlay", None) if pc_node is not None else None
+        if ov is not None:
+            self.overlay = ov
+            return ov
+        return None
 
     def get_latency_report(self) -> dict[str, Any]:
         return {
@@ -357,11 +378,14 @@ class AssistantHub:
         pc_node = self._first_node_of_platform("windows")
         phone_node = self._first_node_of_platform("android")
 
-        # Strong natural-language cross-device cues (Scenarios 4, 5, 6, 9, 10, 16)
-        if phone_node is not None and (
-            any(k in low for k in ("find my phone", "ring my phone", "latest sms", "read my sms", "latest photo", "photos on my phone"))
+        # Strong natural-language cross-device cues (Scenarios 4, 5, 6, 9, 10, 16, S17)
+        explicit_phone_cue = (
+            any(k in low for k in ("find my phone", "ring my phone", "latest sms", "read my sms", "latest photo", "photos on my phone", "phone battery", "my phone", "mobile battery", "android battery"))
+            or ("phone" in low and any(k in low for k in ("battery", "charging", "charge", "status", "storage")))
             or ("send" in low and "photo" in low and "laptop" in low)
-        ):
+        )
+        if explicit_phone_cue:
+            # Never silently fall back to PC sensors when the user asked about their phone!
             return phone_node
 
         if pc_node is not None and any(
@@ -377,7 +401,8 @@ class AssistantHub:
             low_req = requested_target.lower()
             if low_req in ("pc", "laptop", "computer", "windows") and pc_node is not None:
                 return pc_node
-            if low_req in ("phone", "mobile", "android") and phone_node is not None:
+            if low_req in ("phone", "mobile", "android"):
+                # Explicit phone target must never silently reroute to PC.
                 return phone_node
 
         return self.nodes.resolve(None, default_device_id=origin_device_id) or pc_node or phone_node
@@ -1340,9 +1365,24 @@ class AssistantHub:
             origin=origin,
         )
         self._tasks[tid] = rec
+        # Phase 17.1: register explicit lifecycle record & persist initial checkpoint
+        self.task_manager.create_task(task_id=tid, origin_device=sess.device_id, goal_text=text)
+        self.task_manager.transition(tid, TaskState.PLAN, reason="task_started")
         conv = sess.ensure_conversation(self.config.assistant.follow_up_window_s)
         conv.set_active_task(tid, origin=origin)
         self.brain.memory.set_active_task(tid)
+        # Phase 17.4: show small non-blocking Stop pill while PC task runs (master switch is guaranteed ON here)
+        active_overlay = self._ensure_overlay()
+        if active_overlay is not None and target_node.platform == "windows":
+            try:
+                loop_ref = asyncio.get_running_loop()
+                active_overlay.show_stop_pill(
+                    on_stop=lambda: loop_ref.call_soon_threadsafe(
+                        lambda: asyncio.create_task(self.stop_all(reason="stop_pill"))
+                    )
+                )
+            except Exception:
+                pass
         self.audit.log(
             "task_start",
             task_id=tid,
@@ -1452,7 +1492,58 @@ class AssistantHub:
                     on_update=_on_update,
                     on_say=_on_say,
                     request_confirm=lambda s, r, nid: self._request_confirmation(sess, tid, s, r, nid),
+                    master_enabled=self.is_master_enabled(),
+                    task_manager=self.task_manager,
+                    overlay=active_overlay,
                 )
+                # Finalize lifecycle record truthfully (never turn completed tasks into Stopped!)
+                try:
+                    trec = self.task_manager.get(tid)
+                    if trec is not None and trec.state not in (TaskState.COMPLETE, TaskState.FAILED, TaskState.CANCELLED):
+                        if outcome.state == "done":
+                            if trec.state == TaskState.PLAN:
+                                self.task_manager.transition(tid, TaskState.COMPLETE, reason="completed")
+                            elif trec.state == TaskState.OBSERVE:
+                                self.task_manager.transition(tid, TaskState.VERIFY, reason="verified")
+                                self.task_manager.transition(tid, TaskState.COMPLETE, reason="completed")
+                            elif trec.state == TaskState.ACT:
+                                self.task_manager.transition(tid, TaskState.VERIFY, reason="verified")
+                                self.task_manager.transition(tid, TaskState.COMPLETE, reason="completed")
+                            elif trec.state == TaskState.VERIFY:
+                                self.task_manager.transition(tid, TaskState.COMPLETE, reason="completed")
+                            else:
+                                self.task_manager.transition(tid, TaskState.REPLAN, reason="finalize")
+                                self.task_manager.transition(tid, TaskState.PLAN, reason="finalize")
+                                self.task_manager.transition(tid, TaskState.COMPLETE, reason="completed")
+                        elif outcome.state == "stopped":
+                            self.task_manager.transition(tid, TaskState.CANCELLED, reason=outcome.error_code or "stopped")
+                        else:
+                            self.task_manager.transition(tid, TaskState.FAILED, reason=outcome.error_code or "error")
+                    cp_rec = self.task_manager.get(tid)
+                    cp_env = make_envelope(
+                        "ai.task.checkpoint",
+                        f"cp-{uuid.uuid4().hex[:10]}",
+                        {
+                            "task_id": tid,
+                            "checkpoint_seq": len(cp_rec.transitions) if cp_rec is not None else 1,
+                            "state": cp_rec.state.value if cp_rec is not None else outcome.state,
+                            "completed_steps": [str(s)[:200] for s in outcome.steps[:20]],
+                            "current_step_index": max(0, len(outcome.steps) - 1),
+                            "summary": str(outcome.summary or "Checkpoint saved")[:300],
+                        },
+                        session=sess.session_id,
+                        ts=float(self._clock()),
+                    )
+                    await self._safe_send(sess, cp_env)
+                except Exception:
+                    pass
+                if active_overlay is not None:
+                    try:
+                        active_overlay.hide_stop_pill()
+                        if outcome.state != "done" or req_mode != "guide":
+                            active_overlay.clear()
+                    except Exception:
+                        pass
                 done_ts = float(self._clock())
                 speak_pref = self.config.assistant.speak_replies
                 should_speak_done = (speak_pref == "always") or (speak_pref == "voice_only" and origin in ("voice", "wake", "follow_up"))
@@ -1577,6 +1668,18 @@ class AssistantHub:
                 released_by_node[node.device_id] = list(rel)
             except Exception:
                 pass
+        if self.overlay is not None:
+            try:
+                self.overlay.clear()
+                self.overlay.hide_stop_pill()
+            except Exception:
+                pass
+        for tid_k, trec in list(self.task_manager.records.items()):
+            if trec.state not in (TaskState.COMPLETE, TaskState.FAILED, TaskState.CANCELLED):
+                try:
+                    self.task_manager.transition(tid_k, TaskState.CANCELLED, reason=reason)
+                except Exception:
+                    pass
         self.audit.log("ai_stop", decision="allow", summary=f"Stopped tasks ({scope}): {reason}")
         self._notify_ui_listeners("stopped", {"reason": reason, "released": released_by_node})
         return released_by_node

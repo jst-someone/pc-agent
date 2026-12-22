@@ -55,7 +55,7 @@ END_SESSION_PHRASES = frozenset({
 
 _STEERING_PREFIX_RE = re.compile(
     r"^(?:"
-    r"actually|instead|no\s+wait|wait\s+no|wait|sorry|"
+    r"actually|instead|no\s+wait|wait\s+no|no(?=\s*,)|wait|sorry|"
     r"change\s+(?:it|that)\s+to|make\s+it|i\s+meant|"
     r"nahi|nahin|ruko|ruk|isse\s+nahi|iske\s+badle|balki|asal\s+mein|galat|"
     r"नहीं|रुको|बल्कि|इसके\s+बदले|असल\s+में"

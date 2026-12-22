@@ -652,6 +652,8 @@ class ToolContext:
     android_dispatcher: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
     allow_terminal_setting: bool = False
     dry_run: bool = False
+    master_enabled: bool = True
+    adapter_registry: Any = None
 
 
 ToolExecutor = Callable[[ToolContext, dict[str, Any]], Awaitable[ToolResult]]
@@ -669,6 +671,8 @@ class ToolSpec:
     wraps: str = ""
     hidden_by_default: bool = False
     risk_decided_by_gate: bool = False
+    expected_outcome: Any = None
+    idempotent: bool = True
 
     def to_gemini_declaration(self) -> dict[str, Any]:
         return {
@@ -1754,7 +1758,150 @@ def build_default_tool_registry() -> ToolRegistry:
             wraps="assistant.nodes.BaseNode.act",
             risk_decided_by_gate=True,
         ),
+        ToolSpec(
+            name="app_list",
+            description="List registered PC application adapters, capabilities, and discovered installed apps.",
+            parameters=_schema_obj({"include_installed": {"type": "boolean"}}),
+            permission="system_info",
+            risk="R0",
+            nodes=("pc",),
+            executor=_tool_app_list,
+            wraps="assistant.pc.adapters.build_default_adapter_registry",
+        ),
+        ToolSpec(
+            name="app_action",
+            description=(
+                "Run a structured app adapter action (notepad, file_explorer, windows_settings, vscode, browser). "
+                "Tries L1 native/CLI/URI -> L2 UIA -> L3 vision fallback and logs the serving layer."
+            ),
+            parameters=_schema_obj(
+                {
+                    "app": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "action": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "params": {"type": "object"},
+                },
+                required=["app", "action"],
+            ),
+            permission="input",
+            risk="R1",
+            nodes=("pc",),
+            executor=_tool_app_action,
+            wraps="assistant.pc.adapters.AppAdapterRegistry",
+            risk_decided_by_gate=True,
+            idempotent=False,
+        ),
     ]
     for s in specs:
         reg.register(s)
     return reg
+
+
+_DEFAULT_ADAPTER_REGISTRY: Any = None
+
+
+def _get_adapter_registry(ctx: ToolContext) -> Any:
+    global _DEFAULT_ADAPTER_REGISTRY
+    if ctx.adapter_registry is not None:
+        return ctx.adapter_registry
+    if _DEFAULT_ADAPTER_REGISTRY is None:
+        from assistant.pc.adapters import build_default_adapter_registry
+
+        _DEFAULT_ADAPTER_REGISTRY = build_default_adapter_registry()
+    return _DEFAULT_ADAPTER_REGISTRY
+
+
+async def _tool_app_list(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    if not ctx.master_enabled:
+        return ToolResult(ok=False, error="assistant_disabled", message="Assistant master switch is OFF.", untrusted=False)
+    areg = _get_adapter_registry(ctx)
+    adapters = [
+        {
+            "id": a.adapter_id,
+            "name": a.display_name,
+            "actions": [
+                {"name": c.name, "risk": c.risk, "layers": list(c.layers), "description": c.description}
+                for c in a.capabilities()
+            ],
+        }
+        for a in areg.list_adapters()
+    ]
+    installed: list[dict[str, str]] = []
+    if bool(args.get("include_installed", False)):
+        try:
+            installed = [
+                {"name": d.name, "path": d.path, "source": d.source}
+                for d in areg.discover_installed()[:40]
+            ]
+        except Exception:
+            installed = []
+    return ToolResult(
+        ok=True,
+        data={"adapters": adapters, "installed": installed},
+        message=f"{len(adapters)} app adapters ready",
+    )
+
+
+async def _tool_app_action(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    if not ctx.master_enabled:
+        return ToolResult(ok=False, error="assistant_disabled", message="Assistant master switch is OFF.", untrusted=False)
+    app_id = str(args.get("app") or "").strip().lower()
+    action = str(args.get("action") or "").strip().lower()
+    params = dict(args.get("params") or {})
+    areg = _get_adapter_registry(ctx)
+    adapter = areg.get(app_id)
+    if adapter is None:
+        return ToolResult(ok=False, error="unknown_adapter", message=f"No adapter registered for {app_id!r}", untrusted=False)
+
+    if ctx.dry_run:
+        return ToolResult(
+            ok=True,
+            data={"dry_run": True, "app": app_id, "action": action, "params": params},
+            message=f"Dry-run: would run {app_id}.{action} (no action performed).",
+            untrusted=False,
+        )
+
+    # Idempotent typing guard for Notepad when reading/writing live buffers
+    if app_id == "notepad" and action == "write_text" and not params.get("path") and ctx.node is not None:
+        read_fn = getattr(ctx.node, "read_focused_text", None)
+        if callable(read_fn):
+            from assistant.pc.typing_guard import plan_idempotent_type
+
+            existing = str(read_fn() or "")
+            desired = str(params.get("text") or "")
+            intent = str(params.get("intent") or "append")
+            plan = plan_idempotent_type(
+                existing_text=existing,
+                desired_text=desired,
+                intent=intent if intent in ("new_tab", "append", "replace") else "append",
+                is_retry=bool(params.get("is_retry", False)),
+            )
+            if not plan.should_type:
+                return ToolResult(
+                    ok=True,
+                    data={"layer": "L2", "verified": True, "skipped_duplicate": True, "reason": plan.reason},
+                    message=f"Text already present in Notepad ({plan.reason}); skipped duplicate typing.",
+                )
+
+    res = await asyncio.to_thread(
+        adapter.execute,
+        action,
+        params,
+        master_enabled=ctx.master_enabled,
+        allow_l1=bool(params.pop("_allow_l1", True)),
+        allow_l2=bool(params.pop("_allow_l2", True)),
+        allow_l3=bool(params.pop("_allow_l3", True)),
+    )
+    return ToolResult(
+        ok=bool(res.ok),
+        data={
+            "adapter": res.adapter_id,
+            "action": res.action,
+            "layer": res.layer,
+            "verified": res.verified,
+            "verify_detail": res.verify_detail,
+            "attempts": res.attempts,
+            "raw": res.data,
+        },
+        message=f"[{res.layer}] {res.adapter_id}.{res.action}: {res.detail} (verified={res.verified})",
+        error="" if res.ok else (res.detail or "adapter_failed"),
+    )

@@ -58,6 +58,8 @@ REGRESSION_MODULES = [
     "tests.test_phase16_platform",
     # Live QA 2026-12-22 P0/P1 regressions
     "tests.test_qa_live_fixes",
+    # Phase 17 Part A E2E scenarios through real Hub + Brain + ToolRegistry + Gate + Overlay
+    "tests.e2e.test_part_a_scenarios",
 ]
 
 

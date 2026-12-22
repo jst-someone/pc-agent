@@ -93,7 +93,7 @@ class AssistantStatusCard(ModernCard):
         sw_top.pack(fill="x")
         tk.Label(
             sw_top,
-            text="AI Control Switch",
+            text="Onyx Assistant",
             bg=p.CARD,
             fg=p.FG,
             font=theme_mgr.font(11, bold=True),
@@ -417,6 +417,7 @@ class ActivityAndTranscriptCard(ModernCard):
         self.output_tab = "timeline"
 
         out_hdr = tk.Frame(self, bg=p.CARD)
+        self._out_hdr = out_hdr
         out_hdr.pack(fill="x", pady=(0, px(10, self)))
 
         self.tab_timeline_btn = FluentButton(
@@ -653,6 +654,46 @@ def install_declutter_controls(page: Any) -> None:
         tooltip="Push-to-talk (Ctrl+Space)",
     )
     page.inline_mic_btn.pack(side="right", padx=(0, px(6, p)), before=page.run_btn)
+    # Compact cursor-speed slider inside overflow More drawer
+    pal = theme_mgr.palette
+    spd_row = tk.Frame(page.more_drawer, bg=pal.SURFACE, padx=px(12, p), pady=px(6, p))
+    tk.Label(spd_row, text="Cursor speed", bg=pal.SURFACE, fg=pal.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left")
+    cur_spd = 1.0
+    try:
+        if hasattr(page.ctrl, "get_assistant_snapshot"):
+            cur_spd = float((page.ctrl.get_assistant_snapshot() or {}).get("cursor_speed", 1.0) or 1.0)
+    except Exception:
+        cur_spd = 1.0
+    page.cursor_speed_var = tk.DoubleVar(value=max(0.25, min(3.0, cur_spd)))
+    spd_val_lbl = tk.Label(spd_row, text=f"{page.cursor_speed_var.get():.2f}×", bg=pal.SURFACE, fg=pal.FG, font=theme_mgr.font(8, bold=True), width=5)
+
+    def _on_speed_change(raw: str) -> None:
+        try:
+            val = max(0.25, min(3.0, float(raw)))
+        except Exception:
+            return
+        spd_val_lbl.configure(text=f"{val:.2f}×")
+        if hasattr(page.ctrl, "set_cursor_speed"):
+            page.ctrl.set_cursor_speed(val)
+
+    tk.Scale(
+        spd_row,
+        from_=0.25,
+        to=3.0,
+        resolution=0.25,
+        orient="horizontal",
+        showvalue=False,
+        variable=page.cursor_speed_var,
+        command=_on_speed_change,
+        bg=pal.SURFACE,
+        fg=pal.FG,
+        highlightthickness=0,
+        troughcolor=pal.SURFACE_ALT,
+        length=px(140, p),
+    ).pack(side="left", padx=(px(8, p), px(6, p)))
+    spd_val_lbl.pack(side="left")
+    spd_row.pack(fill="x", padx=px(4, p), pady=(0, px(6, p)))
+    page._cursor_speed_row = spd_row
     apply_assistant_declutter(page, expanded=False)
 
 
@@ -679,6 +720,14 @@ def apply_assistant_declutter(page: Any, *, expanded: bool) -> None:
                     cw.pack(fill="x", pady=(px(6, page.parent), 0))
             else:
                 cw.pack_forget()
+    out_card = getattr(page, "_out_card", None)
+    if out_card is not None:
+        out_hdr = getattr(out_card, "_out_hdr", None)
+        if out_hdr is not None:
+            if expanded:
+                out_hdr.pack(fill="x", pady=(0, px(10, page.parent)), before=out_card.tl_panel)
+            else:
+                out_hdr.pack_forget()
     if expanded:
         page.more_drawer.pack(fill="x", before=page._out_card)
         page.more_btn.set_text("⚙ More ▾")

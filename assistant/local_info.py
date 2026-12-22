@@ -11,12 +11,20 @@ _INFO_RE = re.compile(
 _EXCLUDE_ACTION_RE = re.compile(
     r"(?i)\b(?:open|close|launch|kill|delete|type|click|search|navigate|set|change|volume|brightness)\b"
 )
+_REMOTE_DEVICE_RE = re.compile(r"(?i)\b(?:phone|mobile|android|redmi|samsung|iphone)\b")
+
+
+def is_phone_device_query(text: str) -> bool:
+    """True when the user is explicitly asking about their phone/mobile device."""
+    return _REMOTE_DEVICE_RE.search(text or "") is not None
 
 
 def is_local_info_query(text: str) -> bool:
-    """True for pure status questions about CPU, RAM, or battery (zero LLM needed)."""
+    """True for pure status questions about the PC's CPU, RAM, or battery (zero LLM needed)."""
     t = (text or "").strip()
     if not t or len(t) > 90:
+        return False
+    if _REMOTE_DEVICE_RE.search(t):
         return False
     if _EXCLUDE_ACTION_RE.search(t):
         return False

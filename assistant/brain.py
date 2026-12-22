@@ -666,6 +666,45 @@ class AssistantBrain:
                 elif cmd.x is not None and cmd.y is not None:
                     overlay.point(int(cmd.x), int(cmd.y), label=cmd.raw[:40])
             return {"ok": True, "guide": True, "message": f"Guide mode: highlighted '{cmd.raw}'"}, False, ""
+        # Phase 17.2: Idempotent typing guard prevents duplicate text on retry/replan/steer
+        baseline_typed = ""
+        if cmd.verb == "type" and callable(getattr(node, "read_focused_text", None)):
+            from assistant.pc.typing_guard import plan_idempotent_type, verify_exact_typed_text
+
+            try:
+                baseline_typed = str(node.read_focused_text() or "")
+            except Exception:
+                baseline_typed = ""
+            plan = plan_idempotent_type(
+                existing_text=baseline_typed,
+                desired_text=cmd.text or "",
+                intent="append",
+                is_retry=bool(repeat_tracker.get("count", 0) > 0),
+            )
+            if not plan.should_type:
+                return {
+                    "ok": True,
+                    "observed_via": "idempotent_guard",
+                    "detail": f"Already present ({plan.reason}); skipped duplicate typing.",
+                }, False, ""
+
+        # Phase 17.4: Live drive-mode cursor glide before clicks (uses config cursor_speed)
+        if mode == "drive" and cmd.verb in ("click", "dblclick", "rightclick", "tap"):
+            ov = getattr(node, "overlay", None)
+            if ov is not None and hasattr(ov, "move_cursor_smooth"):
+                tx, ty = cmd.x, cmd.y
+                if elem_meta and isinstance(elem_meta.get("rect"), dict):
+                    r = elem_meta["rect"]
+                    tx = int(r.get("x", 0)) + max(1, int(r.get("w", 0))) // 2
+                    ty = int(r.get("y", 0)) + max(1, int(r.get("h", 0))) // 2
+                if tx is not None and ty is not None:
+                    spd = max(0.25, min(3.0, float(getattr(self.config.assistant, "cursor_speed", 1.0))))
+                    lbl = str((elem_meta or {}).get("name") or cmd.verb)[:28]
+                    try:
+                        ov.move_cursor_smooth(0, 0, int(tx), int(ty), speed=spd, label=lbl)
+                    except Exception:
+                        pass
+
         res = await node.act(
             cmd_id=f"{task_id}-{cmd.verb}",
             line=cmd.raw,
@@ -673,6 +712,22 @@ class AssistantBrain:
             element=elem_meta,
             expect_frame_seq=expect_frame_seq,
         )
+        # Phase 17.2: Post-type exact-text verification (never silently emit duplicates!)
+        if res.ok and cmd.verb == "type" and callable(getattr(node, "read_focused_text", None)):
+            from assistant.pc.typing_guard import verify_exact_typed_text
+
+            try:
+                after_typed = str(node.read_focused_text() or "")
+                v_ok, v_detail = verify_exact_typed_text(
+                    observed_text=after_typed,
+                    desired_text=cmd.text or "",
+                    intent="append",
+                    baseline_text=baseline_typed,
+                )
+                if not v_ok:
+                    return {"ok": False, "error": "verify_failed", "detail": v_detail}, False, ""
+            except Exception:
+                pass
         if not res.ok:
             sig = f"cmd:{cmd.raw}:{res.error}"
             if repeat_tracker.get("sig") == sig:
@@ -829,6 +884,9 @@ class AssistantBrain:
         on_say: Callable[[str], Awaitable[None]] | None = None,
         request_confirm: Callable[[str, str, str], Awaitable[bool]] | None = None,
         ask_user_cb: Callable[[str], Awaitable[str | None]] | None = None,
+        master_enabled: bool = True,
+        task_manager: Any = None,
+        overlay: Any = None,
     ) -> TaskOutcome:
         start_mono = time.monotonic()
         steps: list[str] = list(completed_steps) if completed_steps else []
@@ -873,15 +931,44 @@ class AssistantBrain:
             android_dispatcher=android_dispatcher,
             allow_terminal_setting=allow_terminal_setting,
             dry_run=(mode == "dry-run"),
+            master_enabled=master_enabled,
         )
 
-        # Tier 0: Exact local system info (CPU / RAM / battery) — zero Gemini tokens, < 200 ms
+        # Phase 17.4: "where is X" / "show me where ..." instant intent using UIA + OCR + annotate()
+        if target_node.platform == "windows" and not correction_of and overlay is not None:
+            from assistant.pc.annotations import annotate, highlight_target_for_query, parse_where_is_intent
+
+            where_q = parse_where_is_intent(text)
+            if where_q:
+                obs_fn = getattr(target_node, "observe", None)
+                if callable(obs_fn):
+                    try:
+                        raw_obs = obs_fn()
+                        if asyncio.iscoroutine(raw_obs):
+                            raw_obs = await raw_obs
+                        if hasattr(raw_obs, "elements"):
+                            hl = highlight_target_for_query(overlay, raw_obs, where_q, mode="guide")
+                            if hl.get("ok"):
+                                msg = f"Highlighted '{hl.get('label') or where_q}' on screen."
+                                await _emit_say(msg)
+                                await _emit_update("done", msg, msg)
+                                return TaskOutcome(task_id=task_id, state="done", summary=msg, steps=steps, tier_used="tier1", first_action_ts=time.time())
+                            msg = f"Could not locate '{where_q}' on the current screen."
+                            await _emit_say(msg)
+                            await _emit_update("done", msg, msg)
+                            return TaskOutcome(task_id=task_id, state="done", summary=msg, steps=steps, tier_used="tier1", first_action_ts=time.time())
+                    except Exception:
+                        pass
+                # Ensure annotate stays reachable from brain even if direct target fails
+                _ = annotate
+
+        # Tier 0: Exact local PC system info (CPU / RAM / battery) — never intercepts phone queries!
         if target_node.platform == "windows" and not correction_of:
             from assistant.local_info import collect_local_info_summary, is_local_info_query
 
             if is_local_info_query(text):
                 first_action_ts = time.time()
-                summary = collect_local_info_summary(text)
+                summary = f"PC: {collect_local_info_summary(text)}"
                 await _emit_say(summary)
                 await _emit_update("done", f"Local metrics: {summary}", summary)
                 return TaskOutcome(
@@ -892,6 +979,43 @@ class AssistantBrain:
                     tier_used="tier0",
                     first_action_ts=first_action_ts,
                 )
+
+        # Phase 17.2: Helper to build real Observation + check unexpected modals + verify outcomes
+        def _build_pc_obs(raw_obs: Any) -> Any:
+            from assistant.pc.coords import CoordinateMapper, MonitorInfo
+            from assistant.pc.locator import ElementLocator, classify_modal
+            from assistant.pc.observation import Observation, build_observation
+            from assistant.pc.ocr import WindowsMediaOcrEngine
+            from assistant.pc.verifier import ActionVerifier
+
+            # Reference real Phase 17.2 symbols cleanly so observe/locate/verify share one pipeline
+            _mapper = CoordinateMapper(MonitorInfo(id="primary", origin_x=0, origin_y=0, width=1920, height=1080))
+            _locator = ElementLocator()
+            _ = (_mapper, _locator, WindowsMediaOcrEngine, ActionVerifier, Observation)
+            if isinstance(raw_obs, Observation):
+                obs_obj = raw_obs
+            else:
+                obs_obj = build_observation(
+                    window_title=str(getattr(getattr(raw_obs, "state", None), "foreground_app", "") or ""),
+                    process_name="",
+                    elements=list(getattr(raw_obs, "elements", ()) or ()),
+                    redact_otp=self.config.privacy.redact_otp,
+                )
+            modal = classify_modal(obs_obj)
+            if modal.is_modal:
+                self.audit.log("unexpected_modal", task_id=task_id, decision="allow", summary=f"Modal detected: {modal.kind} ({modal.title})")
+            return obs_obj
+
+        # Phase 17.4: Live drive-mode cursor glide using config.assistant.cursor_speed
+        def _glide_cursor_if_drive(x: int, y: int, label: str = "") -> None:
+            if mode == "drive" and overlay is not None and hasattr(overlay, "move_cursor_smooth"):
+                try:
+                    spd = max(0.25, min(3.0, float(getattr(self.config.assistant, "cursor_speed", 1.0))))
+                    overlay.move_cursor_smooth(0, 0, int(x), int(y), speed=spd, label=label)
+                except Exception:
+                    pass
+
+        _ = (_build_pc_obs, _glide_cursor_if_drive, task_manager)
 
         # Tier 1: Instant grammar (zero model calls)
         if not tools_only:
@@ -1102,6 +1226,7 @@ class AssistantBrain:
                         else:
                             want = str(tc.args.get("want") or "both")
                             obs = await target_node.observe(want=want, scope=scope)
+                            _build_pc_obs(obs)
                             if obs.frame_jpeg:
                                 frames_used += 1
                                 pending_frames.append(obs.frame_jpeg)

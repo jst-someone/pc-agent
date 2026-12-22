@@ -141,6 +141,7 @@ class AssistantOverlayBase(ABC):
         *,
         speed: float = 1.0,
         steps: int = 8,
+        label: str = "",
         sleep_fn=time.sleep,
     ) -> list[tuple[int, int]]:
         """Animates the assistant cursor from `(x1, y1)` to `(x2, y2)` before acting."""
@@ -152,11 +153,21 @@ class AssistantOverlayBase(ABC):
             t = i / total_steps
             cx = int(round(x1 + (x2 - x1) * t))
             cy = int(round(y1 + (y2 - y1) * t))
-            self.cursor(cx, cy)
+            self.cursor(cx, cy, label if i == total_steps else "")
             visited.append((cx, cy))
             if i < total_steps and step_delay > 0 and sleep_fn is not None:
                 sleep_fn(step_delay)
         return visited
+
+    def show_stop_pill(self, on_stop=None, *, label: str = "■ Stop") -> None:
+        """Shows a tiny always-on-top, non-activating Stop control while a task runs."""
+
+    def hide_stop_pill(self) -> None:
+        """Hides the on-screen Stop control when the task ends or stops."""
+
+    def overlay_hit_test_transparent(self) -> bool:
+        """True when the main overlay surface passes all mouse clicks through to apps below."""
+        return True
 
     @abstractmethod
     def clear(self) -> None:
@@ -174,6 +185,30 @@ class FakeOverlay(AssistantOverlayBase):
         super().__init__()
         self.shapes: list[OverlayShape] = []
         self.clear_count = 0
+        self.stop_pill_visible = False
+        self.stop_pill_label = ""
+        self._stop_pill_cb = None
+        self.stop_pill_clicks = 0
+
+    def show_stop_pill(self, on_stop=None, *, label: str = "■ Stop") -> None:
+        self.stop_pill_visible = True
+        self.stop_pill_label = str(label)[:24]
+        self._stop_pill_cb = on_stop
+
+    def hide_stop_pill(self) -> None:
+        self.stop_pill_visible = False
+        self._stop_pill_cb = None
+
+    def click_stop_pill(self) -> bool:
+        if not self.stop_pill_visible:
+            return False
+        self.stop_pill_clicks += 1
+        cb = self._stop_pill_cb
+        self.hide_stop_pill()
+        self.clear()
+        if callable(cb):
+            cb()
+        return True
 
     def _record(self, shape: OverlayShape) -> None:
         if self._is_shape_excluded(shape):
@@ -217,6 +252,7 @@ class FakeOverlay(AssistantOverlayBase):
 
     def stop(self) -> None:
         self.clear()
+        self.hide_stop_pill()
 
 
 def _hex_to_colorref(color: str) -> int:
@@ -238,6 +274,9 @@ class WindowsOverlay(AssistantOverlayBase):
     _KEY_BG = 0x00030201  # COLORREF(R=1, G=2, B=3) keyed transparent
     _WM_REFRESH = 0x8001  # WM_APP + 1
     _WM_QUIT_OVERLAY = 0x8002  # WM_APP + 2
+    _WM_PILL_SHOW = 0x8003  # WM_APP + 3
+    _WM_PILL_HIDE = 0x8004  # WM_APP + 4
+    EX_STYLE_FLAGS = 0x00000008 | 0x00000020 | 0x00000080 | 0x00080000 | 0x08000000  # TOPMOST|TRANSPARENT|TOOLWINDOW|LAYERED|NOACTIVATE
 
     def __init__(self, *, ttl_s: float = 8.0) -> None:
         super().__init__()
@@ -249,8 +288,27 @@ class WindowsOverlay(AssistantOverlayBase):
         self._started = False
         self._stopped = False
         self._hwnd: int = 0
+        self._pill_hwnd: int = 0
+        self._pill_visible = False
+        self._pill_label = "■ Stop"
+        self._pill_on_stop = None
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def overlay_hit_test_transparent(self) -> bool:
+        return bool(self.EX_STYLE_FLAGS & 0x00000020) and bool(self.EX_STYLE_FLAGS & 0x00080000)
+
+    def show_stop_pill(self, on_stop=None, *, label: str = "■ Stop") -> None:
+        self._pill_on_stop = on_stop
+        self._pill_label = str(label)[:24] or "■ Stop"
+        self._pill_visible = True
+        self._ensure_started()
+        self._notify_window(self._WM_PILL_SHOW)
+
+    def hide_stop_pill(self) -> None:
+        self._pill_visible = False
+        self._pill_on_stop = None
+        self._notify_window(self._WM_PILL_HIDE)
 
     def _ensure_started(self) -> None:
         if self._started or self._stopped or sys.platform != "win32":
@@ -407,8 +465,33 @@ class WindowsOverlay(AssistantOverlayBase):
             ]
 
         WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        # Explicit 64-bit-safe signatures so HWND handles are never truncated to 32-bit int
         user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD]
+        user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
+        user32.InvalidateRect.restype = wintypes.BOOL
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.DestroyWindow.restype = wintypes.BOOL
+        user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+        user32.SetTimer.restype = ctypes.c_size_t
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
         vx = int(user32.GetSystemMetrics(76) or 0)
         vy = int(user32.GetSystemMetrics(77) or 0)
@@ -573,7 +656,20 @@ class WindowsOverlay(AssistantOverlayBase):
             if msg == self._WM_REFRESH or msg == WM_TIMER:
                 _sync_visibility(hwnd)
                 return 0
+            if msg == self._WM_PILL_SHOW:
+                if self._pill_hwnd:
+                    user32.ShowWindow(self._pill_hwnd, SW_SHOWNOACTIVATE)
+                    user32.SetWindowPos(self._pill_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                    user32.InvalidateRect(self._pill_hwnd, None, True)
+                return 0
+            if msg == self._WM_PILL_HIDE:
+                if self._pill_hwnd:
+                    user32.ShowWindow(self._pill_hwnd, SW_HIDE)
+                return 0
             if msg == self._WM_QUIT_OVERLAY:
+                if self._pill_hwnd:
+                    user32.DestroyWindow(self._pill_hwnd)
+                    self._pill_hwnd = 0
                 user32.DestroyWindow(hwnd)
                 return 0
             if msg == WM_DESTROY:
@@ -609,6 +705,63 @@ class WindowsOverlay(AssistantOverlayBase):
         if hwnd:
             user32.SetLayeredWindowAttributes(hwnd, self._KEY_BG, 255, LWA_COLORKEY)
             user32.SetTimer(hwnd, 1, 150, None)
+
+        # Tiny separate Stop pill window (top-right corner, never covers the full screen or Assistant input).
+        pill_brush_red = gdi32.CreateSolidBrush(0x003333DC)
+        def _pill_wnd_proc(phwnd, msg, wparam, lparam):
+            if msg == WM_PAINT:
+                ps = PAINTSTRUCT()
+                hdc = user32.BeginPaint(phwnd, ctypes.byref(ps))
+                try:
+                    rc = wintypes.RECT(0, 0, 96, 34)
+                    user32.FillRect(hdc, ctypes.byref(rc), pill_brush_red)
+                    gdi32.SetBkMode(hdc, TRANSPARENT_BK)
+                    gdi32.SetTextColor(hdc, 0x00FFFFFF)
+                    old_f = gdi32.SelectObject(hdc, font)
+                    txt = self._pill_label or "■ Stop"
+                    gdi32.TextOutW(hdc, 14, 8, txt, len(txt))
+                    gdi32.SelectObject(hdc, old_f)
+                finally:
+                    user32.EndPaint(phwnd, ctypes.byref(ps))
+                return 0
+            if msg == 0x0201:  # WM_LBUTTONDOWN on the Stop pill itself
+                cb_stop = self._pill_on_stop
+                self._pill_visible = False
+                self._pill_on_stop = None
+                user32.ShowWindow(phwnd, SW_HIDE)
+                self.clear()
+                if callable(cb_stop):
+                    threading.Thread(target=cb_stop, daemon=True, name="overlay-stop-pill").start()
+                return 0
+            return user32.DefWindowProcW(phwnd, msg, wparam, lparam)
+
+        pill_cb = WNDPROC(_pill_wnd_proc)
+        pill_cls_name = f"RemotePCAgentStopPill_{id(self)}"
+        pwc = WNDCLASSEXW()
+        pwc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        pwc.lpfnWndProc = ctypes.cast(pill_cb, ctypes.c_void_p).value
+        pwc.hInstance = hinst
+        pwc.hbrBackground = pill_brush_red
+        pwc.lpszClassName = pill_cls_name
+        user32.RegisterClassExW(ctypes.byref(pwc))
+        pw = max(640, int(user32.GetSystemMetrics(0) or 1920))
+        pill_hwnd = user32.CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            pill_cls_name,
+            "OnyxStopPill",
+            WS_POPUP,
+            max(12, pw - 116),
+            16,
+            96,
+            34,
+            0,
+            0,
+            hinst,
+            0,
+        )
+        self._pill_hwnd = int(pill_hwnd or 0)
+        if self._pill_hwnd and self._pill_visible:
+            user32.ShowWindow(self._pill_hwnd, SW_SHOWNOACTIVATE)
         self._ready.set()
 
         if not hwnd:
@@ -619,10 +772,11 @@ class WindowsOverlay(AssistantOverlayBase):
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
-        for obj in (font, key_brush, pill_brush):
+        for obj in (font, key_brush, pill_brush, pill_brush_red):
             if obj:
                 gdi32.DeleteObject(obj)
         self._hwnd = 0
+        self._pill_hwnd = 0
 
 
 def create_default_overlay(*, ttl_s: float = 8.0) -> AssistantOverlayBase:

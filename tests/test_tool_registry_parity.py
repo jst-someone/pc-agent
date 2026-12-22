@@ -502,7 +502,7 @@ class ToolRegistryAndLegacyParityTests(unittest.TestCase):
             "import asyncio, json, sys\n"
             f"sys.path.insert(0, {str(ROOT_DIR)!r})\n"
             "import agent\n"
-            "assert len(agent.tool_registry.list_all()) == 44\n"
+            "assert len(agent.tool_registry.list_all()) == 46\n"
             "assert 'ping' in agent.legacy_registry.registered_types()\n"
             "class Ws:\n"
             "  def __init__(self): self.sent = []\n"
@@ -537,7 +537,7 @@ class ToolRegistryAndLegacyParityTests(unittest.TestCase):
     def test_assistant_tool_registry_visibility_and_execution(self):
         reg = self.tool_reg
         all_names = {s.name for s in reg.list_all()}
-        self.assertEqual(len(all_names), 44)
+        self.assertEqual(len(all_names), 46)
         self.assertIn("run_terminal", all_names)
         self.assertIn("ui_act", all_names)
         self.assertIn("sms_send", all_names)
