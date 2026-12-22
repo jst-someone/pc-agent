@@ -2601,15 +2601,17 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                             pass
                     return {"ok": True}
                 except Exception as exc:
-                    log.exception("Failed to start wake listening: %s", exc)
-                    _voice_ui_cache.update({
-                        "listening": False,
-                        "state": "wake_unavailable",
-                        "wake_unavailable": True,
-                        "unavailable_reason": str(exc),
-                        "detail": str(exc),
-                    })
-                    main_app_ui.notify_event("ai:voice")
+                    action = "start" if enabled else "stop"
+                    log.exception("Failed to %s wake listening: %s", action, exc)
+                    if enabled:
+                        _voice_ui_cache.update({
+                            "listening": False,
+                            "state": "wake_unavailable",
+                            "wake_unavailable": True,
+                            "unavailable_reason": str(exc),
+                            "detail": str(exc),
+                        })
+                        main_app_ui.notify_event("ai:voice")
                     return {"ok": False, "error": str(exc)}
 
             fut = asyncio.run_coroutine_threadsafe(_go(), loop)

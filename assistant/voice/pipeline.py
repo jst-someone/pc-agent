@@ -125,7 +125,8 @@ class VoicePipeline:
             return
         self._single_ptt_mode = False
         self._loop = asyncio.get_running_loop()
-        self._worker_task = asyncio.create_task(self._process_loop())
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self._process_loop())
         try:
             self.wake.start(lambda _score: None)
             self.audio.start(self._on_audio_chunk)
@@ -155,6 +156,7 @@ class VoicePipeline:
 
     async def stop(self) -> None:
         self.listening = False
+        self._single_ptt_mode = False
         try:
             self.audio.stop()
         except Exception:
@@ -165,11 +167,18 @@ class VoicePipeline:
             pass
         self._accumulator = None
         self._ring.clear()
-        self.tts.stop()
-        if self._worker_task is not None:
-            self._worker_task.cancel()
-            await asyncio.gather(self._worker_task, return_exceptions=True)
-            self._worker_task = None
+        try:
+            self.tts.stop()
+        except Exception:
+            pass
+        task = self._worker_task
+        self._worker_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
         self._set_state("idle", "Stopped")
 
     def set_muted(self, muted: bool) -> None:
@@ -308,8 +317,9 @@ class VoicePipeline:
         return True
 
     async def _process_loop(self) -> None:
+        current = asyncio.current_task()
         try:
-            while True:
+            while self._worker_task is current:
                 clip, origin, score = await self._queue.get()
                 try:
                     await self._handle_captured_clip(clip, origin, score)

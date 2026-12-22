@@ -93,6 +93,59 @@ class TestQaLiveFixes(unittest.TestCase):
         self.assertIn("Dry-run: would {friendly} (no action performed).", brain_src)
         self.assertNotIn("would run {name} with {args}", brain_src)
 
+    def test_voice_pipeline_stop_from_worker_and_concurrent_no_recursion(self) -> None:
+        async def _run() -> None:
+            seen: list[str] = []
+
+            async def _on_transcript(text: str, origin: str, lang: str) -> None:
+                seen.append(text)
+
+            pipe = VoicePipeline(
+                audio_source=FakeAudioSource(),
+                wake_engine=FakeWakeEngine(),
+                provider=_BoomProvider(),
+                tts=FakeTTS(),
+                chime_enabled=False,
+                on_transcript=_on_transcript,
+            )
+            # 1) Single-shot PTT completes and calls self.stop() from inside _worker_task
+            await pipe.start_push_to_talk()
+            worker = pipe._worker_task
+            self.assertIsNotNone(worker)
+            pipe._enqueue_clip(b"\x00" * 3200, "voice", 1.0)
+            await asyncio.wait_for(worker, timeout=2.0)  # type: ignore[arg-type]
+            self.assertEqual(seen, ["open notepad"])
+            self.assertIsNone(pipe._worker_task)
+            self.assertFalse(pipe.listening)
+            self.assertEqual(pipe.state, "idle")
+
+            # Subsequent external stop() (like toggling Wake off in agent.py) must be a safe no-op
+            await pipe.stop()
+            self.assertEqual(pipe.state, "idle")
+
+            # 2) Starting wake listening again creates a clean worker, and concurrent stops never recurse
+            await pipe.start()
+            self.assertTrue(pipe.listening)
+            self.assertIsNotNone(pipe._worker_task)
+            await asyncio.gather(pipe.stop(), pipe.stop(), pipe.stop())
+            self.assertIsNone(pipe._worker_task)
+            self.assertFalse(pipe.listening)
+            self.assertEqual(pipe.state, "idle")
+
+            # 3) Stopping mid-PTT worker from outside while worker itself is about to stop
+            async def _slow_transcript(text: str, origin: str, lang: str) -> None:
+                await asyncio.sleep(0.05)
+
+            pipe.on_transcript = _slow_transcript
+            await pipe.start_push_to_talk()
+            pipe._enqueue_clip(b"\x00" * 3200, "voice", 1.0)
+            await asyncio.sleep(0.01)
+            await asyncio.gather(pipe.stop(), pipe.stop())
+            self.assertIsNone(pipe._worker_task)
+            self.assertEqual(pipe.state, "idle")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
