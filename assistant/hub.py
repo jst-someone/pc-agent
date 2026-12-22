@@ -175,6 +175,10 @@ class AssistantHub:
         # Phase 17.1: Real TaskManager + redacted TaskCheckpointStore wired into AssistantHub
         self.checkpoint_store = TaskCheckpointStore(self.checkpoint_path)
         self.task_manager = TaskManager(store=self.checkpoint_store, clock=self._clock)
+        # Phase 17.7 (Phase 12 audit): PC-authoritative RemoteTaskAuthority wired into hub
+        from assistant.remote_agent import RemoteTaskAuthority
+
+        self.remote_authority = RemoteTaskAuthority(clock_fn=self._clock)
 
     def list_interrupted_tasks(self) -> list[dict[str, Any]]:
         """Returns interrupted tasks loaded from TaskCheckpointStore for restart surfacing."""
@@ -388,12 +392,6 @@ class AssistantHub:
             # Never silently fall back to PC sensors when the user asked about their phone!
             return phone_node
 
-        if pc_node is not None and any(
-            k in low for k in ("my laptop", "my pc", "on my pc", "on my laptop", "downloads folder", "ram", "battery")
-        ):
-            if "phone" not in low or "laptop" in low or "my pc" in low:
-                return pc_node
-
         if requested_target:
             found = self.nodes.resolve(requested_target, default_device_id=origin_device_id)
             if found is not None:
@@ -404,6 +402,12 @@ class AssistantHub:
             if low_req in ("phone", "mobile", "android"):
                 # Explicit phone target must never silently reroute to PC.
                 return phone_node
+
+        if pc_node is not None and any(
+            k in low for k in ("my laptop", "my pc", "on my pc", "on my laptop", "downloads folder", "ram", "battery")
+        ):
+            if "phone" not in low or "laptop" in low or "my pc" in low:
+                return pc_node
 
         return self.nodes.resolve(None, default_device_id=origin_device_id) or pc_node or phone_node
 
@@ -1680,6 +1684,10 @@ class AssistantHub:
                     self.task_manager.transition(tid_k, TaskState.CANCELLED, reason=reason)
                 except Exception:
                     pass
+        try:
+            self.remote_authority.stop_task(reason=reason)
+        except Exception:
+            pass
         self.audit.log("ai_stop", decision="allow", summary=f"Stopped tasks ({scope}): {reason}")
         self._notify_ui_listeners("stopped", {"reason": reason, "released": released_by_node})
         return released_by_node

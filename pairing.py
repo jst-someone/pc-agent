@@ -165,7 +165,8 @@ class PairingManager:
             self.data["default_preset"] = "standard"
             changed = True
         if "default_expiry_days" not in self.data:
-            self.data["default_expiry_days"] = 0
+            # Phase 17.9: least-privilege default (tokens expire after 7 days unless user opts into Never)
+            self.data["default_expiry_days"] = 7
             changed = True
         if "file_read_only" not in self.data:
             self.data["file_read_only"] = False
@@ -254,7 +255,7 @@ class PairingManager:
     @property
     def default_expiry_days(self) -> int:
         try:
-            return max(0, int(self.data.get("default_expiry_days", 0) or 0))
+            return max(0, int(self.data.get("default_expiry_days", 7) or 0))
         except (TypeError, ValueError):
             return 0
 

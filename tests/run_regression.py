@@ -60,6 +60,8 @@ REGRESSION_MODULES = [
     "tests.test_qa_live_fixes",
     # Phase 17 Part A E2E scenarios through real Hub + Brain + ToolRegistry + Gate + Overlay
     "tests.e2e.test_part_a_scenarios",
+    # Phase 17 Part B E2E scenarios (RemoteTaskAuthority, Devices defaults, speed, phone-vs-PC routing)
+    "tests.e2e.test_part_b_scenarios",
 ]
 
 

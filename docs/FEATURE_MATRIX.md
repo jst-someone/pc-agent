@@ -1,6 +1,6 @@
 # Feature Matrix — PC `ToolRegistry` & Android `AndroidToolHandler`
 
-Generated automatically by `tools/generate_feature_matrix.py` (67 PC tools + 11 Android tools).
+Generated automatically by `tools/generate_feature_matrix.py` (69 PC tools + 11 Android tools).
 
 ## PC Tools (`ToolRegistry` + Phase 9 Adapters)
 
@@ -29,6 +29,8 @@ Generated automatically by `tools/generate_feature_matrix.py` (67 PC tools + 11 
 | `adapter.vscode.run_terminal` | `R3` | `ai_control` | `pc` | yes | yes | yes | status + audit | PC local (remote needs `ai_control`) |
 | `adapter.windows_settings.open` | `R1` | `ai_control` | `pc` | yes | yes | yes | status + audit | PC local (remote needs `ai_control`) |
 | `adapter.windows_settings.toggle_setting` | `R2` | `ai_control` | `pc` | yes | yes | yes | status + audit | PC local (remote needs `ai_control`) |
+| `app_action` | `R1` | `input` | `pc` | yes | yes | yes | status + audit | PC local (remote needs `ai_control`) |
+| `app_list` | `R0` | `system_info` | `pc` | yes | yes | yes | status + audit | PC local (remote needs `ai_control`) |
 | `battery` | `R0` | `system_info` | `pc` | yes | yes | yes | status + audit | PC local (remote needs `ai_control`) |
 | `call_action` | `R2` | `input` | `android` | yes | yes | yes | status + audit | PC local (remote needs `ai_control`) |
 | `call_dial` | `R2` | `input` | `android` | yes | yes | yes | status + audit | PC local (remote needs `ai_control`) |
