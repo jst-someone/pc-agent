@@ -18,7 +18,7 @@ from assistant.config import AssistantConfig, load_api_key, load_config, save_co
 from assistant.session import ConversationSession, DEFAULT_FOLLOW_UP_WINDOW_S
 from assistant.task_manager import TaskCheckpointStore, TaskManager, TaskState
 from assistant.gate import SafetyGate
-from assistant.instant import extract_target_override, is_stop_phrase, strip_wake_prefix
+from assistant.instant import extract_target_override, is_stop_phrase, should_speak_reply, strip_wake_prefix
 from assistant.metrics import LatencyRecorder, LatencySample
 from assistant.nodes import BaseNode, NodeRegistry
 from assistant.protocol import (
@@ -1504,9 +1504,9 @@ class AssistantHub:
                 conv.clear_active_task(tid)
                 self.brain.memory.clear_active_task(tid)
                 conv.open_follow_up(now=float(self._clock()))
-            elif origin in ("voice", "wake", "follow_up") and steps:
+            elif should_speak_reply(text, origin, self.config.assistant.speak_replies) and steps:
                 prog = conv.should_speak_progress(steps[-1], now=float(self._clock()))
-                if prog and self.config.assistant.speak_replies != "off":
+                if prog:
                     p_env = make_envelope(
                         "ai.say",
                         f"pg-{uuid.uuid4().hex[:10]}",
@@ -1538,12 +1538,7 @@ class AssistantHub:
             if self.config.privacy.redact_otp:
                 say_txt = redact_otp(say_txt)
             said_last[0] = say_txt
-            speak_pref = self.config.assistant.speak_replies
-            speak = False
-            if speak_pref == "always":
-                speak = True
-            elif speak_pref == "voice_only":
-                speak = origin in ("voice", "wake", "follow_up")
+            speak = should_speak_reply(text, origin, self.config.assistant.speak_replies)
 
             streamed_voice_out = False
             if (
@@ -1649,8 +1644,7 @@ class AssistantHub:
                     except Exception:
                         pass
                 done_ts = float(self._clock())
-                speak_pref = self.config.assistant.speak_replies
-                should_speak_done = (speak_pref == "always") or (speak_pref == "voice_only" and origin in ("voice", "wake", "follow_up"))
+                should_speak_done = should_speak_reply(text, origin, self.config.assistant.speak_replies)
                 if should_speak_done and outcome.state == "done" and outcome.summary and outcome.summary != said_last[0]:
                     await _on_say(outcome.summary)
                 sample = LatencySample(

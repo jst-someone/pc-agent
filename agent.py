@@ -916,13 +916,28 @@ def _on_assistant_hub_event(kind: str, payload: dict) -> None:
                 pass
     elif kind == "say":
         _assistant_ui_cache["latest_say"] = str(payload.get("text") or "")
+        want_speak = bool(payload.get("speak"))
+        say_lang = str(payload.get("lang") or "auto")
         if _voice_pipeline is not None:
             try:
                 _voice_pipeline.handle_say(
                     _assistant_ui_cache["latest_say"],
-                    speak=bool(payload.get("speak")),
-                    lang=str(payload.get("lang") or "auto"),
+                    speak=want_speak,
+                    lang=say_lang,
                 )
+            except Exception:
+                pass
+        elif want_speak and _assistant_ui_cache["latest_say"]:
+            try:
+                hub = get_or_create_assistant_hub()
+                if str(hub.config.assistant.speak_replies or "voice_only").lower() != "off":
+                    tts_obj = getattr(hub, "_shared_tts", None)
+                    if tts_obj is None:
+                        from assistant.voice import create_default_tts
+                        tts_obj = create_default_tts(hub.config.assistant)
+                        hub._shared_tts = tts_obj
+                    from assistant.audit import redact_otp
+                    tts_obj.speak(redact_otp(_assistant_ui_cache["latest_say"]), lang=say_lang)
             except Exception:
                 pass
     elif kind == "confirm_request":

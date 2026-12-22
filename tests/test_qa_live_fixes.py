@@ -146,6 +146,62 @@ class TestQaLiveFixes(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_reply_modality_voice_text_and_kokoro_missing_fallback(self) -> None:
+        from unittest.mock import patch
+        from assistant.instant import detect_reply_modality, should_speak_reply
+        from assistant.voice.tts import KokoroTTS
+
+        # Detection: English + Hindi/Hinglish + no false positives
+        self.assertIsNone(detect_reply_modality("open notepad and type hello"))
+        self.assertIsNone(detect_reply_modality("search for voice recorder"))
+        self.assertEqual(detect_reply_modality("check battery, reply in text"), "text")
+        self.assertEqual(detect_reply_modality("check battery in text please"), "text")
+        self.assertEqual(detect_reply_modality("tell me the time, don't speak"), "text")
+        self.assertEqual(detect_reply_modality("battery batao, likh kar"), "text")
+        self.assertEqual(detect_reply_modality("check CPU, answer in voice"), "voice")
+        self.assertEqual(detect_reply_modality("what is the time in voice"), "voice")
+        self.assertEqual(detect_reply_modality("read it aloud"), "voice")
+        self.assertEqual(detect_reply_modality("battery batao bolkar"), "voice")
+
+        # Resolution policy under default speak_replies='voice_only'
+        self.assertTrue(should_speak_reply("what is my battery", "voice", "voice_only"))
+        self.assertTrue(should_speak_reply("what is my battery", "wake", "voice_only"))
+        self.assertTrue(should_speak_reply("what is my battery", "follow_up", "voice_only"))
+        self.assertFalse(should_speak_reply("what is my battery, reply in text", "voice", "voice_only"))
+        self.assertFalse(should_speak_reply("what is my battery", "typed", "voice_only"))
+        self.assertTrue(should_speak_reply("what is my battery, answer in voice", "typed", "voice_only"))
+        # Global 'off' always mutes
+        self.assertFalse(should_speak_reply("what is my battery, answer in voice", "voice", "off"))
+        # Under 'always', explicit 'in text' still suppresses speech
+        self.assertFalse(should_speak_reply("what is my battery, reply in text", "typed", "always"))
+
+        # Pipeline respects resolved speak=False even if speak_replies='always'
+        tts_rec = FakeTTS()
+        pipe = VoicePipeline(
+            audio_source=FakeAudioSource(),
+            wake_engine=FakeWakeEngine(),
+            provider=_BoomProvider(),
+            tts=tts_rec,
+            speak_replies="always",
+        )
+        pipe.handle_say("Text only reply", speak=False, lang="en")
+        self.assertEqual(tts_rec.spoken, [])
+        pipe.handle_say("Spoken reply", speak=True, lang="en")
+        self.assertEqual(len(tts_rec.spoken), 1)
+
+        # KokoroTTS falls back immediately to SAPI fallback when kokoro_worker.py is missing
+        fb = FakeTTS()
+        k = KokoroTTS(python_exe=__file__, fallback=fb)
+        with patch.object(k, "_worker_script_path", return_value="C:/nonexistent/kokoro_worker.py"):
+            k.speak("Hello from fallback", lang="en")
+        self.assertEqual(len(fb.spoken), 1)
+        self.assertIn("Hello from fallback", fb.spoken[0][0])
+
+        # build_exe.ps1 must bundle kokoro_worker.py
+        from pathlib import Path
+        build_ps1 = (Path(__file__).resolve().parent.parent / "build_exe.ps1").read_text(encoding="utf-8")
+        self.assertIn("kokoro_worker.py", build_ps1)
+
 
 if __name__ == "__main__":
     unittest.main()

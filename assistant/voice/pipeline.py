@@ -434,9 +434,9 @@ class VoicePipeline:
             self._set_state("idle", "Ready")
 
     def handle_say(self, text: str, *, speak: bool, lang: str = "auto") -> None:
-        """Speaks hub replies according to speak_replies setting and opens follow-up window."""
+        """Speaks hub replies when requested (unless speak_replies='off') and opens follow-up window."""
         mode = (self.speak_replies or "voice_only").lower()
-        should_speak = mode == "always" or (mode == "voice_only" and speak)
+        should_speak = bool(speak) and mode != "off"
         if should_speak and text:
             self._tts_speaking = True
             try:

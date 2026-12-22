@@ -255,6 +255,7 @@ class KokoroTTS(SpeechSynthesizer):
         self._reader_thread: threading.Thread | None = None
         self._speaking = False
         self._ready = False
+        self._pending_fallback: tuple[str, str] | None = None
         self._waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 
     @property
@@ -269,10 +270,22 @@ class KokoroTTS(SpeechSynthesizer):
         return self._fallback.is_speaking
 
     def _worker_script_path(self) -> str:
-        return str(Path(__file__).resolve().with_name("kokoro_worker.py"))
+        local = Path(__file__).resolve().with_name("kokoro_worker.py")
+        if local.is_file():
+            return str(local)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "assistant" / "voice" / "kokoro_worker.py"
+            if bundled.is_file():
+                return str(bundled)
+        return str(local)
 
     def _ensure_worker(self) -> bool:
         if not self.is_available:
+            return False
+        worker_script = self._worker_script_path()
+        if not Path(worker_script).is_file():
+            log.warning("Kokoro worker script missing at %s; using Windows SAPI fallback", worker_script)
             return False
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
@@ -283,7 +296,7 @@ class KokoroTTS(SpeechSynthesizer):
                 env["PYTHONUNBUFFERED"] = "1"
                 env.setdefault("HF_HUB_DISABLE_XET", "1")
                 proc = subprocess.Popen(
-                    [str(self.python_exe), "-u", self._worker_script_path()],
+                    [str(self.python_exe), "-u", worker_script],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -323,21 +336,36 @@ class KokoroTTS(SpeechSynthesizer):
             with self._lock:
                 if etype == "ready":
                     self._ready = True
-                if etype in ("done", "stopped", "error"):
+                if etype in ("done", "stopped"):
                     self._speaking = False
+                    self._pending_fallback = None
+                elif etype == "error":
+                    self._speaking = False
+                    fb_err = self._pending_fallback
+                    self._pending_fallback = None
+                else:
+                    fb_err = None
                 waiter = self._waiters.get(req_id) if req_id else None
+            if etype == "error" and fb_err is not None:
+                log.warning("Kokoro worker error before ready (%s); falling back to Windows SAPI", ev.get("error", ""))
+                self._fallback.speak(fb_err[0], lang=fb_err[1])
             if waiter is not None:
                 evt, box = waiter
                 box.update(ev)
                 evt.set()
         with self._lock:
+            fb_eof = self._pending_fallback if (self._proc is proc and not self._ready) else None
             if self._proc is proc:
                 self._proc = None
                 self._speaking = False
                 self._ready = False
+                self._pending_fallback = None
             for evt, box in self._waiters.values():
                 box.setdefault("event", "eof")
                 evt.set()
+        if fb_eof is not None:
+            log.warning("Kokoro worker exited before ready; falling back to Windows SAPI")
+            self._fallback.speak(fb_eof[0], lang=fb_eof[1])
 
     def _send_cmd(self, payload: dict[str, Any]) -> bool:
         with self._lock:
@@ -376,6 +404,7 @@ class KokoroTTS(SpeechSynthesizer):
         req_id = f"spk-{uuid.uuid4().hex[:8]}"
         with self._lock:
             self._speaking = True
+            self._pending_fallback = (clean, lang)
         ok = self._send_cmd({
             "cmd": "speak",
             "id": req_id,
@@ -387,6 +416,7 @@ class KokoroTTS(SpeechSynthesizer):
         if not ok:
             with self._lock:
                 self._speaking = False
+                self._pending_fallback = None
             self._fallback.speak(clean, lang=lang)
 
     def synthesize_pcm16(self, text: str, *, lang: str = "auto", timeout_s: float = 45.0) -> tuple[int, bytes] | None:
@@ -427,6 +457,7 @@ class KokoroTTS(SpeechSynthesizer):
     def stop(self) -> None:
         with self._lock:
             self._speaking = False
+            self._pending_fallback = None
         self._send_cmd({"cmd": "stop", "id": "stop"})
         self._fallback.stop()
 

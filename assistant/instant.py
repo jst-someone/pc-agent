@@ -82,6 +82,61 @@ def is_steering_phrase(text: str) -> bool:
 def format_user_correction(text: str) -> str:
     return f"User correction: {(text or '').strip()}"
 
+
+_VOICE_ORIGINS = frozenset({"voice", "wake", "follow_up"})
+
+_REPLY_IN_TEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:reply|answer|respond|tell\s+me|say(?:\s+it)?|write(?:\s+it)?)\s+(?:in|with|by)\s+text\b"
+    r"|\bin\s+text(?:\s+only|\s+please)?\s*[.!?।]*$"
+    r"|\btext\s+only\b|\bonly\s+text\b|\bwritten\s+only\b|\btype\s+only\b"
+    r"|\b(?:don'?t|do\s+not)\s+speak\b|\bwithout\s+speaking\b|\bno\s+voice\b|\bnot\s+in\s+voice\b"
+    r"|\b(?:reply|answer|respond)\s+(?:silently|quietly)\b"
+    r"|\b(?:text\s+me(?:in)?\s+(?:batao|likho|jawab)|likh\s*kar\s*(?:batao|do|jawab)?|bolna\s+mat|mat\s+bolna|sirf\s+text|chupchap)\b"
+    r"|टेक्स्ट\s*में|लिख\s*कर|बोलना\s*मत|सिर्फ\s*टेक्स्ट"
+    r")"
+)
+
+_REPLY_IN_VOICE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:reply|answer|respond|tell\s+me)\s+(?:in|with|by)\s+(?:voice|audio|speech)\b"
+    r"|\bin\s+(?:voice|audio)(?:\s+only|\s+please)?\s*[.!?।]*$"
+    r"|\bvoice\s+only\b|\bonly\s+voice\b"
+    r"|\b(?:speak\s+it|speak\s+the\s+answer|speak\s+out|speak\s+back|say\s+it\s+(?:aloud|out\s+loud)|read\s+(?:it\s+)?(?:aloud|out\s+loud)|tell\s+me\s+(?:aloud|out\s+loud)|(?:reply|answer|respond)\s+aloud|out\s+loud)\b"
+    r"|\b(?:awaaz\s+me(?:in)?\s*(?:batao|bolo|jawab)?|bol\s*kar\s*(?:batao|sunao|jawab)?|bolke\s*(?:batao|sunao|jawab)?|bol\s*ke\s*(?:batao|sunao|jawab)?|sirf\s+voice)\b"
+    r"|बोलकर|बोल\s*कर|आवा[ज़ज]\s*में|सिर्फ\s*वॉइस"
+    r")"
+)
+
+
+def detect_reply_modality(text: str) -> str | None:
+    """Returns 'voice', 'text', or None when the user explicitly requests how to answer."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    want_voice = _REPLY_IN_VOICE_RE.search(raw) is not None
+    want_text = _REPLY_IN_TEXT_RE.search(raw) is not None
+    if want_voice:
+        return "voice"
+    if want_text:
+        return "text"
+    return None
+
+
+def should_speak_reply(text: str, origin: str, speak_replies: str = "voice_only") -> bool:
+    """Decides whether a task reply should be spoken (global 'off' always mutes)."""
+    pref_cfg = (speak_replies or "voice_only").strip().lower()
+    if pref_cfg == "off":
+        return False
+    explicit = detect_reply_modality(text)
+    if explicit == "text":
+        return False
+    if explicit == "voice":
+        return True
+    if pref_cfg == "always":
+        return True
+    return (origin or "").strip().lower() in _VOICE_ORIGINS
+
 _KNOWN_FOLDER_TARGETS = frozenset({
     "downloads",
     "documents",

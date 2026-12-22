@@ -29,6 +29,7 @@ python -m PyInstaller `
     --add-data "app_logo.ico;." `
     --add-data "protocol\assistant-protocol.v1.json;protocol" `
     --add-data "assistant\voice\models\hey_onyx.onnx;assistant\voice\models" `
+    --add-data "assistant\voice\kokoro_worker.py;assistant\voice" `
     --collect-submodules assistant `
     --hidden-import adb_bridge `
     --hidden-import capture `
