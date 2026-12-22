@@ -43,6 +43,14 @@ class ModalDecision:
     dismiss_button_n: int | None = None
     reason: str = ""
 
+    @property
+    def is_modal(self) -> bool:
+        return self.classification != "none"
+
+    @property
+    def kind(self) -> str:
+        return str(self.classification)
+
 
 _BENIGN_DISMISS_LABELS = ("ok", "close", "dismiss", "not now", "remind me later", "skip", "later", "got it")
 _RISKY_MODAL_WORDS = (

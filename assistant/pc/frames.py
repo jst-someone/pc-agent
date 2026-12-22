@@ -318,6 +318,8 @@ class ScreenObserver:
         jpeg_quality: int = 60,
         ring_size: int = 8,
         min_interval_s: float = 0.0,
+        excluded_apps: tuple[str, ...] | list[str] = (),
+        hud_rects: tuple[tuple[int, int, int, int], ...] = (),
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.grabber = grabber
@@ -325,6 +327,8 @@ class ScreenObserver:
         self.jpeg_quality = max(25, min(95, int(jpeg_quality)))
         self.ring = FrameRingBuffer(maxlen=ring_size)
         self.min_interval_s = max(0.0, float(min_interval_s))
+        self.excluded_apps = tuple(str(a).strip().lower() for a in (excluded_apps or ()) if str(a).strip())
+        self.hud_rects = list(hud_rects or ())
         self._clock = clock or time.time
         self._seq = 0
         self._last_thumb: bytes | None = None
@@ -359,15 +363,19 @@ class ScreenObserver:
             return None, False, "private_binding_lost" if scope == "private" else "capture_unavailable"
         if grabbed.secure_desktop:
             return None, False, "secure_desktop"
+        app_low = (grabbed.app_name or (binding.app_name if binding else "")).strip().lower()
+        if app_low and self.excluded_apps and any(ex in app_low for ex in self.excluded_apps):
+            return None, False, "excluded_app"
         if grabbed.width <= 0 or grabbed.height <= 0 or not grabbed.rgb_bytes:
             return None, False, "capture_empty"
 
         from PIL import Image, ImageDraw
 
         im = Image.frombytes("RGB", (grabbed.width, grabbed.height), grabbed.rgb_bytes)
-        if secure_rects:
+        all_mask_rects = list(secure_rects or ()) + list(getattr(self, 'hud_rects', ()) or ())
+        if all_mask_rects:
             draw = ImageDraw.Draw(im)
-            for l, t, r, b in secure_rects:
+            for l, t, r, b in all_mask_rects:
                 rl = max(0, l - grabbed.origin_x)
                 rt = max(0, t - grabbed.origin_y)
                 rr = min(im.width, r - grabbed.origin_x)
@@ -385,7 +393,7 @@ class ScreenObserver:
         else:
             dst_w, dst_h = src_w, src_h
 
-        tw, th = 64, 36
+        tw, th = 96, 60
         thumb = im.convert("L").resize((tw, th), Image.Resampling.BILINEAR).tobytes()
         changed, changed_rect = _compute_changed_rect(self._last_thumb, thumb, tw, th, dst_w, dst_h)
         self._last_capture_ts = now
@@ -415,3 +423,50 @@ class ScreenObserver:
         )
         self.ring.append(frame)
         return frame, changed, ""
+
+
+class ContinuousFrameStreamer:
+    """Freefall + DeskDive continuous background frame delta stream (drops static frames via 96x60 gate)."""
+
+    def __init__(self, observer: ScreenObserver, *, fps: float = 2.0, scope: str = "full") -> None:
+        self.observer = observer
+        self.interval_s = 1.0 / max(0.25, min(10.0, float(fps)))
+        self.scope = scope
+        self._running = False
+        self._task: Any = None
+        self.frames_emitted: int = 0
+        self.frames_dropped: int = 0
+
+    def start(self, loop: Any, on_frame: Callable[[CapturedFrame], Any] | None = None, binding: ProcessBinding | None = None) -> None:
+        if self._running:
+            return
+        import asyncio
+
+        self._running = True
+
+        async def _pump() -> None:
+            while self._running:
+                try:
+                    frame, changed, err = self.observer.capture(scope=self.scope, binding=binding, force=False)
+                    if not err and frame is not None and changed:
+                        self.frames_emitted += 1
+                        if on_frame is not None:
+                            res = on_frame(frame)
+                            if asyncio.iscoroutine(res):
+                                await res
+                    else:
+                        self.frames_dropped += 1
+                except Exception:
+                    pass
+                await asyncio.sleep(self.interval_s)
+
+        self._task = loop.create_task(_pump())
+
+    def stop(self) -> None:
+        self._running = False
+        if self._task is not None:
+            try:
+                self._task.cancel()
+            except Exception:
+                pass
+            self._task = None

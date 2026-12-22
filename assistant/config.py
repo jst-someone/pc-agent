@@ -1,7 +1,8 @@
 """Configuration loader and credential-store helpers for the assistant.
 
 Settings are stored in TOML under the user's profile (never in the repository)
-and never contain API keys or tokens.
+and never contain API keys or tokens. Fuses Freefall (`vendor:model`, per-app notes,
+whisper-local, Dexter pointer) and DeskDive (5-role routing, HUD exclusion) settings.
 """
 from __future__ import annotations
 
@@ -10,8 +11,92 @@ import logging
 import os
 from pathlib import Path
 import re
-import tomllib
 from typing import Any
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        class _MiniTomlDecodeError(ValueError):
+            pass
+
+        def _parse_mini_toml(text: str) -> dict[str, Any]:
+            root: dict[str, Any] = {}
+            cur: dict[str, Any] = root
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    sec = line[1:-1].strip().strip('"').strip("'")
+                    if not sec:
+                        raise _MiniTomlDecodeError("Empty section header")
+                    cur = root.setdefault(sec, {})
+                    if not isinstance(cur, dict):
+                        raise _MiniTomlDecodeError(f"Duplicate section {sec}")
+                    continue
+                if "=" not in line:
+                    raise _MiniTomlDecodeError(f"Invalid TOML line: {line}")
+                k, v = line.split("=", 1)
+                key = k.strip().strip('"').strip("'")
+                val_s = v.strip()
+                in_q = False
+                esc = False
+                cleaned = []
+                for ch in val_s:
+                    if esc:
+                        cleaned.append(ch)
+                        esc = False
+                        continue
+                    if ch == "\\" and in_q:
+                        cleaned.append(ch)
+                        esc = True
+                        continue
+                    if ch == '"':
+                        in_q = not in_q
+                        cleaned.append(ch)
+                        continue
+                    if ch == "#" and not in_q:
+                        break
+                    cleaned.append(ch)
+                val_s = "".join(cleaned).strip()
+                if val_s == "true":
+                    val: Any = True
+                elif val_s == "false":
+                    val = False
+                elif val_s.startswith("[") and val_s.endswith("]"):
+                    inner = val_s[1:-1].strip()
+                    if not inner:
+                        val = []
+                    else:
+                        items = []
+                        for part in re.findall(r'"(?:\\.|[^"\\])*"|[^,]+', inner):
+                            p = part.strip()
+                            if not p:
+                                continue
+                            if p.startswith('"') and p.endswith('"'):
+                                items.append(bytes(p[1:-1], "utf-8").decode("unicode_escape"))
+                            else:
+                                items.append(p)
+                        val = items
+                elif val_s.startswith('"') and val_s.endswith('"'):
+                    val = bytes(val_s[1:-1], "utf-8").decode("unicode_escape")
+                elif re.fullmatch(r"-?\d+", val_s):
+                    val = int(val_s)
+                elif re.fullmatch(r"-?\d+\.\d+(?:[eE][+-]?\d+)?", val_s):
+                    val = float(val_s)
+                else:
+                    raise _MiniTomlDecodeError(f"Unsupported TOML value: {val_s}")
+                cur[key] = val
+            return root
+
+        class _MiniTomllib:
+            TOMLDecodeError = _MiniTomlDecodeError
+            loads = staticmethod(_parse_mini_toml)
+
+        tomllib = _MiniTomllib()  # type: ignore[assignment]
 
 log = logging.getLogger("assistant.config")
 
@@ -25,9 +110,49 @@ VALID_SPEAK_REPLIES = {"off", "voice_only", "always"}
 VALID_TTS_ENGINES = {"kokoro", "sapi", "auto"}
 VALID_MODES = {"dry-run", "background", "drive", "guide"}
 VALID_SCOPES = {"private", "full"}
-FORBIDDEN_SECRET_KEYS = {"api_key", "gemini_api_key", "secret", "token", "password"}
+VALID_STT_BACKENDS = {"auto", "whisper-local", "provider"}
+VALID_POINTER_BACKENDS = {"off", "dexter"}
+FORBIDDEN_SECRET_KEYS = {
+    "api_key",
+    "gemini_api_key",
+    "openai_api_key",
+    "anthropic_api_key",
+    "openrouter_api_key",
+    "deepseek_api_key",
+    "secret",
+    "token",
+    "password",
+}
 
-_GEMINI_KEY_PATTERN = re.compile(r"(?:AIza[0-9A-Za-z_\-]{16,}|AQ\.[0-9A-Za-z_\-]{16,})")
+DEFAULT_EXCLUDED_APPS = (
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keepassxc",
+    "dashlane",
+    "lastpass",
+    "protonpass",
+)
+
+MAX_APP_NOTE_APPS = 10
+MAX_NOTES_PER_APP = 5
+
+_SECRET_PATTERN = re.compile(
+    r"(?:AIza[0-9A-Za-z_\-]{16,}|AQ\.[0-9A-Za-z_\-]{16,}|sk-(?:ant-|or-v1-|proj-)?[0-9A-Za-z_\-]{16,})"
+)
+
+VENDOR_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "openai-compat": ("FREEFALL_OPENAI_API_KEY", "OPENAI_API_KEY"),
+    "ollama": ("OLLAMA_API_KEY",),
+    "lmstudio": ("LMSTUDIO_API_KEY",),
+    "vllm": ("VLLM_API_KEY", "OPENAI_API_KEY"),
+    "dexter": ("FREEFALL_DEXTER_KEY", "DEXTER_SERVER_KEY"),
+}
 
 
 class ConfigError(ValueError):
@@ -40,12 +165,12 @@ class AssistantSettings:
     wake_enabled: bool = False
     language: str = "auto"
     wake_phrase: str = DEFAULT_WAKE_PHRASE
-    wake_engine: str = "openwakeword"  # Single supported runtime engine: bundled hey_onyx v3 ONNX
+    wake_engine: str = "openwakeword"
     wake_sensitivity: float = 0.5
-    wake_threshold: float = 0.6  # v3 operating point: th0.6 k3, 0 FA/10min TV soak, 5/5 detection
+    wake_threshold: float = 0.6
     wake_consecutive_frames: int = 3
-    wake_profile: str = "strict"  # strict | legacy | commands (see assistant/voice/wake_tuning.py)
-    wake_voiceprint_mode: str = ""  # "" = preset default (strict: off) | off | veto | bypass
+    wake_profile: str = "strict"
+    wake_voiceprint_mode: str = ""
     input_device: str = ""
     hotkey: str = "ctrl+space"
     speak_replies: str = "voice_only"
@@ -56,7 +181,7 @@ class AssistantSettings:
     tts_speed: float = 1.0
     tts_python: str = ""
     default_mode: str = "dry-run"
-    cursor_speed: float = 1.0  # 0.25 (slow) .. 3.0 (fast) for assistant cursor glide
+    cursor_speed: float = 1.0
     confirm_countdown_s: int = 30
     max_task_steps: int = 25
     max_task_duration_s: float = 300.0
@@ -71,11 +196,36 @@ class GeminiSettings:
     decider_model: str = ""
     stt_model: str = ""
     live_model: str = ""
-    use_live: bool = False  # Phase 11.3: stays OFF unless spike passes acceptance
+    use_live: bool = False
     use_decider_model: bool = False
     max_frame_px: int = 1280
     jpeg_quality: int = 60
     daily_request_budget: int = 500
+
+
+@dataclass
+class FreefallSettings:
+    """Fused Freefall + DeskDive + Opensky + OpenDive + agent-desktop configuration."""
+
+    provider: str = "auto"  # auto | gemini:... | openai:... | anthropic:... | openrouter:... | deepseek:... | ollama:... | lmstudio:... | vllm:... | claudecode: | codex: | fake:demo
+    decider: str = "local"  # local | vendor:model
+    verifier: str = "local"  # local | vendor:model (DeskDive 5th role: post-action verification)
+    stt_backend: str = "auto"  # auto | whisper-local | provider
+    whisper_local_url: str = "http://127.0.0.1:8178/inference"
+    openai_base_url: str = ""
+    ollama_url: str = "http://127.0.0.1:11434/v1"
+    lmstudio_url: str = "http://127.0.0.1:1234/v1"
+    pointer_backend: str = "off"  # off | dexter
+    dexter_url: str = ""
+    streaming_lines: bool = True
+    strict_snapshot_refs: bool = True  # vercel-labs/agent-desktop @s<id>:e<n> stale-ref rejection
+    reject_on_human_activity: bool = True  # OpenDive pre-action human takeover staleness guard
+    exclude_hud_from_capture: bool = True  # DeskDive automatic HUD exclusion
+    accessibility_first: bool = False  # Fazm/Sai mode: UIA tree only unless vision fallback explicitly needed
+    assistive_pointer_tolerance: bool = False
+    runs_dir: str = "runs"
+    log_runs: bool = True
+    excluded_apps: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDED_APPS))
 
 
 @dataclass
@@ -84,6 +234,7 @@ class PrivacySettings:
     store_debug_frames: bool = False
     redact_otp: bool = True
     disclosure_accepted: bool = False
+    consented_services_hash: str = ""
 
 
 @dataclass
@@ -92,6 +243,8 @@ class AssistantConfig:
     gemini: GeminiSettings = field(default_factory=GeminiSettings)
     privacy: PrivacySettings = field(default_factory=PrivacySettings)
     devices: dict[str, str] = field(default_factory=dict)
+    freefall: FreefallSettings = field(default_factory=FreefallSettings)
+    app_notes: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,6 +252,8 @@ class AssistantConfig:
             "gemini": asdict(self.gemini),
             "privacy": asdict(self.privacy),
             "devices": dict(self.devices),
+            "freefall": asdict(self.freefall),
+            "app_notes": {k: list(v) for k, v in self.app_notes.items()},
         }
 
     def to_toml(self) -> str:
@@ -107,7 +262,9 @@ class AssistantConfig:
             ("assistant", asdict(self.assistant)),
             ("gemini", asdict(self.gemini)),
             ("privacy", asdict(self.privacy)),
+            ("freefall", asdict(self.freefall)),
             ("devices", dict(self.devices)),
+            ("app_notes", {k: list(v) for k, v in self.app_notes.items()}),
         ]
         for idx, (sec_name, mapping) in enumerate(sections):
             if idx:
@@ -134,6 +291,8 @@ def _format_toml_value(val: Any) -> str:
         return str(val)
     if isinstance(val, float):
         return f"{val:.4g}" if abs(val) < 1e6 else str(val)
+    if isinstance(val, (list, tuple)):
+        return "[" + ", ".join(_format_toml_value(x) for x in val) + "]"
     escaped = str(val).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     return f'"{escaped}"'
 
@@ -143,7 +302,7 @@ def _clamp_float(val: Any, default: float, lo: float, hi: float) -> float:
         num = float(val)
     except (TypeError, ValueError):
         return default
-    if num != num:  # NaN
+    if num != num:
         return default
     return max(lo, min(hi, num))
 
@@ -176,8 +335,29 @@ def _check_no_secrets(raw: dict[str, Any]) -> None:
             for k in sec_val:
                 if str(k).lower() in FORBIDDEN_SECRET_KEYS:
                     raise ConfigError(
-                        f"Secret field {k!r} must not be stored in config; use keyring or GEMINI_API_KEY env."
+                        f"Secret field {k!r} must not be stored in config; use keyring or provider API key env."
                     )
+
+
+def _normalize_app_notes(raw_notes: Any) -> dict[str, list[str]]:
+    if not isinstance(raw_notes, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for app, notes in raw_notes.items():
+        if len(out) >= MAX_APP_NOTE_APPS:
+            break
+        key = str(app).strip().lower()
+        if not key:
+            continue
+        if isinstance(notes, str):
+            items = [notes.strip()] if notes.strip() else []
+        elif isinstance(notes, (list, tuple)):
+            items = [str(x).strip()[:200] for x in notes if str(x).strip()]
+        else:
+            items = []
+        if items:
+            out[key] = items[:MAX_NOTES_PER_APP]
+    return out
 
 
 def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
@@ -189,6 +369,8 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
     g_raw = raw.get("gemini") if isinstance(raw.get("gemini"), dict) else {}
     p_raw = raw.get("privacy") if isinstance(raw.get("privacy"), dict) else {}
     d_raw = raw.get("devices") if isinstance(raw.get("devices"), dict) else {}
+    f_raw = raw.get("freefall") if isinstance(raw.get("freefall"), dict) else {}
+    n_raw = raw.get("app_notes") if isinstance(raw.get("app_notes"), dict) else {}
 
     lang = str(a_raw.get("language", "auto")).strip().lower()
     if lang not in VALID_LANGUAGES:
@@ -227,7 +409,10 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         tts_speed=_clamp_float(a_raw.get("tts_speed", 1.0), 1.0, 0.5, 2.0),
         tts_python=str(a_raw.get("tts_python", "")).strip(),
         default_mode=mode,
+        cursor_speed=_clamp_float(a_raw.get("cursor_speed", 1.0), 1.0, 0.25, 3.0),
         confirm_countdown_s=_clamp_int(a_raw.get("confirm_countdown_s", 30), 30, 5, 300),
+        max_task_steps=_clamp_int(a_raw.get("max_task_steps", 25), 25, 1, 50),
+        max_task_duration_s=_clamp_float(a_raw.get("max_task_duration_s", 300.0), 300.0, 10.0, 600.0),
         allow_terminal_tool=_as_bool(a_raw.get("allow_terminal_tool", False), False),
         master_switch_default_minutes=_clamp_int(a_raw.get("master_switch_default_minutes", 60), 60, 1, 1440),
     )
@@ -242,6 +427,7 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         decider_model=str(g_raw.get("decider_model", "")).strip(),
         stt_model=str(g_raw.get("stt_model", "")).strip(),
         live_model=str(g_raw.get("live_model", "")).strip(),
+        use_live=_as_bool(g_raw.get("use_live", False), False),
         use_decider_model=_as_bool(g_raw.get("use_decider_model", False), False),
         max_frame_px=_clamp_int(g_raw.get("max_frame_px", 1280), 1280, 320, 1920),
         jpeg_quality=_clamp_int(g_raw.get("jpeg_quality", 60), 60, 20, 95),
@@ -253,6 +439,46 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         store_debug_frames=_as_bool(p_raw.get("store_debug_frames", False), False),
         redact_otp=_as_bool(p_raw.get("redact_otp", True), True),
         disclosure_accepted=_as_bool(p_raw.get("disclosure_accepted", False), False),
+        consented_services_hash=str(p_raw.get("consented_services_hash", "")).strip(),
+    )
+
+    stt_backend = str(f_raw.get("stt_backend", "auto")).strip().lower()
+    if stt_backend not in VALID_STT_BACKENDS:
+        stt_backend = "auto"
+    pointer_backend = str(f_raw.get("pointer_backend", "off")).strip().lower()
+    if pointer_backend not in VALID_POINTER_BACKENDS:
+        pointer_backend = "off"
+    raw_excl = f_raw.get("excluded_apps", list(DEFAULT_EXCLUDED_APPS))
+    if isinstance(raw_excl, str):
+        excl_apps = [x.strip().lower() for x in raw_excl.split(",") if x.strip()]
+    elif isinstance(raw_excl, (list, tuple)):
+        excl_apps = [str(x).strip().lower() for x in raw_excl if str(x).strip()]
+    else:
+        excl_apps = list(DEFAULT_EXCLUDED_APPS)
+
+    freefall_cfg = FreefallSettings(
+        provider=str(f_raw.get("provider", "auto")).strip() or "auto",
+        decider=str(f_raw.get("decider", "local")).strip() or "local",
+        verifier=str(f_raw.get("verifier", "local")).strip() or "local",
+        stt_backend=stt_backend,
+        whisper_local_url=str(f_raw.get("whisper_local_url", "http://127.0.0.1:8178/inference")).strip()
+        or "http://127.0.0.1:8178/inference",
+        openai_base_url=str(f_raw.get("openai_base_url", "")).strip(),
+        ollama_url=str(f_raw.get("ollama_url", "http://127.0.0.1:11434/v1")).strip()
+        or "http://127.0.0.1:11434/v1",
+        lmstudio_url=str(f_raw.get("lmstudio_url", "http://127.0.0.1:1234/v1")).strip()
+        or "http://127.0.0.1:1234/v1",
+        pointer_backend=pointer_backend,
+        dexter_url=str(f_raw.get("dexter_url", "")).strip(),
+        streaming_lines=_as_bool(f_raw.get("streaming_lines", True), True),
+        strict_snapshot_refs=_as_bool(f_raw.get("strict_snapshot_refs", True), True),
+        reject_on_human_activity=_as_bool(f_raw.get("reject_on_human_activity", True), True),
+        exclude_hud_from_capture=_as_bool(f_raw.get("exclude_hud_from_capture", True), True),
+        accessibility_first=_as_bool(f_raw.get("accessibility_first", False), False),
+        assistive_pointer_tolerance=_as_bool(f_raw.get("assistive_pointer_tolerance", False), False),
+        runs_dir=str(f_raw.get("runs_dir", "runs")).strip() or "runs",
+        log_runs=_as_bool(f_raw.get("log_runs", True), True),
+        excluded_apps=excl_apps,
     )
 
     devices_cfg = {
@@ -266,6 +492,8 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         gemini=gemini_cfg,
         privacy=privacy_cfg,
         devices=devices_cfg,
+        freefall=freefall_cfg,
+        app_notes=_normalize_app_notes(n_raw),
     )
 
 
@@ -293,13 +521,11 @@ def save_config(cfg: AssistantConfig, path: Path | str | None = None) -> Path:
 
 
 def load_api_key(cfg: AssistantConfig | None = None) -> str | None:
-    """Reads the Gemini API key from OS keyring or an environment variable."""
     source = (cfg.gemini.key_source if cfg else "keyring").strip()
     if source.startswith("env:"):
         env_name = source[4:].strip() or "GEMINI_API_KEY"
         val = os.environ.get(env_name, "").strip()
         return val or None
-
     try:
         import keyring  # type: ignore
 
@@ -308,13 +534,48 @@ def load_api_key(cfg: AssistantConfig | None = None) -> str | None:
             return stored.strip()
     except Exception:
         pass
-
     fallback = os.environ.get("GEMINI_API_KEY", "").strip()
     return fallback or None
 
 
+def load_provider_api_key(vendor: str, cfg: AssistantConfig | None = None) -> str | None:
+    v = (vendor or "").strip().lower()
+    if v in ("gemini", "google"):
+        return load_api_key(cfg)
+    try:
+        import keyring  # type: ignore
+
+        stored = keyring.get_password(KEYRING_SERVICE, f"{v}_api_key")
+        if stored and stored.strip():
+            return stored.strip()
+    except Exception:
+        pass
+    for env_name in VENDOR_ENV_VARS.get(v, ()):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return val
+    return None
+
+
+def store_provider_api_key(vendor: str, api_key: str) -> bool:
+    v = (vendor or "gemini").strip().lower()
+    if v in ("gemini", "google"):
+        return store_api_key(api_key)
+    clean = (api_key or "").strip()
+    if not clean:
+        raise ValueError("API key must not be empty")
+    try:
+        import keyring  # type: ignore
+    except ImportError as exc:
+        env_hint = (VENDOR_ENV_VARS.get(v) or ("API_KEY",))[0]
+        raise RuntimeError(
+            f"The 'keyring' package is not installed. Set {env_hint} in your environment or install keyring."
+        ) from exc
+    keyring.set_password(KEYRING_SERVICE, f"{v}_api_key", clean)
+    return True
+
+
 def store_api_key(api_key: str) -> bool:
-    """Stores the Gemini API key in the OS credential store via keyring."""
     clean = (api_key or "").strip()
     if not clean:
         raise ValueError("API key must not be empty")
@@ -329,9 +590,8 @@ def store_api_key(api_key: str) -> bool:
 
 
 def redact_secret(text: str, secret: str | None = None) -> str:
-    """Masks known API key patterns and an explicit secret in logs/errors."""
     out = str(text or "")
     if secret and len(secret.strip()) >= 6:
         out = out.replace(secret.strip(), "[REDACTED]")
-    out = _GEMINI_KEY_PATTERN.sub("[REDACTED]", out)
+    out = _SECRET_PATTERN.sub("[REDACTED]", out)
     return out

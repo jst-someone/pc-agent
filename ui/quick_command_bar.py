@@ -30,7 +30,7 @@ class QuickCommandBar:
         self._built_theme: str | None = None
 
         self.target_var = tk.StringVar(value="pc")
-        self.mode_var = tk.StringVar(value="drive")
+        self.mode_var = tk.StringVar(value="background")
         self.prompt_var = tk.StringVar()
 
     def _ensure_built(self) -> None:
@@ -203,7 +203,7 @@ class QuickCommandBar:
             if self.ctrl.grant_ai_control():
                 if self.on_toast:
                     self.on_toast("AI Control granted for paired phone", "good")
-                self.root.after(80, self.refresh)
+                ui_call(self.root, self.refresh, delay_ms=80)
                 return
         self._open_full()
 
@@ -239,7 +239,7 @@ class QuickCommandBar:
         res = self.ctrl.run_assistant_task(
             txt,
             target=self.target_var.get().strip() or "pc",
-            mode="drive",
+            mode=(self.mode_var.get().strip() or "background"),
             scope="private",
         )
         if isinstance(res, dict) and res.get("error"):
@@ -249,7 +249,7 @@ class QuickCommandBar:
         else:
             self.prompt_var.set("")
             self.status_lbl.configure(text=f"Running: {txt[:110]}")
-        self.root.after(120, self.refresh)
+        ui_call(self.root, self.refresh, delay_ms=120)
 
     def refresh(self) -> None:
         if self.win is None or not self.win.winfo_exists():
@@ -261,6 +261,9 @@ class QuickCommandBar:
         except Exception:
             return
 
+        cfg_mode = str(snap.get("default_mode") or "").strip().lower()
+        if cfg_mode in ("dry-run", "background", "drive", "guide"):
+            self.mode_var.set(cfg_mode)
         sw = snap.get("master_switch") or {}
         enabled = bool(sw.get("enabled", False))
         rem = sw.get("remaining_s")
@@ -270,7 +273,7 @@ class QuickCommandBar:
             self.enable_btn.pack_forget()
         else:
             self.switch_badge.set_status("Switch: OFF", "warn")
-            if not self.enable_btn.winfo_ismapped():
+            if not self.enable_btn.winfo_manager():
                 self.enable_btn.pack(side="left", padx=(0, 6), after=self.switch_badge)
 
         vst = snap.get("voice") or (self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}) or {}

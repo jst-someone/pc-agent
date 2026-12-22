@@ -80,6 +80,10 @@ class WindowsPCNode(BaseNode):
         self._binding = info
         return info
 
+    def read_focused_text(self) -> str:
+        fn = getattr(self.uia, "read_focused_text", None)
+        return str(fn() or "") if callable(fn) else ""
+
     def _get_input_ctrl(self) -> Any:
         if self._input_ctrl is None:
             from input_control import InputController

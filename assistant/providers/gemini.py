@@ -11,10 +11,14 @@ import io
 import json
 import logging
 import re
+from collections.abc import AsyncIterator
 from typing import Any, Callable
 import wave
 
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional when running offline/local/CLI
+    httpx = None  # type: ignore[assignment]
 
 from assistant.config import AssistantConfig, load_api_key, redact_secret
 from assistant.providers.base import (
@@ -23,6 +27,7 @@ from assistant.providers.base import (
     ModelInfo,
     PlannerTurn,
     ProviderError,
+    StreamEvent,
     ToolCall,
     TranscriptionResult,
 )
@@ -166,7 +171,7 @@ class GeminiProvider(AssistantProvider):
         *,
         api_key: str | None = None,
         base_url: str = GEMINI_API_BASE,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: Any = None,
         timeout_s: float = 30.0,
         decider_timeout_s: float = 2.5,
         max_retries: int = 3,
@@ -196,7 +201,7 @@ class GeminiProvider(AssistantProvider):
             )
         return key
 
-    def _client(self, timeout: float) -> httpx.AsyncClient:
+    def _client(self, timeout: float) -> Any:
         return httpx.AsyncClient(
             base_url=self.base_url,
             timeout=httpx.Timeout(timeout),
@@ -259,13 +264,13 @@ class GeminiProvider(AssistantProvider):
                             retryable=False,
                         ) from err
                     raise
-            except httpx.TimeoutException as exc:
+            except (httpx.TimeoutException if httpx is not None else TimeoutError) as exc:
                 last_err = ProviderError(
                     self._safe_err(f"Gemini request timed out: {exc}", key),
                     code="timeout",
                     retryable=True,
                 )
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError if httpx is not None else OSError) as exc:
                 last_err = ProviderError(
                     self._safe_err(f"Gemini unreachable: {exc}", key),
                     code="unreachable",
@@ -452,6 +457,72 @@ class GeminiProvider(AssistantProvider):
             usage=usage,
             model_parts=model_parts,
         )
+
+
+    async def plan_stream(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        frames: list[bytes] | None = None,
+        model: str = "",
+    ) -> AsyncIterator[StreamEvent]:
+        key = self._get_api_key()
+        body: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": self._build_contents(messages, frames),
+            "generationConfig": {"temperature": 0.2},
+        }
+        if tools:
+            body["tools"] = [{
+                "functionDeclarations": [
+                    {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": _convert_schema_for_gemini(t.get("parameters", {"type": "object", "properties": {}})),
+                    }
+                    for t in tools
+                ]
+            }]
+        model_path = await self.resolve_model("planner", model)
+        headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+        chunks: list[dict[str, Any]] = []
+        line_buf = ""
+        try:
+            async with self._client(self.timeout_s) as client:
+                async with client.stream("POST", f"/{model_path}:streamGenerateContent?alt=sse", headers=headers, json=body) as resp:
+                    if resp.status_code >= 400:
+                        raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                        raise self._classify_http_error(resp.status_code, raw_err, key)
+                    async for raw_line in resp.aiter_lines():
+                        if not raw_line or not raw_line.startswith("data:"):
+                            continue
+                        payload = raw_line[5:].strip()
+                        if not payload or payload == "[DONE]":
+                            continue
+                        try:
+                            chunk = json.loads(payload)
+                        except json.JSONDecodeError:
+                            continue
+                        chunks.append(chunk)
+                        for cand in chunk.get("candidates", ()):
+                            for part in (cand.get("content") or {}).get("parts", ()):
+                                if isinstance(part, dict) and part.get("text") and not tools:
+                                    line_buf += str(part["text"])
+                                    while "\n" in line_buf:
+                                        completed, line_buf = line_buf.split("\n", 1)
+                                        if completed.strip():
+                                            yield StreamEvent(kind="line", line=completed.strip())
+        except ProviderError:
+            raise
+        except (httpx.TimeoutException if httpx is not None else TimeoutError) as exc:
+            raise ProviderError(self._safe_err(f"Gemini request timed out: {exc}", key), code="timeout", retryable=True) from exc
+        except (httpx.HTTPError if httpx is not None else OSError) as exc:
+            raise ProviderError(self._safe_err(f"Gemini unreachable: {exc}", key), code="unreachable", retryable=True) from exc
+        if line_buf.strip() and not tools:
+            yield StreamEvent(kind="line", line=line_buf.strip())
+        yield StreamEvent(kind="turn_done", turn=self._parse_planner_chunks(chunks))
 
     async def plan_step(
         self,

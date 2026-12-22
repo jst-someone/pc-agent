@@ -203,39 +203,67 @@ def compute_frame_thumb_hash(frame_bytes: bytes | None, *, sample_stride: int = 
     return h.hexdigest()[:16]
 
 
+def _coerce_uia_record(item: Any) -> UIAElementRecord:
+    """Normalizes UIAElementRecord, NodeElement, or dict into UIAElementRecord."""
+    if isinstance(item, UIAElementRecord):
+        return item
+    if isinstance(item, dict):
+        raw_rect = item.get("rect")
+        n = int(item.get("n", 0))
+        role = str(item.get("role", ""))
+        name = str(item.get("name", ""))
+        enabled = bool(item.get("enabled", True))
+        secure = bool(item.get("secure", False))
+        hwnd = int(item.get("hwnd", 0) or 0)
+        patterns = tuple(str(p) for p in (item.get("patterns") or ()))
+        aid = str(item.get("automation_id", "") or "")
+    else:
+        raw_rect = getattr(item, "rect", None)
+        n = int(getattr(item, "n", 0))
+        role = str(getattr(item, "role", ""))
+        name = str(getattr(item, "name", ""))
+        enabled = bool(getattr(item, "enabled", True))
+        secure = bool(getattr(item, "secure", False))
+        hwnd = int(getattr(item, "hwnd", 0) or 0)
+        patterns = tuple(str(p) for p in (getattr(item, "patterns", ()) or ()))
+        aid = str(getattr(item, "automation_id", "") or "")
+    if isinstance(raw_rect, dict):
+        x, y = int(raw_rect.get("x", 0)), int(raw_rect.get("y", 0))
+        w, h = int(raw_rect.get("w", 0)), int(raw_rect.get("h", 0))
+        rect = (x, y, x + w, y + h)
+    elif isinstance(raw_rect, (tuple, list)) and len(raw_rect) == 4:
+        rect = (int(raw_rect[0]), int(raw_rect[1]), int(raw_rect[2]), int(raw_rect[3]))
+    else:
+        rect = (0, 0, 0, 0)
+    return UIAElementRecord(
+        n=n, role=role, name=name, rect=rect, enabled=enabled,
+        secure=secure, hwnd=hwnd, patterns=patterns, automation_id=aid,
+    )
+
+
 def sanitize_uia_element(
-    record: UIAElementRecord,
+    record: Any,
     *,
     value: str = "",
     exclude_secure: bool = True,
+    redact_otp: bool = True,
 ) -> UiaElementView | None:
-    """Converts a UIAElementRecord to a safe UiaElementView, masking OTPs & secure fields."""
-    if is_sensitive_element(record):
+    """Converts a UIAElementRecord or NodeElement to a safe UiaElementView, masking OTPs & secure fields."""
+    rec = _coerce_uia_record(record)
+    if is_sensitive_element(rec):
         if exclude_secure:
             return None
         return UiaElementView(
-            n=record.n,
-            role=record.role,
-            name="[PASSWORD_FIELD]",
-            rect=record.rect,
-            enabled=record.enabled,
-            secure=True,
-            hwnd=record.hwnd,
-            patterns=(),
-            automation_id=record.automation_id,
-            value="",
+            n=rec.n, role=rec.role, name="[PASSWORD_FIELD]", rect=rec.rect,
+            enabled=rec.enabled, secure=True, hwnd=rec.hwnd, patterns=(),
+            automation_id=rec.automation_id, value="",
         )
     return UiaElementView(
-        n=record.n,
-        role=record.role,
-        name=_redact_text(record.name),
-        rect=record.rect,
-        enabled=record.enabled,
-        secure=False,
-        hwnd=record.hwnd,
-        patterns=record.patterns,
-        automation_id=record.automation_id,
-        value=_redact_text(value),
+        n=rec.n, role=rec.role,
+        name=_redact_text(rec.name) if redact_otp else rec.name,
+        rect=rec.rect, enabled=rec.enabled, secure=False, hwnd=rec.hwnd,
+        patterns=rec.patterns, automation_id=rec.automation_id,
+        value=_redact_text(value) if redact_otp else str(value or ""),
     )
 
 
@@ -244,7 +272,7 @@ def build_observation(
     window_title: str,
     process_name: str = "",
     hwnd: int = 0,
-    elements: Sequence[UIAElementRecord] = (),
+    elements: Sequence[Any] = (),
     element_values: dict[int, str] | None = None,
     focused_n: int | None = None,
     ocr_blocks: Sequence[OcrBlock] = (),
@@ -254,32 +282,30 @@ def build_observation(
     timestamp: float | None = None,
     url_or_tab_title: str = "",
     exclude_secure: bool = True,
+    redact_otp: bool = True,
     metadata: dict[str, Any] | None = None,
 ) -> Observation:
     """Builds a redacted, fingerprinted Observation snapshot.
 
     Password fields are excluded by default (`exclude_secure=True`) and OTP text
-    is redacted across titles, element names/values, and OCR blocks.
+    is redacted across titles, element names/values, and OCR blocks when `redact_otp=True`.
     """
     vals = element_values or {}
-    safe_title = _redact_text(window_title)
-    safe_url = _redact_text(url_or_tab_title)
+    safe_title = _redact_text(window_title) if redact_otp else str(window_title or "")
+    safe_url = _redact_text(url_or_tab_title) if redact_otp else str(url_or_tab_title or "")
 
     safe_elements: list[UiaElementView] = []
     focused_view: UiaElementView | None = None
-    for rec in elements:
-        view = sanitize_uia_element(
-            rec,
-            value=vals.get(rec.n, ""),
-            exclude_secure=exclude_secure,
-        )
+    for raw_el in elements:
+        rec = _coerce_uia_record(raw_el)
+        view = sanitize_uia_element(rec, value=vals.get(rec.n, ""), exclude_secure=exclude_secure, redact_otp=redact_otp)
         if view is None:
             continue
         safe_elements.append(view)
         if focused_n is not None and rec.n == focused_n:
             focused_view = view
 
-    safe_ocr = tuple(blk.redacted() for blk in ocr_blocks)
+    safe_ocr = tuple(blk.redacted() if redact_otp else blk for blk in ocr_blocks)
     el_tuple = tuple(safe_elements)
     uia_hash = compute_uia_hash(safe_title, process_name, el_tuple, focused_view)
     frame_hash = compute_frame_thumb_hash(frame_bytes)

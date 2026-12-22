@@ -909,7 +909,7 @@ def _on_assistant_hub_event(kind: str, payload: dict) -> None:
                     if st in ("stopped", "error") or (rec is not None and rec.mode not in ("guide", "dry-run")):
                         ov.clear()
                     elif hasattr(ov, "clear_after"):
-                        ov.clear_after(3.0)
+                        ov.clear_after(8.0)
                     else:
                         ov.clear()
             except Exception:
@@ -1200,7 +1200,7 @@ def _start_kill_switch(loop, hub: AssistantHub) -> None:
                 lambda: asyncio.create_task(hub.stop_all(reason="esc_twice", scope="escape"))
             ),
             on_user_takeover=lambda: loop.call_soon_threadsafe(
-                lambda: asyncio.create_task(hub.stop_all(reason="user_takeover", scope="user_input"))
+                lambda: asyncio.create_task(hub.pause_for_takeover(reason="user_takeover"))
             ),
         )
         if _started:
@@ -2387,6 +2387,8 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
             return {
                 "master_switch": hub.master_switch_state(),
                 "default_mode": str(getattr(hub.config.assistant, "default_mode", "dry-run") or "dry-run"),
+                "paused": hub.is_paused(),
+                "freefall": hub.get_freefall_settings(),
                 "wake_enabled": bool(getattr(hub.config.assistant, "wake_enabled", False)),
                 "cursor_speed": float(getattr(hub.config.assistant, "cursor_speed", 1.0)),
                 "budget": hub.budget.snapshot(),
@@ -2428,6 +2430,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
 
         def run_assistant_task(self, text: str, target: str = "pc", mode: str = "dry-run", scope: str = "private") -> dict:
             hub = get_or_create_assistant_hub()
+            loop.call_soon_threadsafe(hub.set_paused, False)
 
             async def _go():
                 global _pc_ai_session
@@ -2488,9 +2491,44 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
             asyncio.run_coroutine_threadsafe(_go(), loop)
             return {"ok": True}
 
+        def set_assistant_paused(self, paused: bool) -> bool:
+            hub = get_or_create_assistant_hub()
+            loop.call_soon_threadsafe(hub.set_paused, bool(paused))
+            return bool(paused)
+
         def stop_assistant(self):
             hub = get_or_create_assistant_hub()
+            loop.call_soon_threadsafe(hub.set_paused, False)
             asyncio.run_coroutine_threadsafe(hub.stop_all(reason="pc_ui_stop"), loop)
+
+        def get_freefall_settings(self) -> dict:
+            hub = get_or_create_assistant_hub()
+            return hub.get_freefall_settings()
+
+        def save_freefall_settings(self, updates: dict, api_key: str = "", api_vendor: str = "") -> dict:
+            hub = get_or_create_assistant_hub()
+            if api_key.strip():
+                try:
+                    from assistant.config import store_provider_api_key
+
+                    store_provider_api_key(api_vendor or "gemini", api_key.strip())
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
+            res = hub.update_freefall_settings(dict(updates or {}), persist=True)
+            return {"ok": True, "settings": res}
+
+        def set_assistant_mode(self, mode: str) -> str:
+            hub = get_or_create_assistant_hub()
+            m = str(mode or "background").strip().lower()
+            if m in ("dry-run", "background", "drive", "guide"):
+                hub.config.assistant.default_mode = m
+                if _pc_ai_session is not None:
+                    _pc_ai_session.mode = m
+                try:
+                    save_assistant_config(hub.config, DEFAULT_CONFIG_PATH)
+                except Exception:
+                    pass
+            return str(hub.config.assistant.default_mode)
 
         def set_cursor_speed(self, speed: float) -> float:
             hub = get_or_create_assistant_hub()
@@ -2546,7 +2584,9 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                     if enabled:
                         if not hub.is_master_enabled():
                             return {"ok": False, "error": "Enable AI Control before starting wake listening."}
-                        pipe = _build_pc_voice_pipeline(require_wake_model=True)
+                        pipe = _build_pc_voice_pipeline(require_wake_model=False)
+                        if getattr(pipe, "wake_unavailable", False):
+                            return {"ok": False, "error": "Wake model/mic unavailable — Push-to-Talk (Ctrl+Space / Talk) is ready."}
                         await pipe.start()
                         want = True
                     else:

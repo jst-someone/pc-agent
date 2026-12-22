@@ -47,6 +47,8 @@ def resolve_assistant_state(
         return ("Acting", "info")
     if vs == "capturing":
         return ("Listening", "info")
+    if ls == "paused":
+        return ("Paused", "warn")
     if ls == "stopped":
         return ("Stopped", "warn")
     if ls == "error" or vs == "error":
@@ -575,6 +577,7 @@ class ActivityAndTranscriptCard(ModernCard):
             "planning": "info",
             "running": "info",
             "waiting_confirm": "warn",
+            "paused": "warn",
             "stopped": "warn",
             "error": "bad",
         }
@@ -694,6 +697,28 @@ def install_declutter_controls(page: Any) -> None:
     spd_val_lbl.pack(side="left")
     spd_row.pack(fill="x", padx=px(4, p), pady=(0, px(6, p)))
     page._cursor_speed_row = spd_row
+    ff_bar = tk.Frame(page.status_card, bg=pal.CARD)
+    ff_bar.pack(fill="x", pady=(px(8, p), 0))
+    tk.Label(ff_bar, text="Mode:", bg=pal.CARD, fg=pal.MUTED, font=theme_mgr.font(8, bold=True)).pack(side="left", padx=(0, px(6, p)))
+    mode_btns: dict[str, Any] = {}
+    for m_key, m_lbl in (("background", "Background"), ("dry-run", "Dry-run"), ("drive", "Drive"), ("guide", "Guide")):
+        b = SecondaryButton(ff_bar, m_lbl, lambda mk=m_key: page._select_freefall_mode(mk), padx=9, pady=3, size=8)
+        b.pack(side="left", padx=(0, px(4, p)))
+        mode_btns[m_key] = b
+    page._mode_pill_btns = mode_btns
+
+    def _sync_mode_pills(active_m: str) -> None:
+        for k, btn in mode_btns.items():
+            try:
+                btn.set_variant("primary" if k == active_m else "secondary")
+            except Exception:
+                pass
+
+    page._sync_mode_pills = _sync_mode_pills
+    page.engine_btn = SecondaryButton(ff_bar, "⚡ Engine", page._open_freefall_settings, padx=10, pady=3, size=8, tooltip="Configure Multi-Provider Engine (Freefall + DeskDive + CLI)")
+    page.engine_btn.pack(side="right")
+    _sync_mode_pills(page.mode_var.get().strip() or "background")
+
     apply_assistant_declutter(page, expanded=False)
 
 
@@ -725,7 +750,22 @@ def apply_assistant_declutter(page: Any, *, expanded: bool) -> None:
         out_hdr = getattr(out_card, "_out_hdr", None)
         if out_hdr is not None:
             if expanded:
-                out_hdr.pack(fill="x", pady=(0, px(10, page.parent)), before=out_card.tl_panel)
+                anchor_panel = next(
+                    (
+                        pnl
+                        for pnl in (
+                            getattr(out_card, "tl_panel", None),
+                            getattr(out_card, "feed_panel", None),
+                            getattr(out_card, "diag_panel", None),
+                        )
+                        if pnl is not None and pnl.winfo_manager() == "pack"
+                    ),
+                    None,
+                )
+                if anchor_panel is not None:
+                    out_hdr.pack(fill="x", pady=(0, px(10, page.parent)), before=anchor_panel)
+                else:
+                    out_hdr.pack(fill="x", pady=(0, px(10, page.parent)))
             else:
                 out_hdr.pack_forget()
     if expanded:
@@ -784,7 +824,10 @@ def open_wake_onboarding_dialog(
                         mic_var.set(ch)
                         break
 
-        run_bg(dlg, lambda: ctrl.list_audio_inputs() or [], on_done=_apply_mics, name="list-audio-inputs")
+        try:
+            _apply_mics(ctrl.list_audio_inputs() or [])
+        except Exception:
+            run_bg(dlg, lambda: ctrl.list_audio_inputs() or [], on_done=_apply_mics, name="list-audio-inputs")
 
     lvl_row = tk.Frame(dlg, bg=p.SURFACE)
     lvl_row.pack(fill="x", padx=pad_x, pady=(0, px(8, dlg)))
@@ -1027,3 +1070,154 @@ def format_audit_lines(rows: list[dict[str, Any]]) -> str:
         f"{str(r.get('ts', ''))[11:19]} [{r.get('event', '')}] ({r.get('decision', '-')}/{r.get('risk', '-')}) {r.get('summary', '')}"
         for r in reversed(rows)
     )
+
+
+def handle_freefall_mode_select(page: Any, mode: str) -> None:
+    m = (mode or "background").strip().lower()
+    if m not in ("background", "dry-run", "drive", "guide"):
+        return
+    page.mode_var.set(m)
+    if hasattr(page.ctrl, "set_assistant_mode"):
+        page.ctrl.set_assistant_mode(m)
+    if hasattr(page, "_sync_mode_pills"):
+        page._sync_mode_pills(m)
+    page.on_toast(f"Mode: {m}", "good")
+    page._safe_after_refresh(80)
+
+
+def sync_freefall_header_state(page: Any, snap: dict[str, Any], cur_mode: str) -> None:
+    if hasattr(page, "_sync_mode_pills"):
+        page._sync_mode_pills(cur_mode)
+    if hasattr(page, "engine_btn"):
+        ff_info = snap.get("freefall") if isinstance(snap.get("freefall"), dict) else {}
+        prov_lbl = str(ff_info.get("active_provider") or ff_info.get("provider") or "auto")[:24]
+        page.engine_btn.set_text(f"⚡ {prov_lbl}")
+
+
+def confirm_enable_if_switch_off(page: Any) -> bool:
+    """Prompts 1-click enable (plus Freefall v0.3.0 pre-frame service consent) if Master Switch is OFF."""
+    from tkinter import messagebox as _mb
+
+    try:
+        snap = page.ctrl.get_assistant_snapshot() if hasattr(page.ctrl, "get_assistant_snapshot") else {}
+        sw_map = snap.get("master_switch") if isinstance(snap, dict) and isinstance(snap.get("master_switch"), dict) else {}
+        is_enabled = bool(sw_map.get("enabled", snap.get("enabled", False))) if isinstance(snap, dict) else False
+        if snap and not is_enabled and page.parent.winfo_viewable():
+            if _mb.askyesno("Enable AI Assistant?", "AI Control is currently OFF. Turn it ON for 1 hour and run your command now?"):
+                page._set_switch(True, 60)
+                return True
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def ensure_pre_frame_consent(parent: tk.Misc) -> bool:
+    """Freefall v0.3.0 consent gate: names every hosted service receiving screen/text/audio before frame 1."""
+    from tkinter import messagebox as _mb
+
+    try:
+        from assistant.config import load_config, save_config
+        from assistant.privacy_consent import build_consent_disclosure, requires_first_frame_consent
+
+        cfg = load_config()
+        if not requires_first_frame_consent(cfg):
+            return True
+        if not parent.winfo_viewable():
+            return True
+        disc = build_consent_disclosure(cfg)
+        if _mb.askyesno("AI Assistant Privacy & Hosted Services Consent", disc.summary_text + "\n\nAccept and continue?"):
+            cfg.privacy.disclosure_accepted = True
+            cfg.privacy.consented_services_hash = disc.digest
+            save_config(cfg)
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def open_freefall_settings_dialog(parent: tk.Misc, ctrl: Any, *, on_toast: Callable[[str, str], None], on_refresh: Callable[[], None]) -> tk.Toplevel:
+    """Fused Freefall + DeskDive + Open-Skydive multi-provider, decider, whisper-local, and privacy modal."""
+    p = theme_mgr.palette
+    cur = ctrl.get_freefall_settings() if hasattr(ctrl, "get_freefall_settings") else {}
+    dlg = tk.Toplevel(parent)
+    dlg.title("Freefall Assistant Engine & Privacy")
+    dlg.configure(bg=p.SURFACE)
+    dlg.transient(parent.winfo_toplevel())
+    pad_x = px(18, dlg)
+    lbl_w = 16
+
+    tk.Label(dlg, text="Fused Assistant Engine (Multi-Provider · Streaming · Privacy)", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(11, bold=True)).pack(anchor="w", padx=pad_x, pady=(px(14, dlg), px(8, dlg)))
+
+    def _row(label: str) -> tk.Frame:
+        r = tk.Frame(dlg, bg=p.SURFACE)
+        r.pack(fill="x", padx=pad_x, pady=(0, px(6, dlg)))
+        tk.Label(r, text=label, bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9, bold=True), width=lbl_w, anchor="w").pack(side="left")
+        return r
+
+    prov_var = tk.StringVar(value=str(cur.get("provider") or "auto"))
+    ttk.Combobox(_row("Planner Provider"), textvariable=prov_var, values=("auto", "gemini:gemini-2.5-flash", "openai:gpt-4o-mini", "anthropic:claude-sonnet-4-5", "openrouter:openai/gpt-4o-mini", "deepseek:deepseek-chat", "ollama:qwen2.5vl:latest", "lmstudio:local-model", "claudecode:", "codex:", "fake:demo")).pack(side="left", fill="x", expand=True)
+
+    dec_var = tk.StringVar(value=str(cur.get("decider") or "local"))
+    ttk.Combobox(_row("Fast Decider"), textvariable=dec_var, values=("local", "gemini:gemini-2.5-flash-lite", "openai:gpt-4o-mini", "ollama:qwen2.5:3b")).pack(side="left", fill="x", expand=True)
+
+    stt_var = tk.StringVar(value=str(cur.get("stt_backend") or "auto"))
+    ttk.Combobox(_row("Voice STT"), textvariable=stt_var, values=("auto", "whisper-local", "provider"), state="readonly").pack(side="left", fill="x", expand=True)
+
+    whisper_var = tk.StringVar(value=str(cur.get("whisper_local_url") or "http://127.0.0.1:8178/inference"))
+    tk.Entry(_row("Whisper-Local URL"), textvariable=whisper_var, bg=p.SURFACE_ALT, fg=p.FG, insertbackground=p.FG, font=theme_mgr.font(9)).pack(side="left", fill="x", expand=True)
+
+    base_url_var = tk.StringVar(value=str(cur.get("openai_base_url") or ""))
+    tk.Entry(_row("Custom Base URL"), textvariable=base_url_var, bg=p.SURFACE_ALT, fg=p.FG, insertbackground=p.FG, font=theme_mgr.font(9)).pack(side="left", fill="x", expand=True)
+
+    dexter_var = tk.StringVar(value=str(cur.get("dexter_url") or ""))
+    tk.Entry(_row("Dexter Pointer WS"), textvariable=dexter_var, bg=p.SURFACE_ALT, fg=p.FG, insertbackground=p.FG, font=theme_mgr.font(9)).pack(side="left", fill="x", expand=True)
+
+    excl_var = tk.StringVar(value=", ".join(cur.get("excluded_apps") or []))
+    tk.Entry(_row("Excluded Apps"), textvariable=excl_var, bg=p.SURFACE_ALT, fg=p.FG, insertbackground=p.FG, font=theme_mgr.font(9)).pack(side="left", fill="x", expand=True)
+
+    key_vendor_var = tk.StringVar(value="gemini")
+    key_var = tk.StringVar(value="")
+    key_row = _row("Save API Key")
+    ttk.Combobox(key_row, textvariable=key_vendor_var, values=("gemini", "openai", "anthropic", "openrouter", "deepseek"), width=11, state="readonly").pack(side="left", padx=(0, px(6, dlg)))
+    tk.Entry(key_row, textvariable=key_var, show="•", bg=p.SURFACE_ALT, fg=p.FG, insertbackground=p.FG, font=theme_mgr.font(9)).pack(side="left", fill="x", expand=True)
+
+    stream_var = tk.BooleanVar(value=bool(cur.get("streaming_lines", True)))
+    tk.Checkbutton(dlg, text="Stream & execute planner commands line-by-line (Freefall)", variable=stream_var, bg=p.SURFACE, fg=p.FG, selectcolor=p.SURFACE_ALT, activebackground=p.SURFACE, font=theme_mgr.font(8)).pack(anchor="w", padx=pad_x, pady=(px(4, dlg), px(2, dlg)))
+
+    stale_var = tk.BooleanVar(value=bool(cur.get("reject_on_human_activity", True)))
+    tk.Checkbutton(dlg, text="Abort stale actions immediately on human mouse/key takeover (OpenDive)", variable=stale_var, bg=p.SURFACE, fg=p.FG, selectcolor=p.SURFACE_ALT, activebackground=p.SURFACE, font=theme_mgr.font(8)).pack(anchor="w", padx=pad_x, pady=(0, px(2, dlg)))
+
+    a11y_var = tk.BooleanVar(value=bool(cur.get("accessibility_first", False)))
+    tk.Checkbutton(dlg, text="Accessibility-first privacy mode (UIA tree only, no cloud screenshots)", variable=a11y_var, bg=p.SURFACE, fg=p.FG, selectcolor=p.SURFACE_ALT, activebackground=p.SURFACE, font=theme_mgr.font(8)).pack(anchor="w", padx=pad_x, pady=(0, px(10, dlg)))
+
+    bar = tk.Frame(dlg, bg=p.SURFACE)
+    bar.pack(fill="x", padx=pad_x, pady=(0, px(14, dlg)))
+
+    def _save() -> None:
+        updates = {
+            "provider": prov_var.get().strip() or "auto",
+            "decider": dec_var.get().strip() or "local",
+            "stt_backend": stt_var.get().strip() or "auto",
+            "whisper_local_url": whisper_var.get().strip(),
+            "openai_base_url": base_url_var.get().strip(),
+            "dexter_url": dexter_var.get().strip(),
+            "pointer_backend": "dexter" if dexter_var.get().strip() else "off",
+            "excluded_apps": excl_var.get().strip(),
+            "streaming_lines": bool(stream_var.get()),
+            "reject_on_human_activity": bool(stale_var.get()),
+            "accessibility_first": bool(a11y_var.get()),
+        }
+        if hasattr(ctrl, "save_freefall_settings"):
+            res = ctrl.save_freefall_settings(updates, api_key=key_var.get().strip(), api_vendor=key_vendor_var.get().strip())
+            if isinstance(res, dict) and res.get("error"):
+                on_toast(str(res["error"]), "warn")
+                return
+        on_toast(f"Engine saved ({updates['provider']})", "good")
+        on_refresh()
+        dlg.destroy()
+
+    PrimaryButton(bar, "Save Engine", _save, padx=14, pady=6, size=9).pack(side="left")
+    SecondaryButton(bar, "Cancel", dlg.destroy, padx=12, pady=6, size=9).pack(side="right")
+    auto_size_dialog(dlg, parent.winfo_toplevel(), min_w=490, min_h=410, resizable=True, bind_esc=True)
+    return dlg

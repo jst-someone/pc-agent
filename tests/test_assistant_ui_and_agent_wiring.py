@@ -151,7 +151,7 @@ class AssistantUIAndTrayTests(unittest.TestCase):
             # Prompt submit & stop (UI runs live in drive mode directly)
             page.prompt_var.set("What is my laptop battery?")
             page._submit_prompt()
-            self.assertEqual(ctrl.submitted[-1], ("What is my laptop battery?", "pc", "drive", "private"))
+            self.assertEqual(ctrl.submitted[-1], ("What is my laptop battery?", "pc", "background", "private"))
             page._stop_all()
             self.assertEqual(ctrl.stops, 1)
 

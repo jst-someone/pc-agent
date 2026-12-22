@@ -180,6 +180,12 @@ class ScrollableFrame:
 
     def _on_wheel(self, e):
         try:
+            if not self.canvas.winfo_exists():
+                return
+            # Avoid stealing scroll events when the pointer is over an inner scrollable Text/Listbox/Treeview
+            w = getattr(e, "widget", None)
+            if w is not None and w is not self.canvas and w.winfo_class() in ("Text", "Listbox", "Treeview"):
+                return
             first, last = self.canvas.yview()
             if float(first) <= 0.0 and float(last) >= 1.0:
                 return

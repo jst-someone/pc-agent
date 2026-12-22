@@ -605,6 +605,18 @@ class PCMonitor:
         raw = (target or "").strip()
         if not raw:
             return False, "Missing app target"
+        m_folder = re.match(
+            r"^(?:(?:file\s+)?explorer\s*(?:and\s+(?:go\s+to|open)|to|>|->|:|-|\s)\s*)?(downloads|documents|desktop|pictures|music|videos)(?:\s+folder)?$",
+            raw,
+            re.IGNORECASE,
+        )
+        if m_folder and sys.platform == "win32":
+            folder_name = m_folder.group(1).capitalize()
+            folder_path = Path.home() / folder_name
+            if folder_path.is_dir():
+                subprocess.Popen(["explorer.exe", str(folder_path)], creationflags=_NO_WINDOW)
+                self.activity.record("app_launch", f"Opened {folder_name} folder", device)
+                return True, f"Opened {folder_name} in File Explorer"
         cleaned = self._clean_app_query(raw)
         catalog = self.list_installed_apps()
         chosen = self._match_catalog_app(raw, catalog)

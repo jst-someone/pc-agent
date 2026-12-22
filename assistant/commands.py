@@ -391,16 +391,18 @@ def parse_command_line(
         return ParsedCommand(raw=raw, verb=verb, args=(label,), element=elem, coords=coords, text=label, is_guide=True)
 
     if verb == "circle":
-        if len(rest) != 3:
-            raise CommandParseError("circle requires X Y R")
+        if len(rest) not in (3, 4):
+            raise CommandParseError("circle requires X Y R [label]")
         c = tuple(_parse_int(rest[i][0], f"arg{i}", min_val=0) for i in range(3))
-        return ParsedCommand(raw=raw, verb=verb, args=c, coords=c, is_guide=True)
+        lbl = rest[3][0] if len(rest) == 4 else ""
+        return ParsedCommand(raw=raw, verb=verb, args=c, coords=c, text=lbl, is_guide=True)
 
     if verb in ("arrow", "highlight"):
-        if len(rest) != 4:
-            raise CommandParseError(f"{verb} requires 4 integer arguments")
+        if len(rest) not in (4, 5):
+            raise CommandParseError(f"{verb} requires 4 integer arguments [optional label]")
         c = tuple(_parse_int(rest[i][0], f"arg{i}", min_val=0) for i in range(4))
-        return ParsedCommand(raw=raw, verb=verb, args=c, coords=c, is_guide=True)
+        lbl = rest[4][0] if len(rest) == 5 else ""
+        return ParsedCommand(raw=raw, verb=verb, args=c, coords=c, text=lbl, is_guide=True)
 
     raise CommandParseError(f"Unhandled verb: {verb!r}")
 

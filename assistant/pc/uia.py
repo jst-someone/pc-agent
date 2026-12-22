@@ -65,6 +65,10 @@ class UIABackend(ABC):
     def verify_element(self, snap: UIAElementRecord) -> tuple[bool, str]:
         """Re-validates element state right before acting. Returns `(ok, error_code)`."""
 
+    def read_focused_text(self) -> str:
+        """Reads current text in the focused non-password input control."""
+        return ""
+
     @abstractmethod
     def act_on_element(
         self,
@@ -92,7 +96,14 @@ class FakeUIABackend(UIABackend):
         ]
         self.actions: list[tuple[str, int, str]] = []
         self.values: dict[int, str] = {}
+        self.focused_n: int | None = 1
         self.stale_ids: set[int] = set()
+
+    def read_focused_text(self) -> str:
+        if self.focused_n is None:
+            return ""
+        el = next((e for e in self.elements if e.n == self.focused_n), None)
+        return "" if (el is None or el.secure) else str(self.values.get(self.focused_n, ""))
 
     def get_foreground_info(self) -> tuple[str, int]:
         return self.foreground_app, self.foreground_hwnd
@@ -127,6 +138,7 @@ class FakeUIABackend(UIABackend):
             return False, "noop", err, f"Element #{snap.n} blocked ({err})"
         self.actions.append((action, snap.n, value))
         if action == "set_value":
+            self.focused_n = snap.n
             self.values[snap.n] = value
             # Mirror typical search box update if Button #2 follows
             return True, "ax-value", "", f"Set value on #{snap.n}"
@@ -136,6 +148,7 @@ class FakeUIABackend(UIABackend):
                 self.mutate_element(3, name=f"Result: {q}")
             return True, "ax-press", "", f"Invoked #{snap.n} ({snap.name})"
         if action == "focus":
+            self.focused_n = snap.n
             return True, "ax-focus", "", f"Focused #{snap.n}"
         if action == "scroll":
             return True, "ax-press", "", f"Scrolled #{snap.n}"
@@ -144,6 +157,21 @@ class FakeUIABackend(UIABackend):
 
 class WindowsUIABackend(UIABackend):
     """Real Windows UI Automation backend (lazy-imports `uiautomation` on worker calls)."""
+
+    def read_focused_text(self) -> str:
+        if sys.platform != "win32":
+            return ""
+        try:
+            import uiautomation as auto  # type: ignore
+            ctrl = auto.GetFocusedControl()
+            if ctrl is None or getattr(ctrl, "IsPassword", False):
+                return ""
+            vp = ctrl.GetValuePattern()
+            if vp is not None and getattr(vp, "Value", None) is not None:
+                return str(vp.Value)
+        except Exception:
+            pass
+        return ""
 
     def get_foreground_info(self) -> tuple[str, int]:
         if sys.platform != "win32":

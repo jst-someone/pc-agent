@@ -18,7 +18,12 @@ from ui.pages.assistant_parts import (
     build_perm_warn_banner,
     compute_ai_control_mismatch,
     format_audit_lines,
+    confirm_enable_if_switch_off,
+    ensure_pre_frame_consent,
+    handle_freefall_mode_select,
+    open_freefall_settings_dialog,
     open_wake_onboarding_dialog,
+    sync_freefall_header_state,
 )
 from ui.theme import SPACE_MD, SPACE_SM, px, theme_mgr
 from ui.threading_utils import run_bg, ui_call
@@ -42,13 +47,9 @@ class AssistantPage:
 
         self._confirm_dlg: tk.Toplevel | None = None
         self._active_confirm_id: str | None = None
-        self._confirm_deadline_sec: int = 0
-        self._confirm_timer_id: str | None = None
-        self._sw_countdown_id: str | None = None
-        self._last_scope: str = "private"
-        self._mismatch_device_ids: list[str] = []
-        self._mode_synced_from_config: bool = False
-        self._more_expanded: bool = False
+        self._confirm_deadline_sec, self._confirm_timer_id, self._sw_countdown_id = 0, None, None
+        self._last_scope, self._mismatch_device_ids = "private", []
+        self._mode_synced_from_config = self._more_expanded = False
         parent.bind("<Destroy>", self._on_destroy, add="+")
         parent.bind("<F5>", lambda _e: self.refresh(), add="+")
 
@@ -116,25 +117,24 @@ class AssistantPage:
         self.diag_box = self._out_card.diag_box
 
         # 3. Minimal Composer Row (always visible on one screen!) + inline Mic/Talk button
-        self.composer_card = CommandComposerCard(
-            self.body,
-            on_submit=self._submit_prompt,
-            on_quick_prompt=self._use_quick_prompt,
-            on_scope_selected=self._on_scope_selected,
+        cc = CommandComposerCard(
+            self.body, on_submit=self._submit_prompt,
+            on_quick_prompt=self._use_quick_prompt, on_scope_selected=self._on_scope_selected,
         )
-        self.composer_card.pack(fill="x", padx=pad_x, pady=(0, SPACE_SM))
-        self.target_var = self.composer_card.target_var
-        self.target_combo = self.composer_card.target_combo
-        self.mode_var = self.composer_card.mode_var
-        self.scope_var = self.composer_card.scope_var
-        self.scope_combo = self.composer_card.scope_combo
-        self.prompt_var = self.composer_card.prompt_var
-        self.prompt_entry = self.composer_card.prompt_entry
-        self._get_prompt_text = self.composer_card.get_prompt_text
-        self.run_btn = self.composer_card.run_btn
-        self._run_hint_lbl = self.composer_card.run_hint_lbl
+        self.composer_card = cc
+        cc.pack(fill="x", padx=pad_x, pady=(0, SPACE_SM))
+        self.target_var, self.target_combo = cc.target_var, cc.target_combo
+        self.mode_var, self.scope_var, self.scope_combo = cc.mode_var, cc.scope_var, cc.scope_combo
+        self.prompt_var, self.prompt_entry = cc.prompt_var, cc.prompt_entry
+        self._get_prompt_text, self.run_btn, self._run_hint_lbl = cc.get_prompt_text, cc.run_btn, cc.run_hint_lbl
         install_declutter_controls(self)
         self.refresh()
+
+    def _select_freefall_mode(self, mode: str) -> None:
+        handle_freefall_mode_select(self, mode)
+
+    def _open_freefall_settings(self) -> None:
+        open_freefall_settings_dialog(self.parent, self.ctrl, on_toast=self.on_toast, on_refresh=lambda: self._safe_after_refresh(100))
 
     def toggle_more_drawer(self, expanded: bool | None = None) -> bool:
         self._more_expanded = (not self._more_expanded) if expanded is None else bool(expanded)
@@ -176,27 +176,7 @@ class AssistantPage:
         ActivityAndTranscriptCard.set_text(box, content)
 
     def _ensure_pc_disclosure(self) -> bool:
-        try:
-            from assistant.config import load_config, save_config
-            cfg = load_config()
-            if getattr(cfg.privacy, "disclosure_accepted", False):
-                return True
-            if not self.parent.winfo_viewable():
-                return True
-            ok = messagebox.askyesno(
-                "AI Assistant Privacy Disclosure",
-                "• Wake-word detection runs locally on your PC — no audio is uploaded until wake or Push-to-Talk.\n"
-                "• Voice clips, prompt text, and requested screen elements/frames are sent directly to Google Gemini using your own API key.\n"
-                "• Password fields and OTP codes are redacted locally, and Esc twice or Stop halts any action.\n\n"
-                "Accept and continue?",
-            )
-            if ok:
-                cfg.privacy.disclosure_accepted = True
-                save_config(cfg)
-                return True
-            return False
-        except Exception:
-            return True
+        return ensure_pre_frame_consent(self.parent)
 
     def _on_scope_selected(self) -> None:
         chosen = self.scope_var.get().strip() or "private"
@@ -304,11 +284,13 @@ class AssistantPage:
         if not hasattr(self.ctrl, "run_assistant_task"):
             self.on_toast("Assistant hub unavailable", "warn")
             return
+        if not confirm_enable_if_switch_off(self):
+            return
         self._select_output_tab("timeline")
         res = self.ctrl.run_assistant_task(
             txt,
             target=self.target_var.get().strip(),
-            mode="drive",
+            mode=(self.mode_var.get().strip() or "background"),
             scope=self.scope_var.get().strip() or "private",
         )
         if isinstance(res, dict) and (res.get("error") or res.get("ok") is False):
@@ -452,21 +434,25 @@ class AssistantPage:
         vst = snap.get("voice") or (self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}) or {}
         if not self._mode_synced_from_config:
             self._mode_synced_from_config = True
-            self.mode_var.set("drive")
+            cfg_mode = str(snap.get("default_mode") or "background").strip().lower()
+            self.mode_var.set(cfg_mode if cfg_mode in ("dry-run", "background", "drive", "guide") else "background")
+        cur_mode = self.mode_var.get().strip() or "background"
         enabled, needs_cd = self.status_card.update_state(
-            snap,
-            vst,
-            mode="drive",
-            scope=self.scope_var.get().strip() or "private",
+            snap, vst, mode=cur_mode, scope=self.scope_var.get().strip() or "private",
             confirm_active=self._active_confirm_id is not None,
         )
         self._schedule_switch_countdown(needs_cd)
+        if hasattr(self, "pause_btn"):
+            sp = bool(snap.get("paused", False)) or str((snap.get("latest_task") or {}).get("state") or "") == "paused"
+            self._paused = sp
+            self.pause_btn.set_text("Resume" if sp else "Pause")
         self.voice_card.update_state(vst)
         targets = list(snap.get("targets") or ["pc"])
         self.target_combo.configure(values=tuple(targets))
         if self.target_var.get() not in targets and targets:
             self.target_var.set(targets[0])
         self.composer_card._update_summary()
+        sync_freefall_header_state(self, snap, cur_mode)
         feed_rows = snap.get("audit")
         if feed_rows is None and hasattr(self.ctrl, "get_assistant_audit"):
             try:

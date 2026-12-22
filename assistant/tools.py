@@ -1173,8 +1173,37 @@ async def _dispatch_android_tool(ctx: ToolContext, tool_name: str, args: dict[st
     )
 
 
+async def _tool_phone_status(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
+    link = _require_link(ctx)
+    if not link.connected:
+        return ToolResult(ok=False, error="phone_disconnected", message="Phone is not connected.")
+    st = dict(link.status or {})
+    if st.get("battery") is None and hasattr(link, "refresh_status"):
+        try:
+            link.refresh_status()
+            for _ in range(10):
+                await asyncio.sleep(0.15)
+                if (link.status or {}).get("battery") is not None:
+                    st = dict(link.status or {})
+                    break
+        except Exception:
+            pass
+    bat = st.get("battery")
+    if bat is None:
+        return ToolResult(ok=False, error="phone_status_unavailable", message="Phone status not yet reported; open PC Helper on your phone and wait 1 second.")
+    chg_txt = " (charging)" if st.get("charging") else " (on battery)"
+    summary = f"{st.get('model') or 'Android phone'}: battery {bat}%{chg_txt}, network {st.get('network') or 'unknown'}, DND {'on' if st.get('dnd') else 'off'}."
+    return ToolResult(ok=True, data=st, message=summary)
+
+
 async def _tool_phone_launch_app(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
-    return await _dispatch_android_tool(ctx, "phone_launch_app", args)
+    app_name = str(args.get("target") or args.get("app") or args.get("name") or args.get("package") or "").strip()
+    if not app_name:
+        return ToolResult(ok=False, error="invalid_args", message="Missing app name.")
+    payload = dict(args)
+    payload["target"] = app_name
+    payload["app"] = app_name
+    return await _dispatch_android_tool(ctx, "phone_launch_app", payload)
 
 
 async def _tool_phone_open_url(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
@@ -1656,6 +1685,16 @@ def build_default_tool_registry() -> ToolRegistry:
             wraps="PhoneLinkHub.set_dnd",
         ),
         ToolSpec(
+            name="phone_status",
+            description="Get connected Android phone battery percentage, charging status, network, ringer, and DND state.",
+            parameters=_schema_obj({}),
+            permission="system_info",
+            risk="R0",
+            nodes=("pc", "android"),
+            executor=_tool_phone_status,
+            wraps="PhoneLinkHub.refresh_status",
+        ),
+        ToolSpec(
             name="phone_launch_app",
             description="Launch an app on the Android phone by name or package.",
             parameters=_schema_obj({"target": {"type": "string", "minLength": 1}}, required=["target"]),
@@ -1886,22 +1925,21 @@ async def _tool_app_action(ctx: ToolContext, args: dict[str, Any]) -> ToolResult
         adapter.execute,
         action,
         params,
-        master_enabled=ctx.master_enabled,
-        allow_l1=bool(params.pop("_allow_l1", True)),
-        allow_l2=bool(params.pop("_allow_l2", True)),
-        allow_l3=bool(params.pop("_allow_l3", True)),
+        enabled_layers=tuple(n for n,k in (("L1","_allow_l1"),("L2","_allow_l2"),("L3","_allow_l3")) if bool(params.pop(k, True))) or ("L1","L2","L3"),
+        master_switch_on=ctx.master_enabled,
+        confirm_granted=True,
     )
     return ToolResult(
         ok=bool(res.ok),
         data={
             "adapter": res.adapter_id,
             "action": res.action,
-            "layer": res.layer,
+            "layer": str(getattr(res, "layer_used", "") or ""),
             "verified": res.verified,
-            "verify_detail": res.verify_detail,
-            "attempts": res.attempts,
+            "verify_detail": getattr(res, "detail", ""),
+            "attempts": [str(x) for x in getattr(res, "attempted_layers", ())],
             "raw": res.data,
         },
-        message=f"[{res.layer}] {res.adapter_id}.{res.action}: {res.detail} (verified={res.verified})",
+        message=f"[{getattr(res, 'layer_used', '')}] {res.adapter_id}.{res.action}: {res.detail} (verified={res.verified})",
         error="" if res.ok else (res.detail or "adapter_failed"),
     )

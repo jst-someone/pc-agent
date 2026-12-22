@@ -172,7 +172,8 @@ class PairingManager:
             self.data["file_read_only"] = False
             changed = True
         if not isinstance(self.data.get("allowed_folders"), list):
-            self.data["allowed_folders"] = []
+            # Least-privilege default: restrict mobile file browsing to Downloads until user expands it
+            self.data["allowed_folders"] = [str(Path.home() / "Downloads")]
             changed = True
         if "relay_url" not in self.data:
             self.data["relay_url"] = ""

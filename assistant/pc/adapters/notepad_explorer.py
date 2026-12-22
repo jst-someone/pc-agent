@@ -160,7 +160,17 @@ class FileExplorerAdapter(AppAdapter):
             if action == "open":
                 if sys.platform != "win32":
                     return False, "explorer.exe unavailable on non-Windows", None
-                target = str(params.get("target") or "")
+                raw_target = str(params.get("target") or "").strip()
+                known_map = {
+                    "downloads": str(Path.home() / "Downloads"),
+                    "documents": str(Path.home() / "Documents"),
+                    "desktop": str(Path.home() / "Desktop"),
+                    "pictures": str(Path.home() / "Pictures"),
+                    "music": str(Path.home() / "Music"),
+                    "videos": str(Path.home() / "Videos"),
+                    "home": str(Path.home()),
+                }
+                target = known_map.get(raw_target.lower(), raw_target)
                 cmd = ["explorer.exe", target] if target else ["explorer.exe"]
                 subprocess.Popen(cmd)
                 return True, f"opened {target or 'Explorer'}", {"target": target}

@@ -124,7 +124,7 @@ class DevicesPage:
         f_row = tk.Frame(sec_card, bg=p.SURFACE)
         f_row.pack(fill="x", pady=(4, 0))
         self.folders_lbl = tk.Label(
-            f_row, text="Allowed Folders: All drives", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9), anchor="w"
+            f_row, text="Allowed Folders: Downloads (restricted)", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9), anchor="w"
         )
         self.folders_lbl.pack(side="left", fill="x", expand=True)
         folders_btn = SecondaryButton(f_row, "Allowed Folders...", self._open_folders_dialog, padx=12, pady=5, size=9)
@@ -194,7 +194,7 @@ class DevicesPage:
         self.on_toast(f"Default preset set to {_PRESET_LABELS.get(key, key)}", "good")
 
     def _on_expiry_policy_change(self, _e=None):
-        days = _LABEL_TO_EXPIRY.get(self.exp_var.get(), 0)
+        days = _LABEL_TO_EXPIRY.get(self.exp_var.get(), 7)
         self.ctrl.update_security(default_expiry_days=int(days))
         self.refresh()
 
@@ -220,7 +220,8 @@ class DevicesPage:
         self.sw_readonly.set(bool(sec.get("file_read_only", False)))
         raw_preset = str(sec.get("default_preset", "standard") or "standard").lower()
         self.preset_var.set(_PRESET_LABELS.get(raw_preset, raw_preset.replace("_", " ").title()))
-        exp_days = int(sec.get("default_expiry_days", 0) or 0)
+        _raw_exp = sec.get("default_expiry_days")
+        exp_days = 7 if _raw_exp is None else max(0, int(_raw_exp))
         self.exp_var.set(_EXPIRY_LABELS.get(exp_days, f"{exp_days} days"))
         folders = sec.get("allowed_folders") or []
         self.folders_lbl.configure(

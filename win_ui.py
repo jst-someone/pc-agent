@@ -34,6 +34,7 @@ def _sync_palette_globals(_pal=None):
         BAD=p.BAD,
         BAD_HOVER=p.BAD_HOVER,
         BAD_BG=p.BAD_BG,
+        BAD_FG=getattr(p, "BAD_FG", p.BAD),
         BUBBLE_IN=p.BUBBLE_IN,
         BUBBLE_OUT=p.BUBBLE_OUT,
     )

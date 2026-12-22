@@ -9,7 +9,8 @@ _INFO_RE = re.compile(
     r"(?i)\b(?:cpu|processor|ram|memory|battery|charging|charge)\b"
 )
 _EXCLUDE_ACTION_RE = re.compile(
-    r"(?i)\b(?:open|close|launch|kill|delete|type|click|search|navigate|set|change|volume|brightness)\b"
+    r"(?i)\b(?:open|close|launch|kill|delete|type|click|search|navigate|set|change|volume|brightness|"
+    r"using|consuming|eating|taking|process|processes|why|heavy|slow|top)\b"
 )
 _REMOTE_DEVICE_RE = re.compile(r"(?i)\b(?:phone|mobile|android|redmi|samsung|iphone)\b")
 
@@ -31,9 +32,29 @@ def is_local_info_query(text: str) -> bool:
     return _INFO_RE.search(t) is not None
 
 
+def _get_memory_linux() -> tuple[float, float, int] | None:
+    try:
+        info: dict[str, int] = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    parts = v.strip().split()
+                    if parts and parts[0].isdigit():
+                        info[k.strip()] = int(parts[0])
+        total_kb = info.get("MemTotal", 0)
+        avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+        if total_kb <= 0:
+            return None
+        used_kb = max(0, total_kb - avail_kb)
+        return used_kb / (1024 ** 2), total_kb / (1024 ** 2), int(round((used_kb / total_kb) * 100))
+    except Exception:
+        return None
+
+
 def _get_memory_windows() -> tuple[float, float, int] | None:
     if sys.platform != "win32":
-        return None
+        return _get_memory_linux()
     try:
         class MEMORYSTATUSEX(ctypes.Structure):
             _fields_ = [
@@ -59,9 +80,27 @@ def _get_memory_windows() -> tuple[float, float, int] | None:
         return None
 
 
+def _get_battery_linux() -> tuple[int, bool] | None:
+    try:
+        from pathlib import Path
+
+        ps_dir = Path("/sys/class/power_supply")
+        if ps_dir.is_dir():
+            for bat in sorted(ps_dir.glob("BAT*")):
+                cap_p = bat / "capacity"
+                if cap_p.is_file():
+                    pct = int(cap_p.read_text(encoding="utf-8").strip())
+                    st_p = bat / "status"
+                    st = st_p.read_text(encoding="utf-8").strip().lower() if st_p.is_file() else ""
+                    return max(0, min(100, pct)), st in ("charging", "full")
+    except Exception:
+        pass
+    return None
+
+
 def _get_battery_windows() -> tuple[int, bool] | None:
     if sys.platform != "win32":
-        return None
+        return _get_battery_linux()
     try:
         class SYSTEM_POWER_STATUS(ctypes.Structure):
             _fields_ = [
@@ -144,4 +183,6 @@ def collect_local_info_summary(text: str) -> str:
             pct, charging = bat
             state = "charging" if charging else "on battery"
             parts.append(f"Battery: {pct}% ({state})")
+        elif parts or want_bat:
+            parts.append("Battery: AC power (no battery)")
     return " · ".join(parts) if parts else "System metrics unavailable on this platform."

@@ -96,6 +96,28 @@ class AssistantOverlayBase(ABC):
             rects = list(self._excluded_rects)
         return any(_rects_intersect(bbox, ex) for ex in rects)
 
+    COMPANION_STATES = ("idle", "listening", "thinking", "acting", "confirm", "paused", "error")
+
+    def set_companion_state(self, state: str, detail: str = "") -> None:
+        """Tracks Freefall 7-state floating companion status."""
+        st = (state or "idle").strip().lower()
+        self._companion_state = st if st in self.COMPANION_STATES else "idle"
+        self._companion_detail = str(detail or "").strip()
+
+    def get_companion_state(self) -> tuple[str, str]:
+        return (getattr(self, "_companion_state", "idle"), getattr(self, "_companion_detail", ""))
+
+    @staticmethod
+    def exclude_hwnd_from_capture(hwnd: int) -> bool:
+        """DeskDive-style WDA_EXCLUDEFROMCAPTURE (0x11) so the AI never sees its own overlay HUD."""
+        if sys.platform != "win32" or not hwnd:
+            return False
+        try:
+            WDA_EXCLUDEFROMCAPTURE = 0x00000011
+            return bool(ctypes.windll.user32.SetWindowDisplayAffinity(int(hwnd), WDA_EXCLUDEFROMCAPTURE))
+        except Exception:
+            return False
+
     def clear_after(self, delay_s: float) -> None:
         """Schedules an automatic clear after delay_s (default clears synchronously if <= 0)."""
         if delay_s <= 0:
@@ -185,6 +207,7 @@ class FakeOverlay(AssistantOverlayBase):
         super().__init__()
         self.shapes: list[OverlayShape] = []
         self.clear_count = 0
+        self.cursor_history: list[tuple[int, int, str]] = []
         self.stop_pill_visible = False
         self.stop_pill_label = ""
         self._stop_pill_cb = None
@@ -228,6 +251,7 @@ class FakeOverlay(AssistantOverlayBase):
         self._record(OverlayShape(kind="highlight", coords=(int(x), int(y), max(4, int(w)), max(4, int(h))), label=str(label)))
 
     def cursor(self, x: int, y: int, label: str = "") -> None:
+        self.cursor_history.append((int(x), int(y), str(label)))
         self._record(OverlayShape(kind="cursor", coords=(int(x), int(y)), label=str(label), color="#A855F7"))
 
     def underline(self, x: int, y: int, width: int, label: str = "") -> None:
@@ -639,6 +663,10 @@ class WindowsOverlay(AssistantOverlayBase):
                     user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
                     visible = True
                 user32.InvalidateRect(hwnd, None, True)
+                try:
+                    user32.UpdateWindow(hwnd)
+                except Exception:
+                    pass
             elif visible:
                 with self._lock:
                     self._shapes.clear()
@@ -760,6 +788,8 @@ class WindowsOverlay(AssistantOverlayBase):
             0,
         )
         self._pill_hwnd = int(pill_hwnd or 0)
+        self.exclude_hwnd_from_capture(int(hwnd or 0))
+        self.exclude_hwnd_from_capture(self._pill_hwnd)
         if self._pill_hwnd and self._pill_visible:
             user32.ShowWindow(self._pill_hwnd, SW_SHOWNOACTIVATE)
         self._ready.set()

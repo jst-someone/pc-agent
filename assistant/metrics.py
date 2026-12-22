@@ -1,13 +1,15 @@
-"""Structured per-task latency instrumentation & median reporting by tier (Section 15)."""
+"""Structured per-task latency instrumentation, Freefall Six-Clocks telemetry & runs/*.jsonl replay."""
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
 import statistics
 import threading
+import time
 from typing import Any
 
-# Section 15 SHOULD targets in milliseconds
 TIER_TARGETS_MS: dict[str, int] = {
     "tier1": 300,
     "tier2": 2500,
@@ -27,6 +29,14 @@ class LatencySample:
     transcript_ready_ts: float | None = None
     first_action_ts: float | None = None
     wake_to_capture_ms: float | None = None
+    observation_ms: float | None = None
+    transport_ms: float | None = None
+    inference_ms: float | None = None
+    dispatch_ms: float | None = None
+    app_response_ms: float | None = None
+    feedback_ms: float | None = None
+    provider: str = ""
+    mode: str = ""
 
     @property
     def stt_ms(self) -> float | None:
@@ -54,15 +64,22 @@ class LatencySample:
 
 
 class LatencyRecorder:
-    """Thread-safe bounded recorder reporting medians per tier against Section 15 targets."""
-
-    def __init__(self, *, max_samples: int = 200) -> None:
+    def __init__(self, *, max_samples: int = 200, runs_dir: Path | str | None = None) -> None:
         self._lock = threading.Lock()
         self._samples: deque[LatencySample] = deque(maxlen=max(10, int(max_samples)))
+        self._runs_dir = Path(runs_dir) if runs_dir else None
 
     def record(self, sample: LatencySample) -> LatencySample:
         with self._lock:
             self._samples.append(sample)
+        if self._runs_dir is not None:
+            try:
+                self._runs_dir.mkdir(parents=True, exist_ok=True)
+                day_file = self._runs_dir / f"freefall-{time.strftime('%Y%m%d')}.jsonl"
+                with day_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(sample.to_dict(), ensure_ascii=False) + "\n")
+            except Exception:
+                pass
         return sample
 
     def samples(self) -> list[LatencySample]:
@@ -93,15 +110,31 @@ class LatencyRecorder:
             }
         return out
 
+    def format_six_clocks_table(self) -> str:
+        items = self.samples()
+        if not items:
+            return "Six Clocks: no runs recorded yet."
+        cols = (
+            ("Observation", "observation_ms"),
+            ("Transport", "transport_ms"),
+            ("Inference", "inference_ms"),
+            ("Dispatch", "dispatch_ms"),
+            ("App Response", "app_response_ms"),
+            ("Feedback", "feedback_ms"),
+        )
+        lines = ["Freefall Six Clocks (median ms):", "Clock          | Median ms | Count", "---------------+-----------+------"]
+        for label, attr in cols:
+            vals = [float(getattr(s, attr)) for s in items if getattr(s, attr) is not None]
+            med = f"{statistics.median(vals):.1f}" if vals else "-"
+            lines.append(f"{label:<14} | {med:>9} | {len(vals):>5}")
+        return "\n".join(lines)
+
     def format_summary(self) -> str:
         meds = self.median_by_tier()
         if not meds:
             return "Latency medians: no completed tasks recorded yet."
-        parts = []
-        for tier, info in meds.items():
-            ok_tag = "OK" if info["within_target"] else "SLOW"
-            parts.append(
-                f"{tier}: n={info['count']} first_action_med={info['median_first_action_ms']}ms "
-                f"(target <={info['target_ms']}ms [{ok_tag}]), total_med={info['median_total_ms']}ms"
-            )
-        return "\n".join(parts)
+        return "\n".join(
+            f"{tier}: n={info['count']} first_action_med={info['median_first_action_ms']}ms "
+            f"(target <={info['target_ms']}ms [{'OK' if info['within_target'] else 'SLOW'}]), total_med={info['median_total_ms']}ms"
+            for tier, info in meds.items()
+        )

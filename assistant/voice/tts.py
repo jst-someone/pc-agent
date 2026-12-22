@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 import base64
 import json
 import logging
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -35,7 +36,7 @@ def sanitize_for_speech(text: str, max_chars: int = 240) -> str:
     s = redact_otp(s)
     s = _ELEM_ID_RE.sub("", s)
     s = _COORD_PAIR_RE.sub("", s)
-    s = _WIN_PATH_RE.sub(lambda m: os.path.basename(m.group(0).rstrip("\\")) or "folder", s)
+    s = _WIN_PATH_RE.sub(lambda m: ntpath.basename(m.group(0).rstrip("\\")) or "folder", s)
     s = _UNIX_PATH_RE.sub(lambda m: os.path.basename(m.group(0).rstrip("/")) or "path", s)
     s = _KEY_CHORD_RE.sub("shortcut", s)
     s = re.sub(r"\s+", " ", s).strip()

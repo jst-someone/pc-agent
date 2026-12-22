@@ -230,6 +230,16 @@ def _match_open(text: str, platform: str) -> InstantMatch | None:
 
     if not target:
         return None
+    m_exp = re.match(
+        r"^(?:(?:file\s+)?explorer\s*(?:and\s+(?:go\s+to|open|show|navigate\s+to)|to|>|->|:|-|\s)\s*(?:the\s+)?|"
+        r"(?:go\s+to|navigate\s+to|show)\s+(?:the\s+)?)(" + "|".join(sorted(_KNOWN_FOLDER_TARGETS)) + r")(?:\s+folder)?(?:\s+in\s+(?:file\s+)?explorer)?$",
+        target.strip().strip('"').strip("'"),
+        re.IGNORECASE,
+    )
+    if m_exp:
+        folder_lbl = m_exp.group(1).strip().capitalize()
+        line = f"open {escape_quoted(folder_lbl)}"
+        return InstantMatch("open_folder", [line], f"Open {folder_lbl}")
     # Strip optional leading quotes if user wrapped target
     unquoted = target[1:-1].strip() if (
         len(target) >= 2 and target[0] == target[-1] and target[0] in ('"', "'")

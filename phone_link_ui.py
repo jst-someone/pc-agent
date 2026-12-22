@@ -404,9 +404,10 @@ class PhoneLinkViews:
 
         d_card, d_t, d_s = self.tile_dnd
         if dnd_on:
-            d_card.configure(bg="#1E1B4B")
-            d_t.configure(text="◐  Do Not Disturb: ON", bg="#1E1B4B", fg="#C4B5FD")
-            d_s.configure(text="Tap to turn Do Not Disturb off", bg="#1E1B4B")
+            dnd_bg = ui.ACCENT_SOFT
+            d_card.configure(bg=dnd_bg)
+            d_t.configure(text="◐  Do Not Disturb: ON", bg=dnd_bg, fg=ui.ACCENT)
+            d_s.configure(text="Tap to turn Do Not Disturb off", bg=dnd_bg)
         else:
             d_card.configure(bg=ui.CARD)
             d_t.configure(text="◐  Do Not Disturb: OFF", bg=ui.CARD, fg=ui.FG)
@@ -950,16 +951,18 @@ class PhoneLinkViews:
         tk, ttk = self.tk, self.ttk
         f = self.page_calls
 
-        self.call_card = tk.Frame(f, bg="#0F291E", padx=18, pady=14, highlightbackground=ui.GOOD, highlightthickness=1)
-        self.call_card_avatar = tk.Label(self.call_card, bg="#0F291E")
+        self.call_card = tk.Frame(f, bg=ui.GOOD_BG, padx=18, pady=14, highlightbackground=ui.GOOD, highlightthickness=1)
+        self.call_card_avatar = tk.Label(self.call_card, bg=ui.GOOD_BG)
         self.call_card_avatar.pack(side="left", padx=(0, 14))
-        c_mid = tk.Frame(self.call_card, bg="#0F291E")
+        self._call_card_mid = tk.Frame(self.call_card, bg=ui.GOOD_BG)
+        c_mid = self._call_card_mid
         c_mid.pack(side="left", fill="x", expand=True)
-        self.call_card_status = self._label(c_mid, "Incoming call...", size=10, bold=True, fg=ui.GOOD, bg="#0F291E")
+        self.call_card_status = self._label(c_mid, "Incoming call...", size=10, bold=True, fg=ui.GOOD, bg=ui.GOOD_BG)
         self.call_card_status.pack(fill="x")
-        self.call_card_who = self._label(c_mid, "Unknown", size=15, bold=True, bg="#0F291E")
+        self.call_card_who = self._label(c_mid, "Unknown", size=15, bold=True, bg=ui.GOOD_BG)
         self.call_card_who.pack(fill="x")
-        c_btns = tk.Frame(self.call_card, bg="#0F291E")
+        self._call_card_btns = tk.Frame(self.call_card, bg=ui.GOOD_BG)
+        c_btns = self._call_card_btns
         c_btns.pack(side="right")
         self.answer_btn = ui.flat_btn(c_btns, "✆ Answer", lambda: hub.call_action("answer"), bg=ui.GOOD, padx=16, pady=8, size=10, bold=True)
         self.answer_btn.pack(side="left", padx=(0, 8))
@@ -1154,13 +1157,20 @@ class PhoneLinkViews:
                 self.call_card_avatar.configure(image=av)
             self.call_card_who.configure(text=who)
             if state == "ringing":
-                self.call_card.configure(bg="#0F291E", highlightbackground=ui.GOOD)
-                self.call_card_status.configure(text="Incoming call…", fg=ui.GOOD, bg="#0F291E")
-                self.answer_btn.pack(side="left", padx=(0, 8))
+                c_bg = ui.GOOD_BG
+                for w in (self.call_card, self.call_card_avatar, self._call_card_mid, self.call_card_who, self._call_card_btns):
+                    w.configure(bg=c_bg)
+                self.call_card.configure(highlightbackground=ui.GOOD)
+                self.call_card_status.configure(text="Incoming call…", fg=ui.GOOD, bg=c_bg)
+                if not self.answer_btn.winfo_manager():
+                    self.answer_btn.pack(side="left", padx=(0, 8), before=self.reject_btn)
                 self.reject_btn.configure(text="⊘ Decline")
             else:
-                self.call_card.configure(bg="#172554", highlightbackground=ui.ACCENT)
-                self.call_card_status.configure(text="Active call on phone", fg=ui.ACCENT, bg="#172554")
+                c_bg = ui.ACCENT_SOFT
+                for w in (self.call_card, self.call_card_avatar, self._call_card_mid, self.call_card_who, self._call_card_btns):
+                    w.configure(bg=c_bg)
+                self.call_card.configure(highlightbackground=ui.ACCENT)
+                self.call_card_status.configure(text="Active call on phone", fg=ui.ACCENT, bg=c_bg)
                 self.answer_btn.pack_forget()
                 self.reject_btn.configure(text="⊘ Hang Up")
         else:
@@ -1711,7 +1721,7 @@ class _PhoneLinkWindow:
         self.pill_batt.pack(side="left", padx=(0, 6))
         self.pill_net = tk.Label(right, text="📶 --", bg=ui.CARD, fg=ui.MUTED, font=("Segoe UI", 9, "bold"), padx=10, pady=4)
         self.pill_net.pack(side="left", padx=(0, 6))
-        self.pill_conn = tk.Label(right, text="○ Offline", bg=ui.BAD_BG, fg="#FCA5A5", font=("Segoe UI", 9, "bold"), padx=10, pady=4)
+        self.pill_conn = tk.Label(right, text="○ Offline", bg=ui.BAD_BG, fg=ui.BAD_FG, font=("Segoe UI", 9, "bold"), padx=10, pady=4)
         self.pill_conn.pack(side="left", padx=(0, 8))
 
         body = tk.Frame(self.root, bg=ui.BG)
@@ -1804,7 +1814,7 @@ class _PhoneLinkWindow:
             self.hdr_ring_btn.configure(text="🔕 Stop Ring" if st.get("finding") else "🔔 Ring")
             self.hdr_dnd_btn.configure(text="🌙 DND On" if st.get("dnd") else "🌙 DND")
         else:
-            self.pill_conn.configure(text="○ Offline", bg=ui.BAD_BG, fg="#FCA5A5")
+            self.pill_conn.configure(text="○ Offline", bg=ui.BAD_BG, fg=ui.BAD_FG)
             self.hdr_sub.configure(text="Open PC Helper on phone to link")
             self.pill_batt.configure(text="🔋 --", fg=ui.MUTED)
             self.pill_net.configure(text="📶 --", fg=ui.MUTED)

@@ -139,11 +139,13 @@ class AssistantHub:
             redact_otp_codes=self.config.privacy.redact_otp,
             api_key=api_key,
         )
-        self.gate = gate or SafetyGate(use_decider=bool(self.config.gemini.decider_model))
+        ff_cfg = getattr(self.config, "freefall", None)
+        dec_spec = getattr(ff_cfg, "decider", "local") if ff_cfg is not None else "local"
+        self.gate = gate or SafetyGate(use_decider=bool(self.config.gemini.decider_model or (dec_spec and dec_spec != "off")))
         if provider is None:
-            from assistant.providers.gemini import GeminiProvider
+            from assistant.providers.router import RouterProvider
 
-            provider = GeminiProvider(self.config)
+            provider = RouterProvider(self.config)
         self.provider: AssistantProvider = provider
         self.budget = DailyBudgetTracker(self.config.gemini.daily_request_budget)
         self.brain = AssistantBrain(
@@ -170,7 +172,8 @@ class AssistantHub:
         self._wake_candidates: list[dict[str, Any]] = []
         self._audio_buffers: dict[str, bytearray] = {}
         self._voice_timings: dict[str, tuple[float, float]] = {}
-        self.metrics = LatencyRecorder()
+        _runs_dir = getattr(getattr(self.config, 'freefall', None), 'runs_dir', '') if getattr(getattr(self.config, 'freefall', None), 'log_runs', False) else None
+        self.metrics = LatencyRecorder(runs_dir=_runs_dir)
         self._state_listeners: list[Callable[[str, dict[str, Any]], Any]] = []
         # Phase 17.1: Real TaskManager + redacted TaskCheckpointStore wired into AssistantHub
         self.checkpoint_store = TaskCheckpointStore(self.checkpoint_path)
@@ -193,6 +196,92 @@ class AssistantHub:
             self.overlay = ov
             return ov
         return None
+
+
+    def set_paused(self, paused: bool) -> bool:
+        state = self.brain.set_paused(bool(paused))
+        ov = self._ensure_overlay()
+        if ov is not None and hasattr(ov, "set_companion_state"):
+            ov.set_companion_state("paused" if state else "idle", "Paused" if state else "Resumed")
+        self._notify_ui_listeners("pause", {"paused": state})
+        return state
+
+    def is_paused(self) -> bool:
+        return bool(getattr(self.brain, "_paused", False))
+
+    async def pause_for_takeover(self, *, reason: str = "user_takeover") -> None:
+        """Pauses active task on human input (releasing held keys) instead of killing it."""
+        if not any(r.state in ("planning", "running", "waiting_confirm", "paused") for r in self._tasks.values()):
+            return
+        self.set_paused(True)
+        for node in self.nodes.list_nodes():
+            try:
+                await node.stop(scope="pause")
+            except Exception:
+                pass
+        self._notify_ui_listeners("pause", {"paused": True, "reason": reason})
+
+    def note_human_activity(self, reason: str = "mouse_or_keyboard") -> None:
+        """OpenDive takeover signal: invalidates any in-flight plan started before physical user input."""
+        if hasattr(self.brain, "human_guard"):
+            self.brain.human_guard.note_human_input(reason)
+
+    def get_freefall_settings(self) -> dict[str, Any]:
+        ff = getattr(self.config, "freefall", None)
+        active_prov = getattr(self.provider, "active_provider_label", "") or (getattr(ff, "provider", "auto") if ff else "auto")
+        return {
+            "provider": getattr(ff, "provider", "auto") if ff else "auto",
+            "active_provider": active_prov,
+            "decider": getattr(ff, "decider", "local") if ff else "local",
+            "verifier": getattr(ff, "verifier", "local") if ff else "local",
+            "stt_backend": getattr(ff, "stt_backend", "auto") if ff else "auto",
+            "whisper_local_url": getattr(ff, "whisper_local_url", "http://127.0.0.1:8178/inference") if ff else "",
+            "openai_base_url": getattr(ff, "openai_base_url", "") if ff else "",
+            "ollama_url": getattr(ff, "ollama_url", "http://127.0.0.1:11434/v1") if ff else "",
+            "pointer_backend": getattr(ff, "pointer_backend", "off") if ff else "off",
+            "dexter_url": getattr(ff, "dexter_url", "") if ff else "",
+            "streaming_lines": bool(getattr(ff, "streaming_lines", True)) if ff else True,
+            "strict_snapshot_refs": bool(getattr(ff, "strict_snapshot_refs", True)) if ff else True,
+            "reject_on_human_activity": bool(getattr(ff, "reject_on_human_activity", True)) if ff else True,
+            "exclude_hud_from_capture": bool(getattr(ff, "exclude_hud_from_capture", True)) if ff else True,
+            "accessibility_first": bool(getattr(ff, "accessibility_first", False)) if ff else False,
+            "assistive_pointer_tolerance": bool(getattr(ff, "assistive_pointer_tolerance", False)) if ff else False,
+            "excluded_apps": list(getattr(ff, "excluded_apps", [])) if ff else [],
+            "default_mode": str(getattr(self.config.assistant, "default_mode", "dry-run")),
+            "app_notes": {k: list(v) for k, v in (getattr(self.config, "app_notes", None) or {}).items()},
+        }
+
+    def update_freefall_settings(self, updates: dict[str, Any], *, persist: bool = True) -> dict[str, Any]:
+        ff = getattr(self.config, "freefall", None)
+        if ff is not None:
+            for field_name in ("provider", "decider", "verifier", "stt_backend", "whisper_local_url", "openai_base_url", "ollama_url", "lmstudio_url", "pointer_backend", "dexter_url"):
+                if field_name in updates and updates[field_name] is not None:
+                    setattr(ff, field_name, str(updates[field_name]).strip())
+            for bool_field in ("streaming_lines", "strict_snapshot_refs", "reject_on_human_activity", "exclude_hud_from_capture", "accessibility_first", "assistive_pointer_tolerance"):
+                if bool_field in updates:
+                    setattr(ff, bool_field, bool(updates[bool_field]))
+            if "excluded_apps" in updates:
+                raw_ex = updates["excluded_apps"]
+                if isinstance(raw_ex, str):
+                    ff.excluded_apps = [x.strip().lower() for x in raw_ex.split(",") if x.strip()]
+                elif isinstance(raw_ex, (list, tuple)):
+                    ff.excluded_apps = [str(x).strip().lower() for x in raw_ex if str(x).strip()]
+        if "default_mode" in updates:
+            m = str(updates["default_mode"]).strip().lower()
+            if m in ALL_MODES:
+                self.config.assistant.default_mode = m
+        if "app_notes" in updates and isinstance(updates["app_notes"], dict):
+            from assistant.config import _normalize_app_notes
+            self.config.app_notes = _normalize_app_notes(updates["app_notes"])
+        if hasattr(self.provider, "reconfigure") and ff is not None:
+            self.provider.reconfigure(provider_spec=ff.provider, decider_spec=ff.decider, stt_backend=ff.stt_backend)
+        if persist and self.config_path is not None:
+            try:
+                save_config(self.config, self.config_path)
+            except Exception:
+                pass
+        self._notify_ui_listeners("settings", self.get_freefall_settings())
+        return self.get_freefall_settings()
 
     def get_latency_report(self) -> dict[str, Any]:
         return {
@@ -1237,8 +1326,15 @@ class AssistantHub:
             if prev_rec.state in ("planning", "running", "waiting_confirm"):
                 kept_steps = list(prev_rec.steps)
                 correction_of = prev_rec.task_id
+                self.set_paused(False)
                 if prev_rec.asyncio_task and not prev_rec.asyncio_task.done():
                     prev_rec.asyncio_task.cancel()
+                steer_node = self.nodes.get(target) if target else None
+                if steer_node is not None:
+                    try:
+                        await steer_node.stop(scope="steer")
+                    except Exception:
+                        pass
                 prev_rec.state = "stopped"
                 prev_rec.summary = f"Steered: {raw_text[:120]}"
                 self.audit.log(
@@ -1659,6 +1755,7 @@ class AssistantHub:
         return await asyncio.wait_for(rec.asyncio_task, timeout=timeout)
 
     async def stop_all(self, *, reason: str = "user_stop", scope: str = "all") -> dict[str, list[str]]:
+        self.set_paused(False)
         released_by_node: dict[str, list[str]] = {}
         for pc in list(self._pending_confirms.values()):
             if not pc.future.done():
