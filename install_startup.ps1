@@ -1,20 +1,14 @@
 $ErrorActionPreference = "Stop"
 
-$TaskName = "RemotePCAgent"
+$RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$RunName = "PCHelper"
+$LegacyTasks = @("RemotePCAgent", "PCHelperStartup")
 $AgentDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ExePath = Join-Path $AgentDir "RemotePCAgent.exe"
 $AgentPath = Join-Path $AgentDir "agent.py"
 
-$IsAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator
-)
-$RunLevel = if ($IsAdmin) { "Highest" } else { "Limited" }
-
 if (Test-Path $ExePath) {
-    $Action = New-ScheduledTaskAction `
-        -Execute $ExePath `
-        -Argument "--tray --no-replace" `
-        -WorkingDirectory $AgentDir
+    $StartupCmd = "`"$ExePath`" --tray --no-replace"
     $RunnerDesc = $ExePath
 } else {
     $PyCmd = Get-Command pythonw.exe -ErrorAction SilentlyContinue
@@ -37,37 +31,26 @@ if (Test-Path $ExePath) {
         exit 1
     }
 
-    $Action = New-ScheduledTaskAction `
-        -Execute $PythonExe `
-        -Argument "`"$AgentPath`" --tray --no-replace" `
-        -WorkingDirectory $AgentDir
+    $StartupCmd = "`"$PythonExe`" `"$AgentPath`" --tray --no-replace"
     $RunnerDesc = $PythonExe
 }
 
-$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+if (-not (Test-Path $RunKey)) {
+    New-Item -Path $RunKey -Force | Out-Null
+}
+Set-ItemProperty -Path $RunKey -Name $RunName -Value $StartupCmd
 
-$Settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries `
-    -StartWhenAvailable `
-    -ExecutionTimeLimit ([TimeSpan]::Zero) `
-    -RestartCount 3 `
-    -RestartInterval (New-TimeSpan -Minutes 1) `
-    -MultipleInstances IgnoreNew
+# Remove or disable any legacy logon scheduled tasks so Windows never launches a duplicate at sign-in.
+foreach ($t in $LegacyTasks) {
+    if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
+        try {
+            Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction Stop
+        } catch {
+            Disable-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+}
 
-$Principal = New-ScheduledTaskPrincipal `
-    -UserId "$env:USERDOMAIN\$env:USERNAME" `
-    -LogonType Interactive `
-    -RunLevel $RunLevel
-
-Register-ScheduledTask `
-    -TaskName $TaskName `
-    -Action $Action `
-    -Trigger $Trigger `
-    -Settings $Settings `
-    -Principal $Principal `
-    -Description "Starts Remote PC Agent automatically when Windows logs in." `
-    -Force | Out-Null
-
-Write-Host "Installed startup task '$TaskName' (RunLevel=$RunLevel) using $RunnerDesc"
-Write-Host "It will start automatically every time you boot and log into Windows."
+Write-Host "Configured single logon startup entry HKCU Run\\$RunName using $RunnerDesc"
+Write-Host "It will start quietly in the system tray whenever Windows signs in."

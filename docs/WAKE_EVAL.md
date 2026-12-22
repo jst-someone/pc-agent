@@ -1,27 +1,24 @@
-# Wake Word Evaluation Report (`docs/WAKE_EVAL.md`)
+# Wake evaluation — hey onyx
 
-**Targets (Stage B acceptance):**
-- **Detection rate:** `≥ 90%` at `1–2 m`
-- **False-accept rate:** `< 1` false accept per hour in ordinary negative audio
+## v3 openWakeWord model (shipped PC engine, 2026-12-20)
+Custom model trained with synthetic Piper positives + ACAV100M generic negatives
+(100k sampled rows, 20k hardest + 10k random) + owner real clips (held-out split).
+File: `assistant/voice/models/hey_onyx.onnx`. Operating point: **threshold 0.6,
+k=3 consecutive 1280-sample frames, 2 s refractory**.
 
----
+Held-out real clips (never trained on): Headset 10/10, Normal 11/12,
+Negative speech 0/11, negative_samples 0/30 (th 0.5–0.7, k=2–3).
+Live soak on owner PC (TV + Instagram + normal talking, nobody said phrase):
+**0 triggers / 10 min** at th0.6 k3. Detection test: **5/5**, scores 0.816–0.999.
+Note: 10 clean minutes does not prove <1 FA/hour; a ≥3 h soak is still needed
+for that claim. Wake remains opt-in, master switch OFF by default.
 
-## Stage A Baseline Status — `[OWNER_PENDING]`
-
-> **Notice:** Real owner recordings under `wake_eval/positives/` and `wake_eval/negatives/` have not been captured yet. No synthetic results may be treated as acceptance evidence.
-
-### Per-Condition Evaluation Matrix (To Be Populated in Milestone 3.4 [OWNER])
-
-| Platform & Engine | Condition | Mic | Phone State | Positives (Det/Tot) | Det % | Neg Seconds | False Accepts | FA/hour | Pass? |
-|---|---|---|---|---:|---:|---:|---:|---:|---|
-| PC · `WindowsSpeechWakeEngine` (`sapi`) | Quiet `0.5m` | Built-in | N/A | _pending_ | - | - | - | - | - |
-| PC · `WindowsSpeechWakeEngine` (`sapi`) | Quiet `1m` | Built-in | N/A | _pending_ | - | - | - | - | - |
-| PC · `WindowsSpeechWakeEngine` (`sapi`) | Quiet `2m` | Built-in | N/A | _pending_ | - | - | - | - | - |
-| PC · `WindowsSpeechWakeEngine` (`sapi`) | Quiet `3m` | Built-in | N/A | _pending_ | - | - | - | - | - |
-| PC · `WindowsSpeechWakeEngine` (`sapi`) | TV/music/speech | USB/BT Headset | N/A | _pending_ | - | - | - | - | - |
-| PC · `WindowsSpeechWakeEngine` (`sapi`) | Fan/street noise | External Mic | N/A | _pending_ | - | - | - | - | - |
-| Android · `LocalAcousticWakeEngine` | Quiet `1m` | Built-in | Screen ON | _pending_ | - | - | - | - | - |
-| Android · `LocalAcousticWakeEngine` | TV/music/speech + near-misses | Built-in | Screen ON | _pending_ | - | - | - | - | - |
-| Android · `LocalAcousticWakeEngine` | Fan/street noise | Wired/BT Headset | Screen OFF/Locked | _pending_ | - | - | - | - | - |
-| Android · `LocalAcousticWakeEngine` | Doze / battery-saver | Built-in | Battery / Charging | _pending_ | - | - | - | - | - |
-| Android · `LocalAcousticWakeEngine` | Concurrent app using audio | Built-in | Screen ON | _pending_ | - | - | - | - | - |
+## Previous engines (for the record)
+- SAPI strict grammar: 86.4% detection, 230 FA/h dense speech, live soak
+  336 FA/h. Not viable; kept only as legacy `wake_engine="sapi"`.
+- sherpa-onnx KWS: 15.3% detection, 0 FA. Not viable.
+- openWakeWord v1: 100% detection, 37/37 real negatives triggered. Rejected.
+- openWakeWord v2: held-out 100% @0.9, TV soak 324 FA/h. Rejected.
+- Android cadence heuristic: not word recognition; cadence-only acceptance
+  disabled by default. Android wake = enrolled voiceprint or push-to-talk
+  until ONNX/TFLite model is integrated and tested on a real device.

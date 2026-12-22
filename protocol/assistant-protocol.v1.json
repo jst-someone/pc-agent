@@ -12,6 +12,7 @@
       "enum": [
         "ai.session.create",
         "ai.task.start",
+        "ai.task.steer",
         "ai.audio.end",
         "ai.confirm.reply",
         "ai.stop",
@@ -21,6 +22,9 @@
         "ai.settings.get",
         "ai.session.created",
         "ai.task.updated",
+        "ai.task.checkpoint",
+        "ai.task.paused",
+        "ai.task.resume",
         "ai.say",
         "ai.confirm.request",
         "ai.wake.ignore",
@@ -64,6 +68,10 @@
       "then": { "properties": { "data": { "$ref": "#/$defs/ai.task.start" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "ai.task.steer" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.task.steer" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "ai.audio.end" } } },
       "then": { "properties": { "data": { "$ref": "#/$defs/ai.audio.end" } } }
     },
@@ -98,6 +106,18 @@
     {
       "if": { "properties": { "type": { "const": "ai.task.updated" } } },
       "then": { "properties": { "data": { "$ref": "#/$defs/ai.task.updated" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.task.checkpoint" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.task.checkpoint" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.task.paused" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.task.paused" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "ai.task.resume" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/ai.task.resume" } } }
     },
     {
       "if": { "properties": { "type": { "const": "ai.say" } } },
@@ -240,6 +260,17 @@
         "approve": { "type": "boolean" }
       }
     },
+    "ai.task.steer": {
+      "type": "object",
+      "required": ["task_id", "text", "origin"],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "origin": { "type": "string", "enum": ["wake", "voice", "text", "phone", "follow_up"] },
+        "lang": { "type": "string", "minLength": 1, "maxLength": 32 }
+      }
+    },
     "ai.stop": {
       "type": "object",
       "required": ["scope", "reason"],
@@ -362,7 +393,19 @@
         "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
         "state": {
           "type": "string",
-          "enum": ["planning", "running", "waiting_confirm", "done", "stopped", "error"]
+          "enum": [
+            "planning",
+            "running",
+            "waiting_confirm",
+            "done",
+            "stopped",
+            "error",
+            "paused",
+            "waiting_for_user",
+            "waiting_for_approval",
+            "cancelled",
+            "interrupted"
+          ]
         },
         "title": { "type": "string", "maxLength": 256 },
         "steps": {
@@ -370,6 +413,42 @@
           "items": { "type": "string", "maxLength": 512 }
         },
         "summary": { "type": "string", "maxLength": 4000 }
+      }
+    },
+    "ai.task.checkpoint": {
+      "type": "object",
+      "required": ["task_id", "checkpoint_seq", "state", "completed_steps", "current_step_index"],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "checkpoint_seq": { "type": "integer", "minimum": 0 },
+        "state": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "completed_steps": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 512 }
+        },
+        "current_step_index": { "type": "integer", "minimum": 0 },
+        "summary": { "type": "string", "maxLength": 4000 }
+      }
+    },
+    "ai.task.paused": {
+      "type": "object",
+      "required": ["task_id", "reason", "can_resume", "requires_approval"],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 512 },
+        "can_resume": { "type": "boolean" },
+        "requires_approval": { "type": "boolean" }
+      }
+    },
+    "ai.task.resume": {
+      "type": "object",
+      "required": ["task_id"],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "approve_consequential": { "type": "boolean" }
       }
     },
     "ai.say": {
@@ -882,6 +961,54 @@
       "data": {
         "enabled": true,
         "duration_minutes": 60
+      }
+    },
+    {
+      "type": "ai.task.steer",
+      "id": "ex-task-steer-1",
+      "session": "s1",
+      "ts": 1766000013.0,
+      "data": {
+        "task_id": "task-1",
+        "text": "actually type goodbye",
+        "origin": "voice",
+        "lang": "en"
+      }
+    },
+    {
+      "type": "ai.task.checkpoint",
+      "id": "ex-task-ckpt-1",
+      "session": "s1",
+      "ts": 1766000013.2,
+      "data": {
+        "task_id": "task-1",
+        "checkpoint_seq": 2,
+        "state": "observe",
+        "completed_steps": ["Opened Notepad"],
+        "current_step_index": 1,
+        "summary": "Waiting to type text"
+      }
+    },
+    {
+      "type": "ai.task.paused",
+      "id": "ex-task-paused-1",
+      "session": "s1",
+      "ts": 1766000013.4,
+      "data": {
+        "task_id": "task-1",
+        "reason": "User takeover detected",
+        "can_resume": true,
+        "requires_approval": false
+      }
+    },
+    {
+      "type": "ai.task.resume",
+      "id": "ex-task-resume-1",
+      "session": "s1",
+      "ts": 1766000013.6,
+      "data": {
+        "task_id": "task-1",
+        "approve_consequential": false
       }
     }
   ]

@@ -8,8 +8,9 @@ from typing import Any, Awaitable, Callable
 
 from assistant.audit import redact_otp
 from assistant.config import DEFAULT_WAKE_PHRASE
-from assistant.instant import is_stop_phrase, strip_wake_prefix
+from assistant.instant import is_end_session_phrase, is_stop_phrase, strip_wake_prefix
 from assistant.providers.base import AssistantProvider, TranscriptionResult
+from assistant.session import ConversationSession, DEFAULT_FOLLOW_UP_WINDOW_S
 from assistant.voice.audio import AudioSource, RingAudioBuffer, SAMPLE_RATE
 from assistant.voice.tts import FakeTTS, SpeechSynthesizer
 from assistant.voice.vad import UtteranceAccumulator, VadDetector
@@ -37,6 +38,7 @@ class VoicePipeline:
         speak_replies: str = "voice_only",
         chime_enabled: bool = True,
         wake_unavailable: bool = False,
+        follow_up_window_s: float = DEFAULT_FOLLOW_UP_WINDOW_S,
         clock: Callable[[], float] | None = None,
         on_wake_arbitrate: Callable[[float, float, str], Awaitable[bool]] | None = None,
         on_transcript: Callable[[str, str, str], Awaitable[None]] | None = None,
@@ -73,6 +75,27 @@ class VoicePipeline:
         self._single_ptt_mode: bool = False
         self._last_wake_trigger_ts: float | None = None
         self.last_wake_to_capture_ms: float | None = None
+        self._tts_speaking: bool = False
+        self.conversation = ConversationSession(
+            session_id="voice",
+            follow_up_window_s=max(0.0, float(follow_up_window_s)),
+            _clock=self._clock,
+        )
+
+    def open_follow_up(self) -> bool:
+        return self.conversation.open_follow_up(now=float(self._clock()))
+
+    def in_follow_up(self) -> bool:
+        return self.conversation.in_follow_up(now=float(self._clock()))
+
+    def close_follow_up(self) -> None:
+        self.conversation.close_follow_up()
+
+    def _is_tts_speaking(self) -> bool:
+        if self._tts_speaking:
+            return True
+        val = getattr(self.tts, "is_speaking", False)
+        return bool(val() if callable(val) else val)
 
     def state_snapshot(self) -> dict[str, Any]:
         return {
@@ -190,9 +213,34 @@ class VoicePipeline:
                 self._enqueue_clip(clip, origin, score)
             return
 
-        # Keep local 1s pre-roll buffer ONLY — never transmitted unless wake triggers!
+        # Keep local 1s pre-roll buffer ONLY — never transmitted unless wake/barge-in/follow-up triggers!
         self._ring.append(pcm16)
         t0 = float(self._clock())
+
+        # Barge-in: speaking over active TTS stops TTS immediately and captures speech as input.
+        # Guard against acoustic echo in follow-up window right after TTS finishes.
+        if self._is_tts_speaking():
+            if self.vad.is_speech(pcm16):
+                self._tts_echo_guard_until = t0 + 0.6
+                self.tts.stop()
+                self._tts_speaking = False
+                preroll = self._ring.snapshot()
+                self._accumulator = UtteranceAccumulator(vad=self.vad, preroll_pcm=preroll)
+                self._pending_origin = "follow_up" if self.in_follow_up() else "voice"
+                self._pending_score = 1.0
+                self._set_state("capturing", "Barge-in — listening...")
+            return
+
+        # Follow-up window: keep listening after a reply without requiring the wake phrase.
+        # Ignore brief residual speaker echo immediately after TTS stops.
+        if self.in_follow_up() and t0 >= getattr(self, "_tts_echo_guard_until", 0.0) and self.vad.is_speech(pcm16):
+            preroll = self._ring.snapshot()
+            self._accumulator = UtteranceAccumulator(vad=self.vad, preroll_pcm=preroll)
+            self._pending_origin = "follow_up"
+            self._pending_score = 1.0
+            self._set_state("capturing", "Listening for follow-up...")
+            return
+
         score = self.wake.process_chunk(pcm16)
         if score is not None:
             # Barge-in: stop speaking as soon as wake triggers!
@@ -267,6 +315,16 @@ class VoicePipeline:
                     await self._handle_captured_clip(clip, origin, score)
                 except Exception:
                     log.exception("Voice clip handling failed")
+                finally:
+                    # Never leave the voice UI stuck in "thinking" or orphaned "capturing"
+                    if self.state == "thinking":
+                        if self._single_ptt_mode or not self.listening:
+                            self._single_ptt_mode = False
+                            self._set_state("idle", "Ready")
+                        elif self.muted:
+                            self._set_state("muted", "Microphone muted")
+                        else:
+                            self._set_state("listening", "Wake word active")
         except asyncio.CancelledError:
             pass
 
@@ -330,6 +388,8 @@ class VoicePipeline:
 
         if is_stop_phrase(clean_text):
             self.tts.stop()
+            self._tts_speaking = False
+            self.close_follow_up()
             if self.on_local_stop is not None:
                 await self.on_local_stop()
             if self._single_ptt_mode:
@@ -339,18 +399,39 @@ class VoicePipeline:
                 self._set_state("listening", "Stopped active task")
             return
 
+        if is_end_session_phrase(clean_text):
+            self.tts.stop()
+            self._tts_speaking = False
+            self.close_follow_up()
+            if self._single_ptt_mode:
+                self._single_ptt_mode = False
+                await self.stop()
+            else:
+                self._set_state("listening", "Follow-up closed")
+            return
+
         if self.on_transcript is not None:
             await self.on_transcript(clean_text, origin, detected_lang)
 
         if self._single_ptt_mode:
             self._single_ptt_mode = False
             await self.stop()
-        elif self.listening and not self.muted:
+        elif self.muted:
+            self._set_state("muted", "Microphone muted")
+        elif self.listening:
             self._set_state("listening", "Wake word active")
+        else:
+            self._set_state("idle", "Ready")
 
     def handle_say(self, text: str, *, speak: bool, lang: str = "auto") -> None:
-        """Speaks hub replies according to speak_replies setting."""
+        """Speaks hub replies according to speak_replies setting and opens follow-up window."""
         mode = (self.speak_replies or "voice_only").lower()
         should_speak = mode == "always" or (mode == "voice_only" and speak)
         if should_speak and text:
-            self.tts.speak(redact_otp(text), lang=lang)
+            self._tts_speaking = True
+            try:
+                self.tts.speak(redact_otp(text), lang=lang)
+            finally:
+                self._tts_speaking = False
+            if self.listening and not self.muted and self.open_follow_up():
+                self._set_state("listening", "Listening for follow-up...")

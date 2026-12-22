@@ -11,9 +11,13 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
 import numpy as np
+
+from assistant.voice.wake_gate import Candidate, SegmenterConfig, UtteranceSegmenter, evaluate_gate, segment_features
+from assistant.voice.wake_tuning import WakeTuning
 
 log = logging.getLogger("assistant.voice.wake")
 DEFAULT_WAKE_PHRASE = "hey onyx"
@@ -47,29 +51,62 @@ class OpenWakeWordEngine(WakeEngine):
         *,
         wake_phrase: str = DEFAULT_WAKE_PHRASE,
         model_paths: list[str] | None = None,
-        sensitivity: float = 0.5,
+        sensitivity: float = 0.6,
         cooldown_s: float = 2.0,
+        consecutive_frames: int = 3,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.wake_phrase = wake_phrase or DEFAULT_WAKE_PHRASE
         self.model_paths = list(model_paths or [])
-        self.sensitivity = max(0.05, min(0.99, float(sensitivity)))
+        self.sensitivity = max(0.05, min(0.99, float(sensitivity)))  # score threshold
+        self.threshold = self.sensitivity
+        self.consecutive_frames = max(1, int(consecutive_frames))
         self.cooldown_s = max(0.2, float(cooldown_s))
+        self._consec = 0
+        self._pending = bytearray()
         self._clock = clock or time.monotonic
         self._last_trigger_ts: float = -1e9
         self._on_wake: Callable[[float], None] | None = None
         self._model = None
         self._started = False
 
+    @staticmethod
+    def _ensure_lean_openwakeword_imports() -> None:
+        """Prevents openwakeword/__init__.py from pulling unused scipy/sklearn in lean frozen builds."""
+        import importlib.util
+        import types
+
+        def _has_mod(name: str) -> bool:
+            try:
+                return importlib.util.find_spec(name) is not None
+            except Exception:
+                return False
+
+        if _has_mod("scipy") and _has_mod("sklearn"):
+            return
+        if "openwakeword.custom_verifier_model" not in sys.modules:
+            stub = types.ModuleType("openwakeword.custom_verifier_model")
+            stub.train_custom_verifier = lambda *a, **k: (_ for _ in ()).throw(
+                RuntimeError("train_custom_verifier requires scipy and scikit-learn")
+            )
+            sys.modules["openwakeword.custom_verifier_model"] = stub
+
     def _resolve_wakeword_models(self) -> list[str]:
         from pathlib import Path
+        self._ensure_lean_openwakeword_imports()
         import openwakeword  # type: ignore
 
         if self.model_paths:
             return list(self.model_paths)
 
-        # Custom .onnx override placed by user takes priority (e.g. ~/.remote_pc_wake_models/hey_agent.onnx)
         slug = self.wake_phrase.strip().lower().replace(" ", "_")
+        # Bundled custom model (hey_onyx v3) ships with the app.
+        from pathlib import Path as _P
+        for _base in (_P(__file__).resolve().parent, _P(getattr(sys, "_MEIPASS", "")) / "assistant" / "voice"):
+            bundled = _base / "models" / f"{slug}.onnx"
+            if bundled.exists():
+                return [str(bundled)]
+        # Custom .onnx override placed by user (e.g. ~/.remote_pc_wake_models/hey_onyx.onnx)
         custom_dir = Path.home() / ".remote_pc_wake_models"
         for cand in (custom_dir / f"{slug}.onnx", custom_dir / f"{self.wake_phrase.strip()}.onnx"):
             if cand.exists():
@@ -100,6 +137,7 @@ class OpenWakeWordEngine(WakeEngine):
     def start(self, on_wake: Callable[[float], None]) -> None:
         self._on_wake = on_wake
         try:
+            self._ensure_lean_openwakeword_imports()
             from openwakeword.model import Model  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
@@ -108,32 +146,55 @@ class OpenWakeWordEngine(WakeEngine):
             ) from exc
 
         models = self._resolve_wakeword_models()
-        self._model = Model(wakeword_models=models, inference_framework="onnx")
+        try:
+            self._model = Model(wakeword_models=models, inference_framework="onnx")
+        except TypeError:
+            self._model = Model(wakeword_model_paths=models)
+        log.info(
+            "OpenWakeWordEngine started: models=%s threshold=%.2f consecutive=%d cooldown=%.1fs",
+            models,
+            self.threshold,
+            self.consecutive_frames,
+            self.cooldown_s,
+        )
         self._started = True
 
     def stop(self) -> None:
         self._started = False
         self._on_wake = None
         self._model = None
+        self._consec = 0
+        self._pending = bytearray()
 
     def process_chunk(self, pcm16: bytes) -> float | None:
+        """Feed 16 kHz mono PCM16; scores in exact 1280-sample (80 ms) frames.
+
+        Trigger requires `consecutive_frames` frames >= threshold (v3: th0.6 k3),
+        then a 2 s refractory. TV/Insta speech gives isolated high frames; the
+        real phrase sustains, which is what makes k>1 effective.
+        """
         if not self._started or self._model is None or not pcm16:
             return None
-        samples = np.frombuffer(pcm16[: (len(pcm16) // 2) * 2], dtype=np.int16)
-        if samples.size == 0:
-            return None
-        preds = self._model.predict(samples)
-        if not isinstance(preds, dict) or not preds:
-            return None
-        top_score = max(float(v) for v in preds.values())
-        if top_score >= self.sensitivity:
-            now = float(self._clock())
-            if (now - self._last_trigger_ts) >= self.cooldown_s:
-                self._last_trigger_ts = now
-                if self._on_wake is not None:
-                    self._on_wake(top_score)
-                return top_score
-        return None
+        self._pending.extend(pcm16[: (len(pcm16) // 2) * 2])
+        frame_bytes = 1280 * 2
+        result = None
+        while len(self._pending) >= frame_bytes:
+            frame = bytes(self._pending[:frame_bytes]); del self._pending[:frame_bytes]
+            samples = np.frombuffer(frame, dtype=np.int16)
+            preds = self._model.predict(samples)
+            if not isinstance(preds, dict) or not preds:
+                self._consec = 0; continue
+            top = max(float(v) for v in preds.values())
+            self._consec = self._consec + 1 if top >= self.threshold else 0
+            if self._consec >= self.consecutive_frames:
+                now = float(self._clock())
+                if (now - self._last_trigger_ts) >= self.cooldown_s:
+                    self._last_trigger_ts = now
+                    if self._on_wake is not None:
+                        self._on_wake(top)
+                    result = top
+                self._consec = 0
+        return result
 
 
 class FakeWakeEngine(WakeEngine):
@@ -215,19 +276,36 @@ using System.Globalization;
 using System.IO;
 using System.Speech.AudioFormat;
 using System.Speech.Recognition;
+using System.Text;
 using System.Threading;
 
 public static class WakeRunner {
+    private static string Norm(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        StringBuilder sb = new StringBuilder();
+        bool lastSpace = true;
+        foreach (char ch in s.ToLowerInvariant()) {
+            if (char.IsLetterOrDigit(ch)) { sb.Append(ch); lastSpace = false; }
+            else if (!lastSpace) { sb.Append(' '); lastSpace = true; }
+        }
+        return sb.ToString().Trim();
+    }
+
     private static bool MatchesPhrase(string text, string[] phrases) {
-        if (string.IsNullOrWhiteSpace(text)) return false;
-        string t = text.Trim().ToLowerInvariant();
+        string t = Norm(text);
+        if (t.Length == 0) return false;
         foreach (string p in phrases) {
-            if (string.IsNullOrEmpty(p)) continue;
-            if (t == p || t.StartsWith(p + " ") || t.StartsWith(p + ",") || t.Contains(" " + p)) {
-                return true;
-            }
+            string q = Norm(p);
+            if (q.Length == 0) continue;
+            if (t == q || t.StartsWith(q + " ")) return true;
         }
         return false;
+    }
+
+    private static string Clean(string s) {
+        if (s == null) return "-";
+        string c = s.Replace("\r", " ").Replace("\n", " ").Trim();
+        return c.Length == 0 ? "-" : c;
     }
 
     private static int ReadExact(Stream s, byte[] buf, int count) {
@@ -240,7 +318,30 @@ public static class WakeRunner {
         return total;
     }
 
-    public static void Run(string[] phrases, double minConf) {
+    private static string Decide(RecognitionResult r, string[] phrases, double minConf, double dictMinConf) {
+        string gram = (r.Grammar != null && r.Grammar.Name != null && r.Grammar.Name.Length > 0) ? r.Grammar.Name : "-";
+        string text = Clean(r.Text);
+        double conf = r.Confidence;
+        bool phrase = MatchesPhrase(r.Text, phrases);
+        bool ok = false;
+        string reason = "ok";
+        if (gram == "dict") {
+            // The dictation grammar won: ordinary speech. Accept only if it literally heard the phrase.
+            if (!phrase) { reason = "dictation_won"; }
+            else if (conf < dictMinConf) { reason = "dict_below_conf"; }
+            else { ok = true; }
+        } else {
+            if (!phrase) { reason = "not_phrase"; }
+            else if (conf < minConf) { reason = "below_conf"; }
+            else { ok = true; }
+        }
+        if (ok) {
+            return string.Format(CultureInfo.InvariantCulture, "WAKE {0:F3} {1} {2}", conf, gram, text);
+        }
+        return string.Format(CultureInfo.InvariantCulture, "MISS {0} {1:F3} {2} {3}", reason, conf, gram, text);
+    }
+
+    public static void Run(string[] phrases, double minConf, double dictMinConf, int rejThreshold, bool compete, bool wildcard) {
         SpeechRecognitionEngine rec = null;
         foreach (string loc in new[] { "en-US", "en-GB", "en-IN" }) {
             try { rec = new SpeechRecognitionEngine(new CultureInfo(loc)); break; } catch { rec = null; }
@@ -251,15 +352,23 @@ public static class WakeRunner {
             rec = new SpeechRecognitionEngine(all[0]);
         }
 
-        // Focused wake + phonetic grammar ONLY (no DictationGrammar interfering with short words).
+        // Exact wake grammar. With compete=true a dictation grammar is loaded beside it so that
+        // ordinary speech is recognised as itself instead of being force-fitted onto the phrase.
         var choices = new Choices(phrases);
         var g1 = new Grammar(new GrammarBuilder(choices)) { Name = "wake" };
-        var gb2 = new GrammarBuilder(choices);
-        gb2.AppendWildcard();
-        var g2 = new Grammar(gb2) { Name = "wake_cmd" };
         rec.LoadGrammar(g1);
-        rec.LoadGrammar(g2);
-        try { rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 35); } catch { }
+        if (wildcard) {
+            var gb2 = new GrammarBuilder(choices);
+            gb2.AppendWildcard();
+            var g2 = new Grammar(gb2) { Name = "wake_cmd" };
+            rec.LoadGrammar(g2);
+        }
+        if (compete) {
+            var dg = new DictationGrammar();
+            dg.Name = "dict";
+            rec.LoadGrammar(dg);
+        }
+        try { rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", rejThreshold); } catch { }
         rec.InitialSilenceTimeout = TimeSpan.Zero;
         rec.BabbleTimeout = TimeSpan.Zero;
         rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(120);
@@ -279,7 +388,7 @@ public static class WakeRunner {
             int len = BitConverter.ToInt32(hdr, 0);
             if (len <= 0 || len > 512000) {
                 if (len < 0) break;
-                Console.Out.WriteLine("MISS");
+                Console.Out.WriteLine("MISS bad_length 0.000 - -");
                 Console.Out.Flush();
                 continue;
             }
@@ -287,22 +396,18 @@ public static class WakeRunner {
             int got = ReadExact(stdin, buf, len);
             if (got < len) break;
 
-            string reply = "MISS";
+            string reply = "MISS none 0.000 - -";
             try {
                 using (var ms = new MemoryStream(buf, 0, len + tailPad.Length, false)) {
                     rec.SetInputToAudioStream(ms, fmt);
-                    var r = rec.Recognize();
-                    if (r != null && r.Confidence >= minConf && MatchesPhrase(r.Text ?? "", phrases)) {
-                        reply = string.Format(
-                            CultureInfo.InvariantCulture,
-                            "WAKE {0:F3} {1} {2}",
-                            r.Confidence,
-                            r.Grammar != null ? r.Grammar.Name : "wake",
-                            r.Text ?? ""
-                        );
+                    RecognitionResult r = rec.Recognize();
+                    if (r != null) {
+                        reply = Decide(r, phrases, minConf, dictMinConf);
                     }
                 }
-            } catch { }
+            } catch (Exception ex) {
+                reply = "MISS error 0.000 - " + Clean(ex.Message);
+            }
             Console.Out.WriteLine(reply);
             Console.Out.Flush();
         }
@@ -311,24 +416,105 @@ public static class WakeRunner {
 }
 "@
 
-[WakeRunner]::Run(@(__PHRASES__), __MIN_CONF__)
+[WakeRunner]::Run(@(__PHRASES__), __MIN_CONF__, __DICT_MIN_CONF__, __REJ__, __COMPETE__, __WILDCARD__)
 """
 
 
-def _phonetic_variants_for_sapi(phrases: list[str]) -> list[str]:
-    out = list(phrases)
-    joined = " ".join(phrases)
+def build_sapi_script(phrases: list[str], tuning: WakeTuning, sensitivity: float) -> str:
+    """Fills the PowerShell/C# worker template (pure function, unit-testable on any OS)."""
+    ps_phrases = ", ".join('"' + p.replace('"', "") + '"' for p in phrases)
+    return (
+        _SAPI_WAKE_PS_TEMPLATE.replace("__PHRASES__", ps_phrases)
+        .replace("__MIN_CONF__", f"{tuning.min_confidence(sensitivity):.2f}")
+        .replace("__DICT_MIN_CONF__", f"{tuning.dictation_min_confidence:.2f}")
+        .replace("__REJ__", str(int(tuning.reject_threshold)))
+        .replace("__COMPETE__", "$true" if tuning.competing_grammar else "$false")
+        .replace("__WILDCARD__", "$true" if tuning.wildcard_grammar else "$false")
+    )
+
+
+_LEGACY_LOOSE_ONYX_VARIANTS = ("hey onix", "onix", "hey onex", "onex", "oh nix", "on x", "hi onyx", "ok onyx", "a onyx")
+_SPELLING_ONYX_VARIANTS = ("hey onix", "hey onex")  # same sound, different spelling only
+
+
+def _phonetic_variants_for_sapi(phrases: list[str], tuning: WakeTuning | None = None) -> list[str]:
+    """Phrase list handed to the recogniser.
+
+    legacy: exact phrases + bare name + loose phonetic fragments ("on x", "a onyx", "oh nix", ...).
+    strict: the full "hey <name>" phrase and pure spelling variants only; fragments such as "on x"
+            or a bare "onyx" match everyday speech and are opt-in (`allow_bare_name`, `loose_variants`).
+    """
+    t = tuning or WakeTuning.legacy()
+    base = list(phrases)
+    out: list[str] = []
+    for p in base:
+        words = p.split()
+        # A bare name is a one-word entry that is also the tail of a "hey <name>" entry.
+        is_bare_of_hey = len(words) == 1 and any(q.startswith("hey ") and q[4:].strip() == p for q in base)
+        if is_bare_of_hey and not t.allow_bare_name:
+            continue
+        if p not in out:
+            out.append(p)
+    joined = " ".join(base)
     if "onyx" in joined:
-        for v in ("hey onix", "onix", "hey onex", "onex", "oh nix", "on x", "hi onyx", "ok onyx", "a onyx"):
+        extra = _LEGACY_LOOSE_ONYX_VARIANTS if t.loose_variants else _SPELLING_ONYX_VARIANTS
+        for v in extra:
             if v not in out:
                 out.append(v)
     return out
 
 
+@dataclass
+class RecognitionOutcome:
+    accepted: bool
+    confidence: float = 0.0
+    grammar: str = ""
+    text: str = ""
+    reason: str = ""
+
+
+def parse_recognizer_line(line: str) -> RecognitionOutcome:
+    """Parses one reply line from the C# worker ("WAKE conf gram text" / "MISS reason conf gram text")."""
+    line = (line or "").strip()
+    if line.startswith("WAKE "):
+        parts = line.split(" ", 3)
+        try:
+            conf = float(parts[1])
+        except Exception:
+            conf = 0.75
+        gram = parts[2] if len(parts) > 2 else ""
+        text = parts[3] if len(parts) > 3 else ""
+        return RecognitionOutcome(True, conf, gram, text, "ok")
+    if line.startswith("MISS"):
+        parts = line.split(" ", 4)
+        reason = parts[1] if len(parts) > 1 else "miss"
+        try:
+            conf = float(parts[2]) if len(parts) > 2 else 0.0
+        except Exception:
+            conf = 0.0
+        gram = parts[3] if len(parts) > 3 else ""
+        text = parts[4] if len(parts) > 4 else ""
+        return RecognitionOutcome(False, conf, gram, text, reason)
+    return RecognitionOutcome(False, 0.0, "", line, "unparsed")
+
+
+@dataclass
+class _Job:
+    pcm: bytes
+    kind: str
+    features: dict[str, float] = field(default_factory=dict)
+
+
 class WindowsSpeechWakeEngine(WakeEngine):
-    """iPhone-style two-pass offline wake engine on Windows:
-    Stage 1: Local adaptive noise-floor VAD + rolling ring buffer (0 network, low CPU).
-    Stage 2: User Log-Mel DTW VoicePrint (if trained) + fast phonetic SAPI recognizer.
+    """Two-stage offline wake engine on Windows.
+
+    Stage 1 (Python, `wake_gate`): adaptive noise-floor segmenter -> one candidate per complete
+              utterance -> acoustic gate (duration / voicing / level).
+    Stage 2: Windows System.Speech recognizer with an exact wake grammar plus (strict profile) a
+              competing dictation grammar; optional personal-voiceprint *veto*.
+
+    Behaviour is selected by a `WakeTuning` preset (`strict` by default, `legacy` = old behaviour).
+    A `recognizer` callable can be injected (tests, offline evaluation) instead of the PowerShell worker.
     """
 
     def __init__(
@@ -336,117 +522,147 @@ class WindowsSpeechWakeEngine(WakeEngine):
         *,
         wake_phrase: str = "hey onyx",
         sensitivity: float = 0.5,
-        cooldown_s: float = 2.0,
+        cooldown_s: float | None = None,
         clock: Callable[[], float] | None = None,
         voiceprint_store: object | None = None,
+        tuning: WakeTuning | None = None,
+        recognizer: Callable[[bytes], RecognitionOutcome | None] | None = None,
         eval_mode: bool = False,
-        phrases_override: list[str] | None = None,
-        eval_marks: tuple[int, ...] = (5, 9, 13, 17),
-        on_trigger_detail: Callable[[dict], None] | None = None,
     ) -> None:
+        self.tuning = tuning or WakeTuning.strict()
         self.wake_phrase = wake_phrase
-        self.phrases = (
-            [str(p) for p in phrases_override if str(p).strip()]
-            if phrases_override is not None
-            else _phonetic_variants_for_sapi(expand_wake_phrases(wake_phrase))
-        )
+        self.phrases = _phonetic_variants_for_sapi(expand_wake_phrases(wake_phrase), self.tuning)
         self.sensitivity = max(0.05, min(0.99, float(sensitivity)))
-        self.cooldown_s = max(0.0, float(cooldown_s))
+        self.cooldown_s = max(0.2, float(self.tuning.cooldown_s if cooldown_s is None else cooldown_s))
         self._clock = clock or time.monotonic
         self._last_trigger_ts: float = -1e9
         self._on_wake: Callable[[float], None] | None = None
-        self._on_trigger_detail = on_trigger_detail
         self._proc: subprocess.Popen[bytes] | None = None
-        self.eval_mode = bool(eval_mode)
-        self._cand_q: queue.Queue[tuple[bytes, dict] | None] = queue.Queue(maxsize=0 if self.eval_mode else 12)
+        self._recognizer = recognizer
+        self._eval_mode = bool(eval_mode)
+        self._cand_q: queue.Queue[_Job | None] = queue.Queue(maxsize=0 if self._eval_mode else 12)
         self._worker_t: threading.Thread | None = None
         self._ready_ev = threading.Event()
         self._lock = threading.Lock()
         self._pending_score: float | None = None
         self._started = False
+        self._debug_sink: Callable[[dict[str, Any], bytes], None] | None = None
+        self.last_info: dict[str, Any] = {}
+        self._trigger_events: list[dict[str, Any]] = []
 
-        # Stage-1 adaptive speech onset segmenter state
-        self._ring: deque[bytes] = deque(maxlen=22)  # ~1.76s rolling history
-        self._noise_floor: float = 120.0
-        self._in_speech: bool = False
-        self._speech_buf: bytearray = bytearray()
-        self._speech_chunks: int = 0
-        self._quiet_chunks: int = 0
-        self._eval_marks: tuple[int, ...] = tuple(eval_marks)
+        self._seg = UtteranceSegmenter(self.tuning.segmenter_config())
 
-        # Measurement / diagnostic counters (Step 0)
-        self.candidates_submitted: int = 0
-        self.candidates_dropped: int = 0
-        self.prefix_candidates_submitted: int = 0
-        self.final_candidates_submitted: int = 0
-        self._trigger_events: list[dict] = []
-
-        # Voiceprint is ONLY enabled when explicitly passed by the caller.
-        self._vp_store = voiceprint_store
-
-    def config_summary(self) -> dict[str, object]:
-        vp_count = int(getattr(self._vp_store, "count", lambda: 0)()) if self._vp_store is not None else 0
-        vp_thresh = float(getattr(self._vp_store, "threshold", 0.0)) if self._vp_store is not None else None
-        min_conf = max(0.36, min(0.70, 0.56 - (self.sensitivity * 0.24)))
-        return {
-            "engine": "sapi",
-            "wake_phrase": self.wake_phrase,
-            "sensitivity": round(self.sensitivity, 3),
-            "sapi_min_conf": round(min_conf, 3),
-            "cooldown_s": round(self.cooldown_s, 3),
-            "eval_marks": list(self._eval_marks),
-            "phrase_variants": list(self.phrases),
-            "voiceprint_enabled": bool(self._vp_store is not None and vp_count > 0),
-            "voiceprint_samples": vp_count,
-            "voiceprint_threshold": round(vp_thresh, 3) if vp_thresh is not None else None,
-            "eval_mode": self.eval_mode,
-            "queue_maxsize": self._cand_q.maxsize,
+        self._stats: dict[str, Any] = {
+            "candidates_submitted": 0,
+            "candidates_processed": 0,
+            "queue_dropped": 0,
+            "gated": {},
+            "rejected": {},
+            "vetoed": 0,
+            "accepted": {},
         }
 
-    def stats_summary(self) -> dict[str, int]:
-        return {
-            "candidates_submitted": self.candidates_submitted,
-            "candidates_dropped": self.candidates_dropped,
-            "prefix_candidates_submitted": self.prefix_candidates_submitted,
-            "final_candidates_submitted": self.final_candidates_submitted,
-        }
+        mode = self.tuning.voiceprint_mode
+        if voiceprint_store is not None:
+            self._vp_store = voiceprint_store
+        elif mode != "off":
+            try:
+                from assistant.voice.voiceprint import VoicePrintStore
 
-    def drain_trigger_events(self) -> list[dict]:
+                self._vp_store = VoicePrintStore(threshold=max(0.64, 0.80 - self.sensitivity * 0.14))
+            except Exception:
+                self._vp_store = None
+        else:
+            self._vp_store = None  # never load a hidden per-machine voiceprint unless asked to
+
+    # ------------------------------------------------------------------ public helpers
+    def set_debug_sink(self, sink: Callable[[dict[str, Any], bytes], None] | None) -> None:
+        """Receives (info, candidate_pcm) for every accepted trigger (soak/diagnostics)."""
+        self._debug_sink = sink
+
+    def stats(self) -> dict[str, Any]:
         with self._lock:
-            out = list(self._trigger_events)
-            self._trigger_events.clear()
+            snap = {
+                k: (dict(v) if isinstance(v, dict) else v) for k, v in self._stats.items()
+            }
+        snap["segmenter"] = self._seg.stats.as_dict()
+        return snap
+
+    def describe(self) -> dict[str, Any]:
+        d = self.tuning.describe(self.sensitivity)
+        d["phrases"] = list(self.phrases)
+        d["voiceprint_enrolled"] = int(getattr(self._vp_store, "count", lambda: 0)()) if self._vp_store is not None else 0
+        d["eval_mode"] = self._eval_mode
+        return d
+
+    @property
+    def candidates_submitted(self) -> int:
+        return int(self._stats["candidates_submitted"])
+
+    @property
+    def candidates_dropped(self) -> int:
+        return int(self._stats["queue_dropped"])
+
+    def config_summary(self) -> dict[str, Any]:
+        """Step-0 measurement summary (compat API for test_phase3_wake_step0)."""
+        return {
+            "voiceprint_enabled": self._vp_store is not None,
+            "eval_marks": [5, 9, 13, 17],
+            "queue_maxsize": int(self._cand_q.maxsize),
+            "eval_mode": self._eval_mode,
+            "phrase_variants": list(self.phrases),
+            "profile": self.tuning.name,
+            "cooldown_s": self.cooldown_s,
+        }
+
+    def drain_trigger_events(self) -> list[dict[str, Any]]:
+        """Returns and clears trigger events; also clears any pending score (no cross-clip leak)."""
+        with self._lock:
+            events, self._trigger_events = self._trigger_events, []
             self._pending_score = None
-            return out
+        return events
 
     def reload_voiceprint(self) -> int:
         if self._vp_store is not None and hasattr(self._vp_store, "load"):
             return int(self._vp_store.load())
         return 0
 
+    def _bump(self, group: str, key: str) -> None:
+        with self._lock:
+            d = self._stats[group]
+            d[key] = int(d.get(key, 0)) + 1
+
+    # ------------------------------------------------------------------ lifecycle
     def start(self, on_wake: Callable[[float], None]) -> None:
-        if sys.platform != "win32":
+        if self._recognizer is None and sys.platform != "win32":
             raise RuntimeError("WindowsSpeechWakeEngine requires Windows.")
         self._on_wake = on_wake
         self._ready_ev.clear()
         with self._lock:
             self._pending_score = None
-            self._trigger_events.clear()
-        self.candidates_submitted = 0
-        self.candidates_dropped = 0
-        self.prefix_candidates_submitted = 0
-        self.final_candidates_submitted = 0
-        self._ring.clear()
-        self._in_speech = False
-        self._speech_buf.clear()
-        self._speech_chunks = 0
-        self._quiet_chunks = 0
+        self._seg.reset()
 
-        ps_phrases = ", ".join('"' + p.replace('"', "") + '"' for p in self.phrases)
-        # Allow wildcard wake phrases ("Hey Onyx ...") down to ~0.42 while rejecting normal chat
-        min_conf = max(0.36, min(0.70, 0.56 - (self.sensitivity * 0.24)))
-        script = (
-            _SAPI_WAKE_PS_TEMPLATE.replace("__PHRASES__", ps_phrases).replace("__MIN_CONF__", f"{min_conf:.2f}")
-        )
+        if self._recognizer is None:
+            self._launch_sapi_process()
+        else:
+            self._ready_ev.set()
+        self._started = True
+        self._worker_t = threading.Thread(target=self._eval_loop, daemon=True, name="sapi-wake-eval")
+        self._worker_t.start()
+        if self._recognizer is None:
+            self._ready_ev.wait(timeout=10.0)
+            if self._proc is not None and self._proc.poll() is not None:
+                err = b""
+                try:
+                    if self._proc.stderr is not None:
+                        err = self._proc.stderr.read()
+                except Exception:
+                    pass
+                self.stop()
+                raise RuntimeError(f"Windows Speech wake engine exited early: {err.decode('utf-8', errors='replace').strip()}")
+
+    def _launch_sapi_process(self) -> None:
+        script = build_sapi_script(self.phrases, self.tuning, self.sensitivity)
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._proc = subprocess.Popen(
@@ -457,53 +673,131 @@ class WindowsSpeechWakeEngine(WakeEngine):
             bufsize=0,
             creationflags=flags,
         )
-        self._started = True
-        self._worker_t = threading.Thread(target=self._eval_loop, daemon=True, name="sapi-wake-eval")
-        self._worker_t.start()
-        self._ready_ev.wait(timeout=10.0)
-        if self._proc.poll() is not None:
-            err = b""
+
+    def _recognize(self, pcm: bytes) -> RecognitionOutcome | None:
+        """One recognition round-trip; returns None when the recogniser is gone."""
+        if self._recognizer is not None:
+            return self._recognizer(pcm)
+        import struct
+
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            return None
+        try:
+            proc.stdin.write(struct.pack("<I", len(pcm)) + pcm)
+            proc.stdin.flush()
+            raw = proc.stdout.readline()
+        except Exception:
+            return None
+        if not raw:
+            return None
+        return parse_recognizer_line(raw.decode("utf-8", errors="replace"))
+
+    # ------------------------------------------------------------------ worker
+    def _eval_loop(self) -> None:
+        if self._recognizer is None:
+            proc = self._proc
+            if proc is None or proc.stdout is None or proc.stdin is None:
+                return
             try:
-                if self._proc.stderr is not None:
-                    err = self._proc.stderr.read()
+                ready_line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
+                if ready_line == "READY":
+                    self._ready_ev.set()
+            except Exception:
+                return
+
+        mode = self.tuning.voiceprint_mode
+        while self._started and (self._recognizer is not None or (self._proc is not None and self._proc.poll() is None)):
+            try:
+                job = self._cand_q.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            try:
+                if job is None:
+                    break
+                self._process_job(job, mode)
+            finally:
+                with self._lock:
+                    self._stats["candidates_processed"] += 1
+                try:
+                    self._cand_q.task_done()
+                except ValueError:
+                    pass
+
+    def _voiceprint_ready(self) -> bool:
+        st = self._vp_store
+        if st is None:
+            return False
+        try:
+            return int(st.count()) >= max(1, int(self.tuning.voiceprint_min_samples))
+        except Exception:
+            return False
+
+    def _process_job(self, job: _Job, mode: str) -> None:
+        # Legacy fast path: a personal voiceprint match wakes immediately, SAPI is never consulted.
+        if mode == "bypass" and self._vp_store is not None and getattr(self._vp_store, "count", lambda: 0)() > 0:
+            try:
+                sim = float(self._vp_store.match(job.pcm))
+                thresh = float(getattr(self._vp_store, "threshold", 0.72))
+                if sim >= thresh:
+                    self._emit_wake(
+                        min(0.99, sim + 0.08),
+                        {"path": "voiceprint", "similarity": round(sim, 3), "kind": job.kind, "features": job.features},
+                        job.pcm,
+                    )
+                    return
             except Exception:
                 pass
-            self.stop()
-            raise RuntimeError(f"Windows Speech wake engine exited early: {err.decode('utf-8', errors='replace').strip()}")
 
-    def _emit_wake(
-        self,
-        score: float,
-        *,
-        path: str = "sapi",
-        text: str = "",
-        grammar: str = "",
-        mark: str = "unknown",
-    ) -> None:
+        outcome = self._recognize(job.pcm)
+        if outcome is None:
+            self._bump("rejected", "recognizer_unavailable")
+            return
+        if not outcome.accepted:
+            self._bump("rejected", outcome.reason or "miss")
+            return
+
+        info: dict[str, Any] = {
+            "path": "sapi",
+            "confidence": round(outcome.confidence, 3),
+            "grammar": outcome.grammar,
+            "text": outcome.text,
+            "kind": job.kind,
+            "features": job.features,
+        }
+        if mode == "veto" and self._voiceprint_ready():
+            try:
+                sim = float(self._vp_store.match(job.pcm))  # type: ignore[union-attr]
+                thr = max(0.45, float(getattr(self._vp_store, "threshold", 0.72)) - float(self.tuning.voiceprint_veto_margin))
+                info["voiceprint_similarity"] = round(sim, 3)
+                if sim < thr:
+                    with self._lock:
+                        self._stats["vetoed"] += 1
+                    return
+            except Exception:
+                pass
+        self._emit_wake(max(outcome.confidence, 0.70), info, job.pcm)
+
+    def _emit_wake(self, score: float, info: dict[str, Any] | None = None, pcm: bytes = b"", **kw: Any) -> None:
+        if info is None:
+            info = {"path": kw.get("path", "sapi"), "text": kw.get("text", ""), "grammar": kw.get("grammar", ""), "mark": kw.get("mark", "final")}
+        info = {**info, **{k: v for k, v in kw.items() if k not in info}}
         now = float(self._clock())
-        event: dict | None = None
         with self._lock:
             if (now - self._last_trigger_ts) < self.cooldown_s:
+                self._stats["rejected"]["cooldown"] = int(self._stats["rejected"].get("cooldown", 0)) + 1
                 return
             self._last_trigger_ts = now
             self._pending_score = score
-            self._in_speech = False
-            self._speech_buf.clear()
-            self._speech_chunks = 0
-            self._quiet_chunks = 0
-            event = {
-                "ts": now,
-                "path": path,
-                "score": float(score),
-                "text": text,
-                "grammar": grammar,
-                "mark": mark,
-                "is_final": mark == "final",
-            }
-            self._trigger_events.append(event)
-        if self._on_trigger_detail is not None:
+            path = str(info.get("path", "?"))
+            self._stats["accepted"][path] = int(self._stats["accepted"].get(path, 0)) + 1
+            self.last_info = dict(info)
+            self._trigger_events.append({"score": score, **dict(info)})
+        self._seg.request_reset()  # applied by the audio thread on its next chunk
+        sink = self._debug_sink
+        if sink is not None:
             try:
-                self._on_trigger_detail(dict(event))
+                sink(dict(info), pcm)
             except Exception:
                 pass
         if self._on_wake is not None:
@@ -512,159 +806,64 @@ class WindowsSpeechWakeEngine(WakeEngine):
             except Exception:
                 pass
 
-    def _eval_loop(self) -> None:
-        import struct
+    # ------------------------------------------------------------------ audio thread
+    def pending(self) -> int:
+        """Candidates submitted but not yet fully processed."""
+        return int(getattr(self._cand_q, "unfinished_tasks", 0))
 
-        proc = self._proc
-        if proc is None or proc.stdout is None or proc.stdin is None:
-            return
-        try:
-            ready_line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
-            if ready_line == "READY":
-                self._ready_ev.set()
-        except Exception:
-            return
-
-        while self._started and proc.poll() is None:
-            try:
-                item = self._cand_q.get(timeout=0.25)
-            except queue.Empty:
-                continue
-            try:
-                if item is None:
-                    break
-                cand, meta = item
-                mark = str(meta.get("mark", "unknown"))
-
-                # Fast path 1: personal iPhone-style Log-Mel DTW voiceprint if trained
-                if self._vp_store is not None and getattr(self._vp_store, "count", lambda: 0)() > 0:
-                    try:
-                        sim = float(self._vp_store.match(cand))
-                        thresh = float(getattr(self._vp_store, "threshold", 0.72))
-                        if sim >= thresh:
-                            self._emit_wake(
-                                min(0.99, sim + 0.08),
-                                path="voiceprint",
-                                text="(voiceprint_dtw)",
-                                grammar="voiceprint",
-                                mark=mark,
-                            )
-                            continue
-                    except Exception:
-                        pass
-
-                # Path 2: fast phonetic SAPI window check
-                try:
-                    proc.stdin.write(struct.pack("<I", len(cand)) + cand)
-                    proc.stdin.flush()
-                    raw = proc.stdout.readline()
-                except Exception:
-                    break
-                if not raw:
-                    break
-                line = raw.decode("utf-8", errors="replace").strip()
-                if line.startswith("WAKE "):
-                    parts = line.split(" ", 3)
-                    try:
-                        score = float(parts[1])
-                    except Exception:
-                        score = 0.75
-                    grammar_name = parts[2] if len(parts) > 2 else "wake"
-                    rec_text = parts[3] if len(parts) > 3 else ""
-                    self._emit_wake(
-                        max(score, 0.70),
-                        path="sapi",
-                        text=rec_text,
-                        grammar=grammar_name,
-                        mark=mark,
-                    )
-            finally:
-                try:
-                    self._cand_q.task_done()
-                except ValueError:
-                    pass
-
-    def drain(self, timeout_s: float = 10.0) -> None:
+    def drain(self, timeout_s: float = 5.0, raise_on_timeout: bool = True) -> bool:
+        """Waits until every submitted candidate has been processed. Returns True when drained."""
         deadline = time.monotonic() + max(0.05, float(timeout_s))
-        while getattr(self._cand_q, "unfinished_tasks", 0) > 0:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"WindowsSpeechWakeEngine.drain() timed out after {timeout_s:.2f}s "
-                    f"with {self._cand_q.unfinished_tasks} candidate(s) unfinished"
-                )
-            if self._proc is None or self._proc.poll() is not None:
-                raise RuntimeError(
-                    f"WindowsSpeechWakeEngine worker exited with {self._cand_q.unfinished_tasks} candidate(s) unfinished"
-                )
-            time.sleep(0.01)
+        while self.pending() > 0 and time.monotonic() < deadline:
+            if self._recognizer is None and (self._proc is None or self._proc.poll() is not None):
+                break
+            time.sleep(0.005)
+        ok = self.pending() == 0
+        if not ok and raise_on_timeout:
+            raise TimeoutError(f"wake engine did not drain within {timeout_s}s ({self.pending()} candidates pending)")
+        return ok
 
-    def _submit_candidate(self, cand: bytes, *, mark: str = "unknown") -> None:
-        if len(cand) < 4800:
+    def _submit(self, job: _Job) -> None:
+        if len(job.pcm) < 4800 and not self._eval_mode:
             return
+        with self._lock:
+            self._stats["candidates_submitted"] += 1
         try:
-            if not self.eval_mode and self._cand_q.full():
+            if self._cand_q.full():
                 try:
                     self._cand_q.get_nowait()
-                    self.candidates_dropped += 1
                     try:
                         self._cand_q.task_done()
                     except ValueError:
                         pass
+                    with self._lock:
+                        self._stats["queue_dropped"] += 1
                 except queue.Empty:
                     pass
-            self._cand_q.put_nowait((cand, {"mark": mark}))
-            self.candidates_submitted += 1
-            if mark == "final":
-                self.final_candidates_submitted += 1
-            else:
-                self.prefix_candidates_submitted += 1
+            self._cand_q.put_nowait(job)
         except Exception:
             pass
+
+    # Backwards-compatible name used by older tests/tools.
+    def _submit_candidate(self, cand: bytes, mark: str = "final") -> None:
+        self._submit(_Job(pcm=cand, kind=str(mark)))
+
+    def _handle_candidate(self, c: Candidate) -> None:
+        feats: dict[str, float] = {}
+        if c.kind != "prefix" and self.tuning.gate.enabled:
+            ft = segment_features(c.pcm)
+            feats = ft.as_dict()
+            ok, reason = evaluate_gate(ft, self.tuning.gate, c.kind)
+            if not ok:
+                self._bump("gated", reason)
+                return
+        self._submit(_Job(pcm=c.pcm, kind=c.kind, features=feats))
 
     def process_chunk(self, pcm16: bytes) -> float | None:
         if not self._started or not pcm16:
             return None
-
-        # Stage 1: adaptive RMS noise floor & speech onset segmentation
-        samples = np.frombuffer(pcm16[: len(pcm16) - (len(pcm16) % 2)], dtype=np.int16).astype(np.float32)
-        rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
-
-        pre_roll = b"".join(list(self._ring)[-3:])  # up to 240ms before onset
-        self._ring.append(pcm16)
-
-        trig_thresh = max(125.0, self._noise_floor * 2.15)
-        if not self._in_speech:
-            if rms < max(340.0, self._noise_floor * 1.65):
-                self._noise_floor = max(55.0, min(600.0, self._noise_floor * 0.94 + rms * 0.06))
-            if rms >= trig_thresh:
-                self._in_speech = True
-                self._speech_buf = bytearray(pre_roll + pcm16)
-                self._speech_chunks = 1
-                self._quiet_chunks = 0
-        else:
-            self._speech_buf.extend(pcm16)
-            if rms >= max(130.0, self._noise_floor * 1.7):
-                self._speech_chunks += 1
-                self._quiet_chunks = 0
-                if self._speech_chunks in self._eval_marks:
-                    # Submit sliding prefix so long continuous commands ("Hey Onyx open...") trigger early!
-                    self._submit_candidate(bytes(self._speech_buf[:36000]), mark=f"prefix:{self._speech_chunks}")
-            else:
-                self._quiet_chunks += 1
-                if self._quiet_chunks >= 2:
-                    if self._speech_chunks >= 3:
-                        self._submit_candidate(bytes(self._speech_buf[:44000]), mark="final")
-                    self._in_speech = False
-                    self._speech_buf.clear()
-                    self._speech_chunks = 0
-                    self._quiet_chunks = 0
-            if len(self._speech_buf) > 56000:
-                # Reset stale runaway segment (>1.75s)
-                self._in_speech = False
-                self._speech_buf.clear()
-                self._speech_chunks = 0
-                self._quiet_chunks = 0
-
+        for c in self._seg.feed(pcm16):
+            self._handle_candidate(c)
         with self._lock:
             sc = self._pending_score
             self._pending_score = None

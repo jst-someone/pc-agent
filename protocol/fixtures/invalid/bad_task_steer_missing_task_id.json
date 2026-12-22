@@ -1,0 +1,10 @@
+{
+  "type": "ai.task.steer",
+  "id": "steer-bad-001",
+  "session": "sess-001",
+  "ts": 1734500012.5,
+  "data": {
+    "text": "actually type goodbye",
+    "origin": "voice"
+  }
+}

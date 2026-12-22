@@ -24,6 +24,7 @@ from ui.components import (
     Tooltip,
 )
 from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
+from ui.threading_utils import run_bg
 
 _EVENT_LABELS = {
     "session_start": "Connected",
@@ -225,6 +226,12 @@ class ActivityPage:
             )
             badge_text = "Connection flapped" if item["flapping"] else friendly_event_label(kind)
             StatusBadge(row, badge_text, tone=tone, size=8).pack(side="left", padx=(0, SPACE_SM))
+            ts_txt = str(item.get("ts", ""))
+            if item["count"] > 1 and item.get("last_ts") and item["last_ts"] != ts_txt:
+                ts_txt = f"{ts_txt} ({item['count']} events)"
+            tk.Label(
+                row, text=ts_txt, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="e"
+            ).pack(side="right", padx=(SPACE_SM, 0))
             detail_txt = mask_otp_text(str(item.get("detail", "")), context_required=False)
             if item["count"] > 1:
                 detail_txt = f"{detail_txt} (×{item['count']})" if detail_txt else f"(×{item['count']})"
@@ -238,12 +245,6 @@ class ActivityPage:
                 justify="left",
                 wraplength=self._wrap_w,
             ).pack(side="left", fill="x", expand=True)
-            ts_txt = str(item.get("ts", ""))
-            if item["count"] > 1 and item.get("last_ts") and item["last_ts"] != ts_txt:
-                ts_txt = f"{ts_txt} ({item['count']} events)"
-            tk.Label(
-                row, text=ts_txt, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="e"
-            ).pack(side="right", padx=(SPACE_SM, 0))
 
     def _export_log(self):
         rows = getattr(self, "_visible_items", None) or []
@@ -260,15 +261,17 @@ class ActivityPage:
         )
         if not path:
             return
-        try:
+        snapshot = list(rows)
+
+        def _write_export() -> None:
             if path.lower().endswith(".json"):
                 with open(path, "w", encoding="utf-8") as fh:
-                    json.dump(rows, fh, indent=2, ensure_ascii=False)
+                    json.dump(snapshot, fh, indent=2, ensure_ascii=False)
             else:
                 with open(path, "w", encoding="utf-8", newline="") as fh:
                     w = csv.writer(fh)
                     w.writerow(["Timestamp", "Event", "Kind", "Detail", "Count"])
-                    for it in rows:
+                    for it in snapshot:
                         w.writerow([
                             it.get("ts", ""),
                             "Connection flapped" if it.get("flapping") else friendly_event_label(it.get("kind", "")),
@@ -276,6 +279,11 @@ class ActivityPage:
                             it.get("detail", ""),
                             it.get("count", 1),
                         ])
-            self.on_toast("Activity log exported", "good")
-        except Exception as exc:
-            self.on_toast(f"Export failed: {exc}", "bad")
+
+        run_bg(
+            self.parent,
+            _write_export,
+            on_done=lambda _r: self.on_toast("Activity log exported", "good"),
+            on_error=lambda exc: self.on_toast(f"Export failed: {exc}", "bad"),
+            name="export-activity-log",
+        )

@@ -16,7 +16,47 @@ APP_NAME = "PC Helper"
 APP_VERSION = "1.1.0"
 PUBLISHER = "PC Helper"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PCHelper"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE_NAME = "PCHelper"
+LEGACY_STARTUP_TASKS = ("RemotePCAgent", "PCHelperStartup")
 DEFAULT_INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "Programs" / APP_NAME
+
+
+def _remove_or_disable_scheduled_task(task_name: str, flags: int) -> str:
+    """Deletes a scheduled task, falling back to disabling it if deletion is denied."""
+    del_res = subprocess.run(
+        ["schtasks", "/Delete", "/TN", task_name, "/F"],
+        capture_output=True,
+        creationflags=flags,
+    )
+    if del_res.returncode == 0:
+        return "deleted"
+    dis_res = subprocess.run(
+        ["schtasks", "/Change", "/TN", task_name, "/DISABLE"],
+        capture_output=True,
+        creationflags=flags,
+    )
+    if dis_res.returncode == 0:
+        return "disabled"
+    return "absent_or_unchanged"
+
+
+def configure_autostart(dst_exe: Path, auto_startup: bool) -> dict[str, object]:
+    """Configures a single canonical Windows logon autostart entry (HKCU Run) and removes/disables duplicate tasks."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    startup_cmd = f'"{dst_exe}" --tray --no-replace'
+    if auto_startup:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as rk:
+            winreg.SetValueEx(rk, RUN_VALUE_NAME, 0, winreg.REG_SZ, startup_cmd)
+    else:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as rk:
+                winreg.DeleteValue(rk, RUN_VALUE_NAME)
+        except OSError:
+            pass
+    # Always remove or disable legacy Scheduled Tasks so HKCU Run and Scheduled Task never run together.
+    task_actions = {t: _remove_or_disable_scheduled_task(t, flags) for t in LEGACY_STARTUP_TASKS}
+    return {"method": "hkcu_run" if auto_startup else "none", "command": startup_cmd if auto_startup else "", "tasks": task_actions}
 
 
 def _resource_dir() -> Path:
@@ -130,31 +170,7 @@ def perform_install(
         )
 
     step(88, "Configuring startup option...")
-    run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    startup_cmd = f'"{dst_exe}" --tray --no-replace'
-    if auto_startup:
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, run_key) as rk:
-            winreg.SetValueEx(rk, "PCHelper", 0, winreg.REG_SZ, startup_cmd)
-        # Update/repair Scheduled Task if permitted, fallback to user-owned task name
-        res = subprocess.run(
-            ["schtasks", "/Create", "/TN", "RemotePCAgent", "/SC", "ONLOGON", "/TR", startup_cmd, "/F"],
-            capture_output=True,
-            creationflags=flags,
-        )
-        if res.returncode != 0:
-            subprocess.run(
-                ["schtasks", "/Create", "/TN", "PCHelperStartup", "/SC", "ONLOGON", "/TR", startup_cmd, "/F"],
-                capture_output=True,
-                creationflags=flags,
-            )
-    else:
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as rk:
-                winreg.DeleteValue(rk, "PCHelper")
-        except OSError:
-            pass
-        subprocess.run(["schtasks", "/Delete", "/TN", "RemotePCAgent", "/F"], capture_output=True, creationflags=flags)
-        subprocess.run(["schtasks", "/Delete", "/TN", "PCHelperStartup", "/F"], capture_output=True, creationflags=flags)
+    configure_autostart(dst_exe, auto_startup)
 
     if launch_after:
         step(95, "Launching PC Helper...")

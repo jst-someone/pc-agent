@@ -186,6 +186,39 @@ def _release_single_instance():
         _mutex_handle = None
 
 
+def deduplicate_autostart_on_startup() -> list[str]:
+    """On Windows upgrade, ensures only one autostart entry exists (removes/disables legacy tasks if HKCU Run\\PCHelper is present)."""
+    if sys.platform != "win32":
+        return []
+    cleaned: list[str] = []
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as rk:
+            val, _ = winreg.QueryValueEx(rk, "PCHelper")
+        if not str(val or "").strip():
+            return []
+    except OSError:
+        return []
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for task_name in ("RemotePCAgent", "PCHelperStartup"):
+        try:
+            q = subprocess.run(["schtasks", "/Query", "/TN", task_name], capture_output=True, timeout=4, creationflags=flags)
+            if q.returncode != 0:
+                continue
+            d = subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True, timeout=4, creationflags=flags)
+            if d.returncode == 0:
+                cleaned.append(f"{task_name}:deleted")
+                continue
+            dis = subprocess.run(["schtasks", "/Change", "/TN", task_name, "/DISABLE"], capture_output=True, timeout=4, creationflags=flags)
+            if dis.returncode == 0:
+                cleaned.append(f"{task_name}:disabled")
+        except Exception:
+            pass
+    return cleaned
+
+
 def _stop_existing_agent_processes():
     """Stop any running RemotePCAgent / agent.py instances before taking over."""
     if sys.platform != "win32":
@@ -984,7 +1017,10 @@ async def _ensure_pc_ai_session(hub: AssistantHub, mode: str | None = None, scop
 def _build_pc_voice_pipeline(require_wake_model: bool = True):
     global _voice_pipeline
     if _voice_pipeline is not None:
-        return _voice_pipeline
+        if require_wake_model and getattr(_voice_pipeline, "wake_unavailable", False):
+            _voice_pipeline = None
+        else:
+            return _voice_pipeline
     from assistant.voice import (
         OpenWakeWordEngine,
         SoundDeviceSource,
@@ -1010,6 +1046,12 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
     def _has_openwakeword_model(phrase: str) -> bool:
         from pathlib import Path
         slug = phrase.strip().lower().replace(" ", "_")
+        bases = [Path(__file__).resolve().parent / "assistant" / "voice"]
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            bases.append(Path(meipass) / "assistant" / "voice")
+        if any((b / "models" / f"{slug}.onnx").exists() for b in bases):
+            return True
         custom_dir = Path.home() / ".remote_pc_wake_models"
         if any((custom_dir / f"{n}.onnx").exists() for n in (slug, phrase.strip())):
             return True
@@ -1025,25 +1067,17 @@ def _build_pc_voice_pipeline(require_wake_model: bool = True):
     try:
         from assistant.voice.wake import WakeModelUnavailableError
 
-        eng_pref = str(getattr(cfg, "wake_engine", "sapi") or "sapi").strip().lower()
-        if eng_pref == "openwakeword":
-            if not _has_openwakeword_model(cfg.wake_phrase):
-                raise WakeModelUnavailableError(
-                    f"Wake word unavailable for {cfg.wake_phrase!r} — using push-to-talk"
-                )
-            wake_eng = OpenWakeWordEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
-        elif eng_pref == "sapi" or (eng_pref == "auto" and sys.platform == "win32" and not _has_openwakeword_model(cfg.wake_phrase)):
-            from assistant.voice.voiceprint import VoicePrintStore
-
-            vp_thresh = max(0.64, 0.80 - float(cfg.wake_sensitivity) * 0.14)
-            vp_store = VoicePrintStore(threshold=vp_thresh)
-            wake_eng = WindowsSpeechWakeEngine(
-                wake_phrase=cfg.wake_phrase,
-                sensitivity=cfg.wake_sensitivity,
-                voiceprint_store=vp_store,
+        # Single wake engine: bundled openWakeWord ONNX model (hey_onyx v3).
+        # No silent fallback to legacy SAPI or voiceprint engines.
+        if not _has_openwakeword_model(cfg.wake_phrase):
+            raise WakeModelUnavailableError(
+                f"Wake word unavailable for {cfg.wake_phrase!r} — using push-to-talk"
             )
-        else:
-            wake_eng = OpenWakeWordEngine(wake_phrase=cfg.wake_phrase, sensitivity=cfg.wake_sensitivity)
+        wake_eng = OpenWakeWordEngine(
+            wake_phrase=cfg.wake_phrase,
+            sensitivity=float(getattr(cfg, "wake_threshold", 0.6)),
+            consecutive_frames=int(getattr(cfg, "wake_consecutive_frames", 3)),
+        )
     except Exception:
         if require_wake_model:
             raise
@@ -1899,7 +1933,7 @@ async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
                 compression=None,
                 open_timeout=30,
                 happy_eyeballs_delay=0.25,
-                ping_interval=20,
+                ping_interval=15,
                 ping_timeout=60,
             ) as ws:
                 _idle_relay_ws = ws
@@ -1952,9 +1986,7 @@ async def relay_loop(stop: asyncio.Event, wakeup: asyncio.Event):
                             tray.set_relay_status("Connecting client...")
                         main_app_ui.notify_event("relay")
                         await handle_client(ws, is_relay=True)
-                        backoff = 0.4
-                        if tray:
-                            tray.set_relay_status("Reconnecting...")
+                        backoff = 0.8
                         main_app_ui.notify_event("relay")
                         break
                     elif mtype == "relay_error":
@@ -2062,6 +2094,9 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
     if not acquired:
         log.info("Remote PC Agent is already running; exiting duplicate instance.")
         return
+
+    if sys.platform == "win32" and "pytest" not in sys.modules and "unittest" not in sys.modules:
+        threading.Thread(target=deduplicate_autostart_on_startup, daemon=True, name="autostart-dedup").start()
 
     ips_list = _local_ips()
     ssl_ctx = None
@@ -2336,6 +2371,9 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
             )
             return {
                 "master_switch": hub.master_switch_state(),
+                "default_mode": str(getattr(hub.config.assistant, "default_mode", "dry-run") or "dry-run"),
+                "wake_enabled": bool(getattr(hub.config.assistant, "wake_enabled", False)),
+                "cursor_speed": float(getattr(hub.config.assistant, "cursor_speed", 1.0)),
                 "budget": hub.budget.snapshot(),
                 "targets": targets,
                 "latest_task": dict(_assistant_ui_cache.get("latest_task") or {}),
@@ -2382,29 +2420,43 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                 async def _local_send(env: dict) -> None:
                     return None
 
-                if _pc_ai_session is None or _pc_ai_session.session_id not in hub._sessions:
-                    _pc_ai_session, _ = await hub.create_session(
-                        client="pc_ui",
-                        device_id="local_pc",
-                        platform="windows",
-                        capabilities=(),
-                        mode=mode,
-                        scope=scope,
+                try:
+                    if _pc_ai_session is None or _pc_ai_session.session_id not in hub._sessions:
+                        _pc_ai_session, _ = await hub.create_session(
+                            client="pc_ui",
+                            device_id="local_pc",
+                            platform="windows",
+                            capabilities=(),
+                            mode=mode,
+                            scope=scope,
+                            is_remote=False,
+                            send_fn=_local_send,
+                        )
+                    else:
+                        _pc_ai_session.mode = mode
+                        _pc_ai_session.scope = scope
+                    await hub.handle_envelope(
+                        make_envelope(
+                            "ai.task.start",
+                            f"pc-{uuid.uuid4().hex[:10]}",
+                            {"text": text, "origin": "text", "target": target, "mode": mode, "lang": "auto"},
+                            session=_pc_ai_session.session_id,
+                        ),
+                        session=_pc_ai_session,
                         is_remote=False,
+                        device_id="local_pc",
                         send_fn=_local_send,
                     )
-                await hub.handle_envelope(
-                    make_envelope(
-                        "ai.task.start",
-                        f"pc-{uuid.uuid4().hex[:10]}",
-                        {"text": text, "origin": "text", "target": target, "mode": mode, "lang": "auto"},
-                        session=_pc_ai_session.session_id,
-                    ),
-                    session=_pc_ai_session,
-                    is_remote=False,
-                    device_id="local_pc",
-                    send_fn=_local_send,
-                )
+                except Exception as exc:
+                    log.exception("PC UI run_assistant_task failed (%s)", exc)
+                    _assistant_ui_cache["latest_say"] = f"Task failed: {exc}"
+                    _assistant_ui_cache["latest_task"] = {
+                        "state": "error",
+                        "prompt": text,
+                        "summary": f"Task failed: {exc}",
+                        "steps": [f"Error: {exc}"],
+                    }
+                    main_app_ui.notify_event("ai:error")
 
             asyncio.run_coroutine_threadsafe(_go(), loop)
             return {"ok": True}
@@ -2470,7 +2522,14 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
                             pass
                     return {"ok": True}
                 except Exception as exc:
-                    _voice_ui_cache.update({"listening": False, "state": "wake_unavailable", "wake_unavailable": True, "detail": str(exc)})
+                    log.exception("Failed to start wake listening: %s", exc)
+                    _voice_ui_cache.update({
+                        "listening": False,
+                        "state": "wake_unavailable",
+                        "wake_unavailable": True,
+                        "unavailable_reason": str(exc),
+                        "detail": str(exc),
+                    })
                     main_app_ui.notify_event("ai:voice")
                     return {"ok": False, "error": str(exc)}
 
@@ -2711,7 +2770,7 @@ async def main(replace_existing: bool = False, start_in_tray: bool = False):
         PORT,
         max_size=MAX_MESSAGE_BYTES,
         compression=None,
-        ping_interval=25,
+        ping_interval=15,
         ping_timeout=60,
         ssl=ssl_ctx,
     ):

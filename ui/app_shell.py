@@ -28,6 +28,7 @@ from ui.components import (
     StatusBadge,
     ToastNotification,
     Tooltip,
+    bind_responsive_wrap,
     friendly_device_name,
 )
 from ui.pages.activity import ActivityPage
@@ -37,8 +38,15 @@ from ui.pages.devices import DevicesPage
 from ui.pages.pairing import PairingPage
 from ui.pages.settings import SettingsPage
 from ui.quick_command_bar import QuickCommandBar
-from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
-from ui.window_manager import WindowManager, apply_dwm_chrome
+from ui.theme import SPACE_MD, SPACE_SM, px, sync_tk_scaling, theme_mgr
+from ui.threading_utils import UiStallWatchdog, register_ui_root
+from ui.window_manager import (
+    WindowManager,
+    apply_dwm_chrome,
+    auto_size_dialog,
+    get_monitor_work_area,
+    install_dpi_change_handler,
+)
 import win_ui as ui
 
 log = logging.getLogger("app_shell")
@@ -110,6 +118,8 @@ class AppShell:
         )
 
         self.root = tk.Tk()
+        sync_tk_scaling(self.root)
+        register_ui_root(self.root)
         self.root.title("PC Agent — Windows Phone Companion")
         ui.apply_window_icon(self.root)
         ui.style_ttk(self.root)
@@ -125,6 +135,9 @@ class AppShell:
         self._notif_popover = None
         self._pending_dirty_while_hidden = False
 
+        wl, wt, wr, wb = get_monitor_work_area(self.root)
+        shell_min_w = min(px(720, self.root), max(480, (wr - wl) - 24))
+        shell_min_h = min(px(520, self.root), max(380, (wb - wt) - 24))
         self.wm = WindowManager(
             self.root,
             remember_geometry=bool(prefs.get("remember_geometry", True)),
@@ -134,12 +147,15 @@ class AppShell:
             on_save_bounds=self._persist_window_bounds,
             on_state_changed=lambda _st: self._refresh_status_bar(),
             on_close_exit=self.ctrl.quit_agent,
+            min_w=shell_min_w,
+            min_h=shell_min_h,
         )
 
-        self._sidebar_metrics = {"expanded_w": 224, "compact_w": 72, "compact_thresh": 880, "text_avail_px": 130}
+        self._sidebar_metrics = {"expanded_w": px(224, self.root), "compact_w": px(72, self.root), "compact_thresh": px(880, self.root), "text_avail_px": px(130, self.root)}
         self._shell_frame = None
         self._build_shell()
         self.root.bind("<Destroy>", self._on_root_destroy, add="+")
+        install_dpi_change_handler(self.root, self._on_dpi_changed)
         apply_dwm_chrome(self.root, dark=theme_mgr.palette.is_dark)
         self.quick_bar = QuickCommandBar(
             self.root,
@@ -161,6 +177,8 @@ class AppShell:
                 self.wm.hide_to_tray()
             except Exception:
                 self.root.withdraw()
+        self.stall_watchdog = UiStallWatchdog(self.root, interval_ms=100, threshold_ms=500.0)
+        self.stall_watchdog.start()
         self._poll_id = self.root.after(250, self._poll)
 
     def _safe_ui_prefs(self) -> dict:
@@ -199,6 +217,8 @@ class AppShell:
     def _on_root_destroy(self, event=None):
         if event is not None and event.widget is not self.root:
             return
+        if getattr(self, "stall_watchdog", None) is not None:
+            self.stall_watchdog.stop()
         if self._poll_id is not None:
             try:
                 self.root.after_cancel(self._poll_id)
@@ -519,6 +539,26 @@ class AppShell:
         self._manual_sidebar_compact = not cur
         self._apply_responsive_shell(self.root.winfo_width() or 1140, self.root.winfo_height() or 740)
 
+    def _on_dpi_changed(self, scale: float, suggested_rect: tuple[int, int, int, int] | None = None):
+        """Updates Tk minsize, sidebar metrics, and responsive layout when monitor DPI changes."""
+        if not self.root.winfo_exists():
+            return
+        self.root._ui_dpi_scale = max(1.0, min(2.5, float(scale)))
+        wl, wt, wr, wb = get_monitor_work_area(self.root)
+        new_min_w = min(px(720, self.root, scale=scale), max(480, (wr - wl) - 24))
+        new_min_h = min(px(520, self.root, scale=scale), max(380, (wb - wt) - 24))
+        self.wm.update_minsize(new_min_w, new_min_h)
+        self._recompute_sidebar_metrics(scale_override=scale)
+        if suggested_rect is not None:
+            l, t, r, b = suggested_rect
+            sw = max(new_min_w, r - l)
+            sh = max(new_min_h, b - t)
+            try:
+                self.root.geometry(f"{sw}x{sh}+{l}+{t}")
+            except Exception:
+                pass
+        self._apply_responsive_shell(self.root.winfo_width() or 1140, self.root.winfo_height() or 740)
+
     def _on_root_configure(self, event):
         if event.widget is self.root:
             self._apply_responsive_shell(event.width, event.height)
@@ -567,8 +607,8 @@ class AppShell:
             except Exception:
                 pass
 
-        # Header mode: 0 = full 1 row | 1 = no search, compact buttons | 2 = stacked 2 rows (< 700px / app-over-app)
-        hdr_mode = 2 if width < 700 else (1 if width < 960 else 0)
+        # Header mode: 0 = full 1 row | 1 = no search, compact buttons | 2 = stacked 2 rows (< 780px / narrow)
+        hdr_mode = 2 if width < px(780, self.root) else (1 if width < px(1020, self.root) else 0)
         if hdr_mode != self._hdr_compact:
             self._hdr_compact = hdr_mode
             self._hdr_actions.pack_forget()
@@ -738,23 +778,27 @@ class AppShell:
         body = tk.Frame(pop, bg=p.BG, padx=10, pady=10)
         body.pack(fill="both", expand=True)
         if not self._notifications_log:
-            tk.Label(body, text="No new notifications yet.", bg=p.BG, fg=p.MUTED, font=theme_mgr.font(9), pady=18).pack()
+            tk.Label(body, text="No new notifications yet.", bg=p.BG, fg=p.MUTED, font=theme_mgr.font(9), pady=px(18, pop)).pack()
         else:
             for _cat, title, msg in self._notifications_log[:8]:
-                row = tk.Frame(body, bg=p.CARD, padx=10, pady=6, highlightbackground=p.BORDER, highlightthickness=1)
-                row.pack(fill="x", pady=3)
+                row = tk.Frame(body, bg=p.CARD, padx=px(10, pop), pady=px(6, pop), highlightbackground=p.BORDER, highlightthickness=1)
+                row.pack(fill="x", pady=px(3, pop))
                 tk.Label(row, text=title, bg=p.CARD, fg=p.FG, font=theme_mgr.font(9, bold=True), anchor="w").pack(fill="x")
                 if msg:
-                    tk.Label(row, text=msg, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="w", wraplength=280, justify="left").pack(fill="x")
+                    ml = tk.Label(row, text=msg, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="w", wraplength=px(280, pop), justify="left")
+                    ml.pack(fill="x")
+                    bind_responsive_wrap(ml, row, margin_px=24, min_wrap=140)
 
-        pop.update_idletasks()
-        w, h = 330, min(380, max(160, pop.winfo_reqheight()))
+        w, h, rx, ry = auto_size_dialog(pop, self.root, min_w=330, min_h=160, max_frac=0.75, resizable=True, bind_esc=True)
         try:
-            rx = max(12, self.notif_btn.winfo_rootx() - 240)
-            ry = self.notif_btn.winfo_rooty() + self.notif_btn.winfo_height() + 6
+            wl, wt, wr, wb = get_monitor_work_area(self.root)
+            btn_x = max(wl + 12, self.notif_btn.winfo_rootx() - max(px(220, pop), w - self.notif_btn.winfo_width()))
+            btn_y = self.notif_btn.winfo_rooty() + self.notif_btn.winfo_height() + px(6, pop)
+            rx = max(wl + 8, min(btn_x, wr - w - 8))
+            ry = max(wt + 8, min(btn_y, wb - h - 8))
+            pop.geometry(f"{w}x{h}+{rx}+{ry}")
         except Exception:
-            rx, ry = 100, 100
-        pop.geometry(f"{w}x{h}+{rx}+{ry}")
+            pass
 
     # ------------------------------------------------------------------ Refresh & Polling
 

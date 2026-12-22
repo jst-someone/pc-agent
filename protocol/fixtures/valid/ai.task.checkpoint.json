@@ -1,0 +1,14 @@
+{
+  "type": "ai.task.checkpoint",
+  "id": "ckpt-001",
+  "session": "sess-001",
+  "ts": 1734500020.0,
+  "data": {
+    "task_id": "task-001",
+    "checkpoint_seq": 3,
+    "state": "observe",
+    "completed_steps": ["Opened Notepad"],
+    "current_step_index": 1,
+    "summary": "Checkpoint saved"
+  }
+}

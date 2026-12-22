@@ -133,13 +133,21 @@ class PhoneLinkViews:
         self._build_calls()
         self._build_photos()
 
-    def _label(self, parent, text="", fg=ui.FG, size=10, bold=False, bg=ui.BG, **kw):
+    def _label(self, parent, text="", fg=None, size=10, bold=False, bg=None, **kw):
         font = ("Segoe UI", size, "bold" if bold else "normal")
-        return self.tk.Label(parent, text=text, fg=fg, bg=bg, font=font, anchor="w", **kw)
+        return self.tk.Label(
+            parent,
+            text=text,
+            fg=ui.FG if fg is None else fg,
+            bg=ui.BG if bg is None else bg,
+            font=font,
+            anchor="w",
+            **kw,
+        )
 
-    def _show_toast(self, text: str, color: str = ui.MUTED):
+    def _show_toast(self, text: str, color: str | None = None):
         if self._on_toast_cb is not None:
-            self._on_toast_cb(text, color)
+            self._on_toast_cb(text, ui.MUTED if color is None else color)
 
     def _switch_tab(self, key: str):
         if self._on_select_tab_cb is not None:
@@ -229,6 +237,14 @@ class PhoneLinkViews:
         self.st_model.pack(fill="x")
         self.st_sub = self._label(info, "Open PC Helper on your phone to link", size=10, fg=ui.MUTED, bg=ui.CARD)
         self.st_sub.pack(fill="x", pady=(2, 8))
+        info.bind(
+            "<Configure>",
+            lambda e: (
+                self.st_model.configure(wraplength=max(160, int(e.width) - 12)),
+                self.st_sub.configure(wraplength=max(160, int(e.width) - 12)),
+            ),
+            add="+",
+        )
 
         chips = tk.Frame(info, bg=ui.CARD)
         chips.pack(fill="x")
@@ -1287,25 +1303,35 @@ class PhoneLinkViews:
         self._photos_prev_pane = prev
 
         self._label(prev, "Preview", size=11, bold=True, bg=ui.SURFACE).pack(fill="x", pady=(0, 8))
+        # Pack bottom buttons and metadata before expanding preview_box so labels never squeeze vertically.
+        self._photos_lightbox_btn = ui.flat_btn(prev, "⌕  Open Lightbox", self._open_photo_lightbox, bg=ui.CARD, padx=12, pady=7, size=9)
+        self._photos_lightbox_btn.pack(side="bottom", fill="x")
+        self._photos_save_btn = ui.flat_btn(prev, "↘  Save Selected to PC", self._send_photo, bg=ui.PRIMARY, padx=12, pady=8, size=10, bold=True)
+        self._photos_save_btn.pack(side="bottom", fill="x", pady=(0, 6))
+        self.photo_meta = self._label(prev, "Select a photo to save or inspect", size=9, fg=ui.MUTED, bg=ui.SURFACE)
+        self.photo_meta.pack(side="bottom", fill="x", pady=(2, 12))
+        self.photo_info = self._label(prev, "No photo selected", size=10, bold=True, bg=ui.SURFACE)
+        self.photo_info.pack(side="bottom", fill="x")
         self.preview_box = tk.Label(
             prev,
             text="Tap any photo\nto preview",
             bg=ui.BG,
             fg=ui.MUTED,
             font=("Segoe UI", 10),
-            width=26,
-            height=13,
             relief="flat",
+            wraplength=200,
+            justify="center",
         )
         self.preview_box.pack(fill="both", expand=True, pady=(0, 10))
-        self.photo_info = self._label(prev, "No photo selected", size=10, bold=True, bg=ui.SURFACE)
-        self.photo_info.pack(fill="x")
-        self.photo_meta = self._label(prev, "Select a photo to save or inspect", size=9, fg=ui.MUTED, bg=ui.SURFACE)
-        self.photo_meta.pack(fill="x", pady=(2, 12))
-        self._photos_save_btn = ui.flat_btn(prev, "↘  Save Selected to PC", self._send_photo, bg=ui.PRIMARY, padx=12, pady=8, size=10, bold=True)
-        self._photos_save_btn.pack(fill="x", pady=(0, 6))
-        self._photos_lightbox_btn = ui.flat_btn(prev, "⌕  Open Lightbox", self._open_photo_lightbox, bg=ui.CARD, padx=12, pady=7, size=9)
-        self._photos_lightbox_btn.pack(fill="x")
+        prev.bind(
+            "<Configure>",
+            lambda e: (
+                self.preview_box.configure(wraplength=max(80, int(e.width) - 32)),
+                self.photo_info.configure(wraplength=max(80, int(e.width) - 32)),
+                self.photo_meta.configure(wraplength=max(80, int(e.width) - 32)),
+            ),
+            add="+",
+        )
 
         # Compact bottom selection bar used instead of side preview on narrow screens
         self._photos_compact_bar = tk.Frame(f, bg=ui.CARD, padx=12, pady=8, highlightbackground=ui.BORDER, highlightthickness=1)

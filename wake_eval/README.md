@@ -44,3 +44,11 @@ Use the interactive recorder (`sounddevice`) to save 16 kHz mono WAVs and update
 - **PC Eval:** `python tools/wake_eval.py --engine sapi --dir wake_eval --out-md docs/WAKE_EVAL.md`
 - **PC Soak (30 min):** `python tools/wake_soak.py --engine sapi --minutes 30` (or `--duration-s 1800`)
 - **Android (JVM test):** `.\gradlew.bat testDebugUnitTest --tests "com.example.remotepc.assistant.WakeEvalHarnessTest"`
+
+## Reproducible evaluation (Phase 3 fix)
+- Use ONE capture format. `python tools/normalize_wake_eval.py --out wake_eval_16k` converts every clip to 16 kHz mono (anti-aliased) and records the original format; the harness warns if formats are mixed.
+- Tune on `--split dev`, report on `--split test` (stratified, seeded). `--sweep 0.3,0.5,0.7` prints detection vs false accepts per sensitivity.
+- No hidden voiceprint is used unless you pass `--voiceprint profile|enroll-dev`.
+- `--engine gate` runs the real segmenter + gate with a recogniser that accepts everything: it works on any OS and shows what would reach the Windows recogniser.
+- FA/hour here is per hour of *negative audio* (dense speech). The real-time `tools/wake_soak.py` (nobody saying the phrase) is the headline number.
+- Add 1–2 hours of **ambient** negatives (typing, TV, music, normal conversation) under `wake_eval/negatives/ambient_*/` for a realistic false-accept rate, and at least one additional speaker for positives.

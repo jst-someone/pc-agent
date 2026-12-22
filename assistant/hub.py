@@ -15,6 +15,8 @@ import uuid
 from assistant.audit import AuditLogger, redact_otp
 from assistant.brain import AssistantBrain, DailyBudgetTracker, TaskOutcome
 from assistant.config import AssistantConfig, load_api_key, load_config, save_config
+from assistant.session import ConversationSession, DEFAULT_FOLLOW_UP_WINDOW_S
+from assistant.task_manager import TaskCheckpointStore, TaskManager, TaskState
 from assistant.gate import SafetyGate
 from assistant.instant import extract_target_override, is_stop_phrase, strip_wake_prefix
 from assistant.metrics import LatencyRecorder, LatencySample
@@ -51,6 +53,15 @@ class ClientSession:
     is_remote: bool = False
     send_fn: Callable[[dict[str, Any]], Awaitable[None]] | None = None
     send_binary_fn: Callable[[bytes], Awaitable[None]] | None = None
+    conversation: ConversationSession | None = None
+
+    def ensure_conversation(self, follow_up_window_s: float = DEFAULT_FOLLOW_UP_WINDOW_S) -> ConversationSession:
+        if self.conversation is None:
+            self.conversation = ConversationSession(
+                session_id=self.session_id,
+                follow_up_window_s=follow_up_window_s,
+            )
+        return self.conversation
 
     @property
     def has_ui(self) -> bool:
@@ -1067,6 +1078,12 @@ class AssistantHub:
         if msg_type == "ai.task.start":
             return await self._handle_task_start(active_sess, data)
 
+        if msg_type == "ai.task.steer":
+            return await self._handle_task_steer(active_sess, data)
+
+        if msg_type == "ai.task.resume":
+            return await self._handle_task_resume(active_sess, data)
+
         # Phone -> Hub node protocol events (Phase 4)
         node = self.nodes.get(active_sess.device_id) or self._first_node_of_platform("android")
         if node is not None:
@@ -1107,6 +1124,114 @@ class AssistantHub:
             return mapping
         return mapping.get(key)
 
+    async def _handle_task_resume(
+        self,
+        sess: ClientSession,
+        data: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        perms = self._get_permissions(sess.device_id, is_remote=sess.is_remote)
+        if sess.is_remote and not perms.get("ai_control", False):
+            return await self._send_permission_refusal(
+                sess,
+                code="ai_control_not_granted",
+                fix="grant_ai_control",
+                permission="ai_control",
+                legacy_code="permission_denied",
+                message="This PC hasn't allowed AI control for this phone. Open PC → Devices & Security to allow.",
+                audit_event="task_resume_rejected",
+                speak_reply=True,
+            )
+        tid = str(data.get("task_id") or "").strip()
+        approve = bool(data.get("approve_consequential", False))
+        tm = getattr(self, "task_manager", None)
+        if tm is None or tm.get(tid) is None:
+            return await self._send_error(sess, "task_not_found", f"Task {tid} not found.")
+        rec = tm.prepare_resume(tid, approve_consequential=approve)
+        env = make_envelope(
+            "ai.task.updated",
+            f"tu-{uuid.uuid4().hex[:10]}",
+            {
+                "task_id": tid,
+                "state": "waiting_for_approval" if rec.state == TaskState.WAITING_FOR_APPROVAL else "planning",
+                "title": rec.goal_text[:120],
+                "steps": [s.action for s in rec.steps[:40]],
+                "summary": rec.pause_reason or "Resuming from re-observe.",
+            },
+            session=sess.session_id,
+            ts=float(self._clock()),
+        )
+        await self._safe_send(sess, env)
+        self._notify_ui_listeners("task_updated", env["data"])
+        return env
+
+    async def _handle_task_steer(
+        self,
+        sess: ClientSession,
+        data: dict[str, Any],
+        *,
+        await_completion: bool = False,
+    ) -> dict[str, Any]:
+        """Steer an active task or start a corrected follow-up task using ContextMemory."""
+        from assistant.instant import format_user_correction
+
+        perms = self._get_permissions(sess.device_id, is_remote=sess.is_remote)
+        if sess.is_remote and not perms.get("ai_control", False):
+            return await self._send_permission_refusal(
+                sess,
+                code="ai_control_not_granted",
+                fix="grant_ai_control",
+                permission="ai_control",
+                legacy_code="permission_denied",
+                message="This PC hasn't allowed AI control for this phone. Open PC → Devices & Security to allow.",
+                audit_event="task_steer_rejected",
+                speak_reply=True,
+            )
+
+        raw_text = str(data.get("text") or "").strip()
+        origin = str(data.get("origin") or "voice")
+        req_tid = str(data.get("task_id") or "").strip()
+        lang = str(data.get("lang") or self.config.assistant.language or "auto")
+        if not raw_text:
+            return await self._send_error(sess, "empty_steer", "Steering correction text cannot be empty.")
+
+        conv = sess.ensure_conversation(self.config.assistant.follow_up_window_s)
+        prev_tid = req_tid or conv.active_task_id or self.brain.memory.active_task_id or ""
+        prev_rec = self._tasks.get(prev_tid) if prev_tid else None
+        kept_steps: list[str] = []
+        correction_of: str | None = None
+        target = ""
+        mode = sess.mode or self.config.assistant.default_mode
+
+        if prev_rec is not None:
+            target = prev_rec.target
+            mode = prev_rec.mode or mode
+            if prev_rec.state in ("planning", "running", "waiting_confirm"):
+                kept_steps = list(prev_rec.steps)
+                correction_of = prev_rec.task_id
+                if prev_rec.asyncio_task and not prev_rec.asyncio_task.done():
+                    prev_rec.asyncio_task.cancel()
+                prev_rec.state = "stopped"
+                prev_rec.summary = f"Steered: {raw_text[:120]}"
+                self.audit.log(
+                    "task_steered",
+                    task_id=prev_rec.task_id,
+                    device_id=sess.device_id,
+                    target=target,
+                    decision="allow",
+                    summary=f"User correction ({origin}): {raw_text[:160]}",
+                )
+            else:
+                correction_of = prev_rec.task_id
+
+        corr_text = format_user_correction(raw_text)
+        return await self._handle_task_start(
+            sess,
+            {"text": corr_text, "origin": origin, "target": target, "mode": mode, "lang": lang},
+            await_completion=await_completion,
+            correction_of=correction_of,
+            completed_steps=kept_steps,
+        )
+
     async def _handle_task_start(
         self,
         sess: ClientSession,
@@ -1114,6 +1239,8 @@ class AssistantHub:
         *,
         tools_only: bool = False,
         await_completion: bool = False,
+        correction_of: str | None = None,
+        completed_steps: list[str] | None = None,
     ) -> dict[str, Any]:
         text = str(data.get("text") or "").strip()
         origin = str(data.get("origin") or "text")
@@ -1213,6 +1340,9 @@ class AssistantHub:
             origin=origin,
         )
         self._tasks[tid] = rec
+        conv = sess.ensure_conversation(self.config.assistant.follow_up_window_s)
+        conv.set_active_task(tid, origin=origin)
+        self.brain.memory.set_active_task(tid)
         self.audit.log(
             "task_start",
             task_id=tid,
@@ -1226,6 +1356,22 @@ class AssistantHub:
             rec.state = state
             rec.steps = list(steps)
             rec.summary = summary
+            if state in ("done", "stopped", "error"):
+                conv.clear_active_task(tid)
+                self.brain.memory.clear_active_task(tid)
+                conv.open_follow_up(now=float(self._clock()))
+            elif origin in ("voice", "wake", "follow_up") and steps:
+                prog = conv.should_speak_progress(steps[-1], now=float(self._clock()))
+                if prog and self.config.assistant.speak_replies != "off":
+                    p_env = make_envelope(
+                        "ai.say",
+                        f"pg-{uuid.uuid4().hex[:10]}",
+                        {"text": prog[:240], "speak": True, "lang": lang or "auto"},
+                        session=sess.session_id,
+                        ts=float(self._clock()),
+                    )
+                    await self._safe_send(sess, p_env)
+                    self._notify_ui_listeners("say", p_env["data"])
             env = make_envelope(
                 "ai.task.updated",
                 f"tu-{uuid.uuid4().hex[:10]}",
@@ -1253,7 +1399,7 @@ class AssistantHub:
             if speak_pref == "always":
                 speak = True
             elif speak_pref == "voice_only":
-                speak = origin in ("voice", "wake")
+                speak = origin in ("voice", "wake", "follow_up")
 
             streamed_voice_out = False
             if (
@@ -1301,13 +1447,15 @@ class AssistantHub:
                     phone_link=self.phone_link,
                     android_dispatcher=self.android_dispatcher,
                     tools_only=tools_only,
+                    correction_of=correction_of,
+                    completed_steps=completed_steps,
                     on_update=_on_update,
                     on_say=_on_say,
                     request_confirm=lambda s, r, nid: self._request_confirmation(sess, tid, s, r, nid),
                 )
                 done_ts = float(self._clock())
                 speak_pref = self.config.assistant.speak_replies
-                should_speak_done = (speak_pref == "always") or (speak_pref == "voice_only" and origin in ("voice", "wake"))
+                should_speak_done = (speak_pref == "always") or (speak_pref == "voice_only" and origin in ("voice", "wake", "follow_up"))
                 if should_speak_done and outcome.state == "done" and outcome.summary and outcome.summary != said_last[0]:
                     await _on_say(outcome.summary)
                 sample = LatencySample(

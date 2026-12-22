@@ -1,0 +1,10 @@
+{
+  "type": "ai.task.resume",
+  "id": "resume-001",
+  "session": "sess-001",
+  "ts": 1734500022.0,
+  "data": {
+    "task_id": "task-001",
+    "approve_consequential": false
+  }
+}

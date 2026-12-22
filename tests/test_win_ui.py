@@ -258,10 +258,10 @@ class WinUiTests(unittest.TestCase):
             win.selected_photo = 7
             win._select_tab("photos")
             win._refresh_photos()
+            win.root.update()
             win.views._relayout_messages(520)
             win.views._relayout_calls(520)
             win.views._relayout_photos(520)
-            win.root.update()
             self.assertTrue(win.views._msg_narrow)
             self.assertTrue(win.views._calls_narrow)
             self.assertTrue(win.views._photos_narrow)

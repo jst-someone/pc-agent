@@ -23,9 +23,12 @@ from ui.components import (
     StatusBadge,
     ToggleSwitch,
     Tooltip,
+    bind_responsive_wrap,
     friendly_device_name,
 )
-from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
+from ui.theme import SPACE_MD, SPACE_SM, px, theme_mgr
+from ui.threading_utils import run_bg
+from ui.window_manager import auto_size_dialog
 
 
 _PRESET_LABELS = {
@@ -106,7 +109,7 @@ class DevicesPage:
         self._e_grp = tk.Frame(row2, bg=p.SURFACE)
         self._e_grp.pack(side="left", pady=2)
         tk.Label(self._e_grp, text="Token Expiry:", bg=p.SURFACE, fg=p.MUTED, font=theme_mgr.font(9)).pack(side="left", padx=(0, 6))
-        self.exp_var = tk.StringVar(value="Never (no expiry)")
+        self.exp_var = tk.StringVar(value="7 days")
         e_cb = ttk.Combobox(
             self._e_grp,
             textvariable=self.exp_var,
@@ -272,11 +275,9 @@ class DevicesPage:
             ).pack(fill="x", pady=4)
 
     def _safe_after(self, delay_ms: int, cb: Callable[[], None]):
-        try:
-            if self.parent.winfo_exists():
-                self.parent.after(delay_ms, lambda: self.parent.winfo_exists() and cb())
-        except Exception:
-            pass
+        from ui.threading_utils import ui_call
+
+        ui_call(self.parent, cb, delay_ms=delay_ms)
 
     def _on_preset(self, did: str, preset_key: str):
         self.ctrl.set_device_perms(did, dict(PERMISSION_PRESETS[preset_key]))
@@ -326,24 +327,27 @@ class DevicesPage:
         dlg = tk.Toplevel(self.parent)
         dlg.title("Allowed Folders for Mobile Access")
         dlg.configure(bg=p.BG)
-        dlg.geometry("500x360")
-        dlg.minsize(380, 260)
-        dlg.resizable(True, True)
         dlg.transient(self.parent)
         dlg.grab_set()
 
-        tk.Label(
+        hdr_lbl = tk.Label(
             dlg,
             text="Restrict mobile file browsing to these folders (empty = all drives):",
             bg=p.BG,
             fg=p.MUTED,
             font=theme_mgr.font(9),
-        ).pack(anchor="w", padx=16, pady=(14, 8))
+            justify="left",
+            anchor="w",
+            wraplength=px(440, dlg),
+        )
+        hdr_lbl.pack(fill="x", padx=px(16, dlg), pady=(px(14, dlg), px(8, dlg)))
+        bind_responsive_wrap(hdr_lbl, dlg, margin_px=36, min_wrap=200)
 
         lb = tk.Listbox(
-            dlg, bg=p.CARD, fg=p.FG, selectbackground=p.PRIMARY, relief="flat", highlightthickness=1, highlightbackground=p.BORDER
+            dlg, bg=p.CARD, fg=p.FG, selectbackground=p.PRIMARY, relief="flat", highlightthickness=1, highlightbackground=p.BORDER,
+            width=54, height=10,
         )
-        lb.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        lb.pack(fill="both", expand=True, padx=px(16, dlg), pady=(0, px(10, dlg)))
         for fpath in cur:
             lb.insert("end", fpath)
 
@@ -369,3 +373,4 @@ class DevicesPage:
         SecondaryButton(bar, "Remove Selected", _rem, padx=10, pady=5).pack(side="left", padx=(0, 6))
         SecondaryButton(bar, "Clear All", lambda: lb.delete(0, "end"), padx=10, pady=5).pack(side="left")
         PrimaryButton(bar, "Save", _save, padx=16, pady=5).pack(side="right")
+        auto_size_dialog(dlg, self.parent.winfo_toplevel(), min_w=460, min_h=340, resizable=True, bind_esc=True)

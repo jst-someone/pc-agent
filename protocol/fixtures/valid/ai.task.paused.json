@@ -1,0 +1,12 @@
+{
+  "type": "ai.task.paused",
+  "id": "paused-001",
+  "session": "sess-001",
+  "ts": 1734500021.0,
+  "data": {
+    "task_id": "task-001",
+    "reason": "Connection lost — waiting for reconnect",
+    "can_resume": true,
+    "requires_approval": false
+  }
+}

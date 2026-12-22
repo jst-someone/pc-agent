@@ -12,3 +12,8 @@ dist/
 .remote_pc_viewer.json
 .remote_pc_ipc.json
 relay_secrets.json
+wake_debug_audio/
+soak_triggers.jsonl
+wake_eval/positives/
+wake_eval/negatives/
+wake_eval/manifest.json

@@ -216,6 +216,11 @@ class PCOnboardingDoctorAndSoakTests(unittest.TestCase):
                 self.assertEqual(len(dlgs), 1)
                 dlg = dlgs[0]
                 widgets = dlg._onboarding_widgets
+                import time
+                deadline = time.monotonic() + 1.5
+                while "2: USB Headset" not in list(widgets["mic_combo"].cget("values")) and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.01)
                 self.assertIn("2: USB Headset", list(widgets["mic_combo"].cget("values")))
                 widgets["mic_combo"].set("2: USB Headset")
                 widgets["phrase_entry"].delete(0, "end")
@@ -237,6 +242,10 @@ class PCOnboardingDoctorAndSoakTests(unittest.TestCase):
                 ]
                 self.assertEqual(len(turn_on_btns), 1)
                 turn_on_btns[0].invoke()
+                deadline = time.monotonic() + 1.5
+                while not enabled_calls and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.01)
 
             self.assertEqual(len(enabled_calls), 1)
             self.assertEqual(enabled_calls[0]["minutes"], 60)

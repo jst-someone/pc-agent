@@ -10,7 +10,7 @@ import urllib.parse
 
 from crypto_utils import format_fingerprint, make_qr_image
 from ui.components import ConfirmDialog, ModernCard, PrimaryButton, ScrollableFrame, SecondaryButton, Tooltip
-from ui.theme import SPACE_MD, SPACE_SM, theme_mgr
+from ui.theme import SPACE_MD, SPACE_SM, px, theme_mgr
 
 
 class PairingPage:
@@ -36,7 +36,7 @@ class PairingPage:
         banner = ModernCard(root, bg=p.CARD, padx=18, pady=12)
         banner.pack(fill="x", pady=(0, SPACE_MD))
         self.banner_title = tk.Label(
-            banner, text="Connect your Android Phone to this PC", bg=p.CARD, fg=p.FG, font=theme_mgr.font(13, bold=True), anchor="w"
+            banner, text="Connect your Android Phone to this PC", bg=p.CARD, fg=p.FG, font=theme_mgr.font(13, bold=True), anchor="w", justify="left"
         )
         self.banner_title.pack(fill="x")
         self.banner_sub = tk.Label(
@@ -68,6 +68,8 @@ class PairingPage:
         self._reveal_btn = PrimaryButton(btn_row, "◎ Reveal (2 Min)", self._open_window, padx=10, pady=6, size=9)
         self._copy_link_btn = SecondaryButton(btn_row, "▤ Copy Link", self._copy_link, padx=10, pady=6, size=9)
         self._copy_pin_btn = SecondaryButton(btn_row, "◈ Copy PIN", self._copy_pin, padx=10, pady=6, size=9)
+        self._copy_link_btn.configure(state="disabled")
+        self._copy_pin_btn.configure(state="disabled")
         Tooltip(self._reveal_btn, "Open a 2-minute pairing window and reveal PIN + QR")
         Tooltip(self._copy_link_btn, "Copy pairing URI (requires revealed 2-minute window)")
         Tooltip(self._copy_pin_btn, "Copy 6-digit pairing PIN (requires revealed 2-minute window)")
@@ -98,7 +100,7 @@ class PairingPage:
         tk.Label(self.right, text="Scan QR to Pair", bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(12, bold=True)).pack(anchor="center", pady=(0, SPACE_SM))
         qr_wrap = tk.Frame(self.right, bg="#FFFFFF", padx=12, pady=12)
         qr_wrap.pack(pady=(4, 10))
-        self.qr_lbl = tk.Label(qr_wrap, bg="#FFFFFF", text="QR unavailable")
+        self.qr_lbl = tk.Label(qr_wrap, bg="#FFFFFF", text="QR unavailable", justify="center", wraplength=px(190, self.parent))
         self.qr_lbl.pack()
         self.qr_hint = tk.Label(
             self.right,
@@ -116,9 +118,10 @@ class PairingPage:
         self._relayout(860)
 
     def _relayout(self, width: int):
-        w = max(320, int(width or 0))
-        self.banner_sub.configure(wraplength=max(240, w - 60))
-        stacked = w < 720
+        w = max(px(320, self.parent), int(width or 0))
+        self.banner_title.configure(wraplength=max(px(240, self.parent), w - px(60, self.parent)))
+        self.banner_sub.configure(wraplength=max(px(240, self.parent), w - px(60, self.parent)))
+        stacked = w < px(720, self.parent)
         if stacked == self._stacked:
             return
         self._stacked = stacked
@@ -126,15 +129,15 @@ class PairingPage:
         self.right.pack_forget()
         if stacked:
             self.right.pack_propagate(True)
-            self.left.pack(fill="x", pady=(0, 12))
-            self.right.pack(fill="x", pady=(0, 8))
-            self.qr_hint.configure(wraplength=max(240, w - 70))
+            self.left.pack(fill="x", pady=(0, px(12, self.parent)))
+            self.right.pack(fill="x", pady=(0, px(8, self.parent)))
+            self.qr_hint.configure(wraplength=max(px(240, self.parent), w - px(70, self.parent)))
         else:
-            self.right.configure(width=310)
+            self.right.configure(width=px(310, self.parent))
             self.right.pack_propagate(False)
-            self.left.pack(side="left", fill="both", expand=True, padx=(0, 12))
+            self.left.pack(side="left", fill="both", expand=True, padx=(0, px(12, self.parent)))
             self.right.pack(side="right", fill="y")
-            self.qr_hint.configure(wraplength=260)
+            self.qr_hint.configure(wraplength=px(260, self.parent))
 
     @staticmethod
     def _build_pair_uri(info: dict) -> str:

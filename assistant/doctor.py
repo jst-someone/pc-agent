@@ -242,7 +242,50 @@ async def run_doctor(
         )
     )
     report.checks.extend(check_wake_diagnostics(cfg))
+    report.checks.extend(check_takeover_diagnostics())
+    report.checks.extend(check_platform_capabilities())
     return report
+
+
+def check_platform_capabilities() -> list[DoctorCheck]:
+    """Reports the Phase 16 platform capability summary table."""
+    from assistant.platform import get_platform_bundle
+
+    bundle = get_platform_bundle()
+    avail = sum(1 for c in bundle.capability_report() if c.available)
+    total = len(bundle.capability_report())
+    return [
+        DoctorCheck(
+            "platform_capabilities",
+            avail > 0,
+            f"{bundle.platform_name}: {avail}/{total} capabilities available",
+        )
+    ]
+
+
+def check_takeover_diagnostics() -> list[DoctorCheck]:
+    """Verifies TakeoverFilter + AGENT_INJECTED_TAG filtering is functional (Phase 13.3)."""
+    try:
+        from assistant.pc.kill_switch import AGENT_INJECTED_TAG, EscapeSequenceDetector, TakeoverFilter
+
+        tf = TakeoverFilter()
+        tf.set_task_active(True)
+        ignores_agent = not tf.is_human_mouse(msg=0x0200, x=100, y=100, injected=True, extra_info=AGENT_INJECTED_TAG)
+        catches_human = tf.is_human_key(vk=0x41, injected=False, extra_info=0)
+        det = EscapeSequenceDetector(window_s=1.0)
+        esc_ok = (not det.on_escape_key(1.0)) and det.on_escape_key(1.2)
+        ok = bool(ignores_agent and catches_human and esc_ok)
+        return [
+            DoctorCheck(
+                "takeover_filter",
+                ok,
+                "TakeoverFilter ignores AGENT_INJECTED_TAG, detects human input, and Esc×2 kill switch ready"
+                if ok
+                else "TakeoverFilter self-check failed",
+            )
+        ]
+    except Exception as exc:
+        return [DoctorCheck("takeover_filter", False, f"TakeoverFilter unavailable: {exc}")]
 
 
 def _probe_windows_mic_privacy() -> tuple[bool, str]:
@@ -306,7 +349,7 @@ def check_wake_diagnostics(
 ) -> list[DoctorCheck]:
     """Checks recognizer installation, input device availability, mic privacy permission, and wake model file."""
     checks: list[DoctorCheck] = []
-    eng = str(getattr(cfg.assistant, "wake_engine", "sapi") or "sapi").strip().lower()
+    eng = str(getattr(cfg.assistant, "wake_engine", "openwakeword") or "openwakeword").strip().lower()
     phrase = str(getattr(cfg.assistant, "wake_phrase", "hey onyx") or "hey onyx").strip()
 
     # 1. Recognizer installed
@@ -381,7 +424,8 @@ def check_wake_diagnostics(
     elif eng == "sapi":
         has_model = True  # Dynamic SAPI phrase grammar compiled at start()
     else:
-        has_model = any((custom_dir / f"{n}.onnx").exists() for n in (slug, phrase))
+        bundled = Path(__file__).resolve().parent / "voice" / "models" / f"{slug}.onnx"
+        has_model = bundled.exists() or any((custom_dir / f"{n}.onnx").exists() for n in (slug, phrase))
         if not has_model:
             try:
                 import openwakeword  # type: ignore
@@ -398,7 +442,7 @@ def check_wake_diagnostics(
                 "wake_model_file",
                 has_model,
                 f"ONNX wake model ready for {phrase!r}" if has_model else f"No ONNX model for {phrase!r} — using push-to-talk",
-                "" if has_model else f"Place custom model at {custom_dir / (slug + '.onnx')} or use built-in SAPI wake engine.",
+                "" if has_model else f"Bundled model missing; reinstall or place custom model at {custom_dir / (slug + '.onnx')}.",
             )
         )
     return checks

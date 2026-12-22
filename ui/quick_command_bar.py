@@ -1,14 +1,14 @@
 """Floating Ctrl+Space Spotlight-style Command & Voice Bar for quick PC/Phone tasks."""
 from __future__ import annotations
 
-import threading
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
 
-from ui.components import DangerButton, ModernCard, PrimaryButton, SecondaryButton, StatusBadge
-from ui.theme import SPACE_SM, theme_mgr
-from ui.window_manager import apply_dwm_chrome
+from ui.components import DangerButton, ModernCard, PrimaryButton, SecondaryButton, StatusBadge, bind_responsive_wrap
+from ui.theme import SPACE_SM, px, theme_mgr
+from ui.threading_utils import run_bg, ui_call
+from ui.window_manager import apply_dwm_chrome, get_monitor_work_area
 
 
 class QuickCommandBar:
@@ -30,7 +30,7 @@ class QuickCommandBar:
         self._built_theme: str | None = None
 
         self.target_var = tk.StringVar(value="pc")
-        self.mode_var = tk.StringVar(value="dry-run")
+        self.mode_var = tk.StringVar(value="drive")
         self.prompt_var = tk.StringVar()
 
     def _ensure_built(self) -> None:
@@ -106,15 +106,6 @@ class QuickCommandBar:
         )
         self.target_combo.pack(side="left", padx=(0, 6))
 
-        self.mode_combo = ttk.Combobox(
-            inp_row,
-            textvariable=self.mode_var,
-            values=("dry-run", "background", "drive", "guide"),
-            width=10,
-            state="readonly",
-        )
-        self.mode_combo.pack(side="left", padx=(0, 6))
-
         self.mic_btn = SecondaryButton(
             inp_row, "◎ Mic", self._toggle_mic, padx=10, pady=5, size=9, tooltip="Listen / Send Voice Clip"
         )
@@ -134,10 +125,12 @@ class QuickCommandBar:
             fg=p.MUTED,
             font=theme_mgr.font(8),
             anchor="w",
-            wraplength=640,
+            wraplength=px(640, win),
             justify="left",
         )
-        self.status_lbl.pack(fill="x", pady=(8, 0))
+        self.status_lbl.pack(fill="x", pady=(px(8, win), 0))
+        bind_responsive_wrap(self.status_lbl, card, margin_px=36, min_wrap=220)
+        win.bind("<Escape>", lambda _e: self.close(), add="+")
 
         win.withdraw()
         apply_dwm_chrome(win, dark=p.is_dark)
@@ -151,15 +144,13 @@ class QuickCommandBar:
     def open_bar(self, *, trigger_voice: bool = True) -> None:
         self._ensure_built()
         assert self.win is not None
-        w = 700
-        h = 148
-        try:
-            sw = max(720, int(self.root.winfo_screenwidth()))
-            sh = max(480, int(self.root.winfo_screenheight()))
-        except Exception:
-            sw, sh = 1280, 800
-        x = max(12, (sw - w) // 2)
-        y = max(36, int(sh * 0.16))
+        wl, wt, wr, wb = get_monitor_work_area(self.root)
+        work_w = max(480, wr - wl)
+        work_h = max(360, wb - wt)
+        w = min(px(700, self.win), max(px(420, self.win), work_w - px(32, self.win)))
+        h = min(max(px(148, self.win), int(self.win.winfo_reqheight() or 0)), work_h - px(32, self.win))
+        x = wl + max(12, (work_w - w) // 2)
+        y = wt + max(24, int(work_h * 0.16))
         self.win.geometry(f"{w}x{h}+{x}+{y}")
         self.win.deiconify()
         self.win.lift()
@@ -174,17 +165,14 @@ class QuickCommandBar:
         if trigger_voice and hasattr(self.ctrl, "trigger_push_to_talk"):
             vst = self.ctrl.get_voice_state() if hasattr(self.ctrl, "get_voice_state") else {}
             if str((vst or {}).get("state") or "") != "capturing":
-                def _start_ptt() -> None:
-                    try:
-                        res = self.ctrl.trigger_push_to_talk()
-                        if isinstance(res, dict) and res.get("error"):
-                            self.root.after(0, lambda e=str(res["error"]): self.status_lbl.configure(text=f"Mic: {e}"))
-                        else:
-                            self.root.after(0, self.refresh)
-                    except Exception:
-                        pass
+                def _on_ptt_done(res: Any) -> None:
+                    if isinstance(res, dict) and res.get("error"):
+                        if self.status_lbl.winfo_exists():
+                            self.status_lbl.configure(text=f"Mic: {res['error']}")
+                    else:
+                        self.refresh()
 
-                threading.Thread(target=_start_ptt, daemon=True, name="quick-bar-ptt").start()
+                run_bg(self.root, lambda: self.ctrl.trigger_push_to_talk(), on_done=_on_ptt_done, name="quick-bar-ptt")
 
     def close(self) -> None:
         if hasattr(self.ctrl, "cancel_voice_capture"):
@@ -208,7 +196,7 @@ class QuickCommandBar:
     def _enable_switch(self) -> None:
         if hasattr(self.ctrl, "set_assistant_enabled"):
             self.ctrl.set_assistant_enabled(True, 60)
-            self.root.after(100, self.refresh)
+            ui_call(self.root, self.refresh, delay_ms=100)
 
     def _grant_ai_control(self) -> None:
         if hasattr(self.ctrl, "grant_ai_control"):
@@ -223,23 +211,19 @@ class QuickCommandBar:
         if not hasattr(self.ctrl, "trigger_push_to_talk"):
             return
 
-        def _work() -> None:
-            try:
-                res = self.ctrl.trigger_push_to_talk()
-                if isinstance(res, dict) and res.get("error") and self.on_toast:
-                    self.root.after(0, lambda e=str(res["error"]): self.on_toast(e, "warn"))
-                self.root.after(0, self.refresh)
-            except Exception:
-                pass
+        def _on_mic_done(res: Any) -> None:
+            if isinstance(res, dict) and res.get("error") and self.on_toast:
+                self.on_toast(str(res["error"]), "warn")
+            self.refresh()
 
-        threading.Thread(target=_work, daemon=True, name="quick-bar-mic").start()
+        run_bg(self.root, lambda: self.ctrl.trigger_push_to_talk(), on_done=_on_mic_done, name="quick-bar-mic")
 
     def _stop_all(self) -> None:
         if hasattr(self.ctrl, "cancel_voice_capture"):
             self.ctrl.cancel_voice_capture()
         if hasattr(self.ctrl, "stop_assistant"):
             self.ctrl.stop_assistant()
-        self.root.after(100, self.refresh)
+        ui_call(self.root, self.refresh, delay_ms=100)
 
     def _submit_text(self) -> None:
         txt = self.prompt_var.get().strip()
@@ -255,7 +239,7 @@ class QuickCommandBar:
         res = self.ctrl.run_assistant_task(
             txt,
             target=self.target_var.get().strip() or "pc",
-            mode=self.mode_var.get().strip() or "dry-run",
+            mode="drive",
             scope="private",
         )
         if isinstance(res, dict) and res.get("error"):

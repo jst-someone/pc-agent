@@ -16,12 +16,14 @@ SPACE_XL = 32
 RADIUS = 14
 
 ACCENT_PRESETS: dict[str, tuple[str, str, str, str, str]] = {
-    # key -> (accent_fg, primary_btn, primary_hover, soft_dark_bg, soft_light_bg)
-    "blue": ("#60A5FA", "#3B82F6", "#2563EB", "#132347", "#E0ECFF"),
-    "indigo": ("#818CF8", "#6366F1", "#4F46E5", "#1C1E4B", "#E6E7FF"),
-    "cyan": ("#22D3EE", "#0891B2", "#0E7490", "#0C2A36", "#DFF7FB"),
-    "emerald": ("#34D399", "#10B981", "#059669", "#092920", "#DCFCE7"),
-    "violet": ("#A78BFA", "#8B5CF6", "#7C3AED", "#231A45", "#EFE9FF"),
+    # key -> (accent_fg_dark, primary_btn, primary_hover, soft_dark_bg, soft_light_bg)
+    # WCAG AA verified: >= 4.5:1 for #FFFFFF on primary_btn, accent_fg_dark on soft_dark_bg,
+    # and primary_hover on soft_light_bg / light card.
+    "blue": ("#60A5FA", "#2563EB", "#1D4ED8", "#132347", "#E0ECFF"),
+    "indigo": ("#818CF8", "#4F46E5", "#4338CA", "#1C1E4B", "#E6E7FF"),
+    "cyan": ("#22D3EE", "#0E7490", "#155E75", "#0C2A36", "#DFF7FB"),
+    "emerald": ("#34D399", "#047857", "#065F46", "#092920", "#DCFCE7"),
+    "violet": ("#A78BFA", "#6D28D9", "#5B21B6", "#231A45", "#EFE9FF"),
 }
 
 
@@ -72,21 +74,21 @@ def build_palette(theme: str = "dark", accent: str = "blue") -> ThemePalette:
             BORDER_STRONG="#C7D0DE",
             FG="#0D1117",
             MUTED="#4E5A6C",
-            SUBTLE="#7A8699",
+            SUBTLE="#576274",
             ACCENT=pri_h,
             ACCENT_SOFT=soft_l,
             PRIMARY=pri,
             PRIMARY_HOVER=pri_h,
             PRIMARY_FG="#FFFFFF",
-            GOOD="#059669",
-            GOOD_HOVER="#047857",
+            GOOD="#047857",
+            GOOD_HOVER="#065F46",
             GOOD_BG="#D1FAE5",
-            WARN="#D97706",
+            WARN="#92400E",
             WARN_BG="#FEF3C7",
-            BAD="#DC2626",
-            BAD_HOVER="#B91C1C",
+            BAD="#B91C1C",
+            BAD_HOVER="#991B1B",
             BAD_BG="#FEE2E2",
-            BAD_FG="#B91C1C",
+            BAD_FG="#991B1B",
             BUBBLE_IN="#E6EBF2",
             BUBBLE_OUT=pri,
         )
@@ -102,7 +104,7 @@ def build_palette(theme: str = "dark", accent: str = "blue") -> ThemePalette:
         BORDER_STRONG="#343E52",
         FG="#F3F5F8",
         MUTED="#9AA5B8",
-        SUBTLE="#636E82",
+        SUBTLE="#838FA3",
         ACCENT=acc,
         ACCENT_SOFT=soft_d,
         PRIMARY=pri,
@@ -116,7 +118,7 @@ def build_palette(theme: str = "dark", accent: str = "blue") -> ThemePalette:
         BAD="#EF4444",
         BAD_HOVER="#DC2626",
         BAD_BG="#2D0C10",
-        BAD_FG="#FCA5A5",
+        BAD_FG="#FECACA",
         BUBBLE_IN="#1C2230",
         BUBBLE_OUT=pri,
     )
@@ -163,6 +165,14 @@ class ThemeManager:
     @staticmethod
     def dpi_scale(root=None) -> float:
         """Returns display DPI scale factor relative to 96 DPI (clamped 1.0..2.5)."""
+        if root is not None:
+            try:
+                top = root.winfo_toplevel() if hasattr(root, "winfo_toplevel") else root
+                override = getattr(top, "_ui_dpi_scale", None)
+                if override is not None:
+                    return max(1.0, min(2.5, round(float(override), 2)))
+            except Exception:
+                pass
         scale = 1.0
         if root is not None:
             try:
@@ -192,9 +202,16 @@ class ThemeManager:
         return max(1.0, min(2.5, round(scale, 2)))
 
     @classmethod
-    def scaled_px(cls, base: int, root=None, *, scale: float | None = None) -> int:
-        s = cls.dpi_scale(root) if scale is None else max(1.0, float(scale))
-        return max(1, int(round(base * s)))
+    def scaled_px(cls, base: int | float, root=None, *, scale: float | None = None) -> int:
+        s = cls.dpi_scale(root) if scale is None else max(1.0, min(2.5, float(scale)))
+        val = float(base)
+        if val == 0:
+            return 0
+        sign = -1 if val < 0 else 1
+        return sign * max(1, int(round(abs(val) * s)))
+
+    def px(self, base: int | float, root=None, *, scale: float | None = None) -> int:
+        return self.scaled_px(base, root=root, scale=scale)
 
     def subscribe(self, cb: Callable[[ThemePalette], None]):
         if cb not in self._listeners:
@@ -217,6 +234,57 @@ class ThemeManager:
                 cb(self.palette)
             except Exception:
                 pass
+
+
+def px(base: int | float, root=None, *, scale: float | None = None) -> int:
+    """Canonical DPI-aware pixel helper shared across all PC UI views and dialogs."""
+    return ThemeManager.scaled_px(base, root=root, scale=scale)
+
+
+def sync_tk_scaling(root, *, dpi: int | None = None) -> float:
+    """Synchronizes Tk's internal `tk scaling` factor (`dpi / 72.0`) with the active monitor DPI."""
+    resolved_dpi = int(dpi) if dpi and int(dpi) > 0 else 0
+    if resolved_dpi <= 0 and root is not None:
+        try:
+            import ctypes
+            import sys
+
+            if sys.platform == "win32":
+                hwnd = 0
+                try:
+                    hwnd = int(root.winfo_id())
+                except Exception:
+                    hwnd = 0
+                if hwnd:
+                    try:
+                        resolved_dpi = int(ctypes.windll.user32.GetDpiForWindow(hwnd))
+                    except Exception:
+                        resolved_dpi = 0
+                if resolved_dpi <= 0:
+                    resolved_dpi = int(ctypes.windll.user32.GetDpiForSystem())
+        except Exception:
+            resolved_dpi = 0
+    if resolved_dpi <= 0 and root is not None:
+        try:
+            px_per_in = float(root.winfo_fpixels("1i"))
+            if px_per_in > 0:
+                resolved_dpi = int(round(px_per_in))
+        except Exception:
+            resolved_dpi = 0
+    if resolved_dpi <= 0:
+        resolved_dpi = 96
+
+    scale = max(1.0, min(2.5, round(resolved_dpi / 96.0, 2)))
+    if root is not None:
+        try:
+            root._ui_dpi_scale = scale
+        except Exception:
+            pass
+        try:
+            root.tk.call("tk", "scaling", float(resolved_dpi) / 72.0)
+        except Exception:
+            pass
+    return scale
 
 
 theme_mgr = ThemeManager()

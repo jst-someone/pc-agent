@@ -38,7 +38,8 @@ from ui.components import (
     SectionHeader,
     ToggleSwitch,
 )
-from ui.theme import ACCENT_PRESETS, SPACE_MD, SPACE_SM, theme_mgr
+from ui.theme import ACCENT_PRESETS, SPACE_MD, SPACE_SM, px, theme_mgr
+from ui.threading_utils import run_bg
 
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -527,7 +528,7 @@ class SettingsPage:
         wrap = max(180, w - 72)
         for lbl in (self._rel_sub_lbl, self._sec_sub_lbl, self._abt_lbl1, self._abt_lbl2, self.dev_summary_lbl):
             lbl.configure(wraplength=wrap)
-        narrow = w < 580
+        narrow = w < px(660, self.parent)
         if narrow == self._narrow:
             return
         self._narrow = narrow
@@ -616,15 +617,12 @@ class SettingsPage:
         self.on_toast("Relay disabled", "muted")
 
     def _on_toggle_startup(self, want: bool):
-        def _worker():
-            ok = _set_startup_task(want)
-            try:
-                if self.parent.winfo_exists():
-                    self.parent.after(0, lambda: self._finish_startup(ok, want))
-            except Exception:
-                pass
-
-        threading.Thread(target=_worker, daemon=True).start()
+        run_bg(
+            self.parent,
+            lambda: _set_startup_task(want),
+            on_done=lambda ok: self._finish_startup(bool(ok), want),
+            name="toggle-startup-task",
+        )
 
     def _finish_startup(self, ok: bool, want: bool):
         if ok:
@@ -721,12 +719,9 @@ class SettingsPage:
         self.sw_hosting.set(bool(self.ctrl.get_hosting_enabled()))
         self.sw_awake.set(bool(self.ctrl.get_keep_awake()))
         self.sw_classic.set(bool(self.ctrl.get_classic_menu()))
-        def _load_startup():
-            val = _query_startup_task()
-            try:
-                if self.parent.winfo_exists():
-                    self.parent.after(0, lambda v=val: self.sw_startup.set(v) if self.sw_startup.winfo_exists() else None)
-            except Exception:
-                pass
-
-        threading.Thread(target=_load_startup, daemon=True).start()
+        run_bg(
+            self.parent,
+            _query_startup_task,
+            on_done=lambda val: self.sw_startup.set(bool(val)) if self.sw_startup.winfo_exists() else None,
+            name="load-startup-task",
+        )

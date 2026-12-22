@@ -40,18 +40,26 @@ class AssistantSettings:
     wake_enabled: bool = False
     language: str = "auto"
     wake_phrase: str = DEFAULT_WAKE_PHRASE
-    wake_engine: str = "sapi"
+    wake_engine: str = "openwakeword"  # Single supported runtime engine: bundled hey_onyx v3 ONNX
     wake_sensitivity: float = 0.5
+    wake_threshold: float = 0.6  # v3 operating point: th0.6 k3, 0 FA/10min TV soak, 5/5 detection
+    wake_consecutive_frames: int = 3
+    wake_profile: str = "strict"  # strict | legacy | commands (see assistant/voice/wake_tuning.py)
+    wake_voiceprint_mode: str = ""  # "" = preset default (strict: off) | off | veto | bypass
     input_device: str = ""
     hotkey: str = "ctrl+space"
     speak_replies: str = "voice_only"
+    follow_up_window_s: float = 8.0
     tts_engine: str = "kokoro"
     tts_voice: str = "af_heart"
     tts_hindi_voice: str = "hf_alpha"
     tts_speed: float = 1.0
     tts_python: str = ""
     default_mode: str = "dry-run"
+    cursor_speed: float = 1.0  # 0.25 (slow) .. 3.0 (fast) for assistant cursor glide
     confirm_countdown_s: int = 30
+    max_task_steps: int = 25
+    max_task_duration_s: float = 300.0
     allow_terminal_tool: bool = False
     master_switch_default_minutes: int = 60
 
@@ -63,6 +71,7 @@ class GeminiSettings:
     decider_model: str = ""
     stt_model: str = ""
     live_model: str = ""
+    use_live: bool = False  # Phase 11.3: stays OFF unless spike passes acceptance
     use_decider_model: bool = False
     max_frame_px: int = 1280
     jpeg_quality: int = 60
@@ -202,11 +211,16 @@ def config_from_dict(raw: dict[str, Any]) -> AssistantConfig:
         wake_enabled=_as_bool(a_raw.get("wake_enabled", False), False),
         language=lang,
         wake_phrase=str(a_raw.get("wake_phrase", DEFAULT_WAKE_PHRASE)).strip() or DEFAULT_WAKE_PHRASE,
-        wake_engine=str(a_raw.get("wake_engine", "sapi")).strip() or "sapi",
+        wake_engine=str(a_raw.get("wake_engine", "openwakeword")).strip() or "openwakeword",
+        wake_threshold=_clamp_float(a_raw.get("wake_threshold", 0.6), 0.6, 0.05, 0.99),
+        wake_consecutive_frames=_clamp_int(a_raw.get("wake_consecutive_frames", 3), 3, 1, 10),
         wake_sensitivity=_clamp_float(a_raw.get("wake_sensitivity", 0.5), 0.5, 0.05, 0.99),
+        wake_profile=(str(a_raw.get("wake_profile", "strict")).strip().lower() if str(a_raw.get("wake_profile", "strict")).strip().lower() in ("strict", "legacy", "commands") else "strict"),
+        wake_voiceprint_mode=(str(a_raw.get("wake_voiceprint_mode", "")).strip().lower() if str(a_raw.get("wake_voiceprint_mode", "")).strip().lower() in ("off", "veto", "bypass") else ""),
         input_device=str(a_raw.get("input_device", "")).strip(),
         hotkey=str(a_raw.get("hotkey", "ctrl+space")).strip() or "ctrl+space",
         speak_replies=speak,
+        follow_up_window_s=max(0.0, float(a_raw.get("follow_up_window_s", 8.0))),
         tts_engine=tts_engine,
         tts_voice=str(a_raw.get("tts_voice", "af_heart")).strip() or "af_heart",
         tts_hindi_voice=str(a_raw.get("tts_hindi_voice", "hf_alpha")).strip() or "hf_alpha",

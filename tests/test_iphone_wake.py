@@ -23,6 +23,7 @@ from assistant.voice import (
     VoicePipeline,
     VoicePrintStore,
     WindowsSpeechWakeEngine,
+    WakeTuning,
     extract_log_mel_features,
     make_pcm16_silence,
     make_pcm16_speech_like,
@@ -126,6 +127,7 @@ class IphoneWakeTests(unittest.TestCase):
                 cooldown_s=1.0,
                 clock=lambda: fake_clock[0],
                 voiceprint_store=store,
+                tuning=WakeTuning.legacy(),  # voiceprint-bypass behaviour is the legacy preset; strict never bypasses SAPI
             )
             hits: list[float] = []
             eng.start(hits.append)

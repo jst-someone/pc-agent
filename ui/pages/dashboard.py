@@ -355,6 +355,9 @@ class DashboardPage:
             )
             StatusBadge(row, kind or "event", tone=tone, size=8).pack(side="left", padx=(0, SPACE_SM))
             tk.Label(
+                row, text=str(item.get("ts", "")), bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8)
+            ).pack(side="right", padx=(SPACE_SM, 0))
+            det_lbl = tk.Label(
                 row,
                 text=str(item.get("detail", "")),
                 bg=p.CARD,
@@ -363,7 +366,5 @@ class DashboardPage:
                 anchor="w",
                 justify="left",
                 wraplength=self._act_wrap_w,
-            ).pack(side="left", fill="x", expand=True)
-            tk.Label(
-                row, text=str(item.get("ts", "")), bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8)
-            ).pack(side="right", padx=(SPACE_SM, 0))
+            )
+            det_lbl.pack(side="left", fill="x", expand=True)

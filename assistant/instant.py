@@ -31,6 +31,57 @@ STOP_PHRASES = frozenset({
     "रोक दो",
 })
 
+END_SESSION_PHRASES = frozenset({
+    "that's all",
+    "thats all",
+    "nothing else",
+    "never mind",
+    "nevermind",
+    "all done",
+    "no thanks",
+    "no thank you",
+    "bas",
+    "bas itna hi",
+    "kuch nahi",
+    "ho gaya",
+    "rehne do",
+    "bas thank you",
+    "बस",
+    "बस इतना ही",
+    "कुछ नहीं",
+    "हो गया",
+    "रहने दो",
+})
+
+_STEERING_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"actually|instead|no\s+wait|wait\s+no|wait|sorry|"
+    r"change\s+(?:it|that)\s+to|make\s+it|i\s+meant|"
+    r"nahi|nahin|ruko|ruk|isse\s+nahi|iske\s+badle|balki|asal\s+mein|galat|"
+    r"नहीं|रुको|बल्कि|इसके\s+बदले|असल\s+में"
+    r")[\s,:-]+",
+    re.IGNORECASE,
+)
+
+
+def is_end_session_phrase(text: str) -> bool:
+    """True if utterance closes the active follow-up listening window (English + Hindi/Hinglish)."""
+    norm = re.sub(r"[.!?,।]+", " ", (text or "").strip().lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+    return norm in END_SESSION_PHRASES
+
+
+def is_steering_phrase(text: str) -> bool:
+    """True if utterance looks like a live correction/steering instruction (English + Hindi/Hinglish)."""
+    raw = (text or "").strip()
+    if not raw or is_stop_phrase(raw) or is_end_session_phrase(raw):
+        return False
+    return _STEERING_PREFIX_RE.match(raw) is not None
+
+
+def format_user_correction(text: str) -> str:
+    return f"User correction: {(text or '').strip()}"
+
 _KNOWN_FOLDER_TARGETS = frozenset({
     "downloads",
     "documents",
@@ -390,6 +441,27 @@ def match_instant(
         return InstantMatch("tab", ["press ctrl+t"], "New tab")
     if low in ("undo", "undo that", "undo karo"):
         return InstantMatch("undo", ["press ctrl+z"], "Undo")
+    # Phase 11.2 expanded instant grammar (EN / HI / Hinglish, zero LLM calls)
+    if low in ("redo", "redo that", "redo karo"):
+        return InstantMatch("redo", ["press ctrl+y"], "Redo")
+    if low in ("copy", "copy that", "copy karo", "कॉपी करो"):
+        return InstantMatch("copy", ["press ctrl+c"], "Copy")
+    if low in ("paste", "paste it", "paste karo", "पेस्ट करो"):
+        return InstantMatch("paste", ["press ctrl+v"], "Paste")
+    if low in ("cut", "cut that", "cut karo"):
+        return InstantMatch("cut", ["press ctrl+x"], "Cut")
+    if low in ("select all", "sab select karo", "select all karo"):
+        return InstantMatch("select_all", ["press ctrl+a"], "Select all")
+    if low in ("save", "save file", "save karo", "सेव करो"):
+        return InstantMatch("save", ["press ctrl+s"], "Save")
+    if low in ("find", "search page", "find karo", "dhundo"):
+        return InstantMatch("find", ["press ctrl+f"], "Find")
+    if low in ("close tab", "tab band karo", "close this tab"):
+        return InstantMatch("tab", ["press ctrl+w"], "Close tab")
+    if low in ("switch window", "next window", "window badlo", "doosri window"):
+        return InstantMatch("window", ["press alt+tab"], "Switch window")
+    if low in ("fullscreen", "full screen", "full screen karo", "bada screen"):
+        return InstantMatch("fullscreen", ["press f11"], "Toggle fullscreen")
 
     if low in ("again", "repeat", "do it again", "repeat that", "a little more", "little more", "thoda aur", "dobara", "ek baar aur"):
         if not last_lines:

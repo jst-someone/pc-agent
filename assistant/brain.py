@@ -24,6 +24,20 @@ from assistant.tools import ToolContext, ToolRegistry, ToolResult
 MAX_TASK_STEPS = 25
 MAX_TASK_DURATION_S = 300.0
 MAX_TASK_FRAMES = 30
+MAX_TASK_STEPS_CEILING = 50
+MAX_TASK_DURATION_S_CEILING = 600.0
+
+
+def resolve_task_limits(
+    max_steps: int | None = None,
+    max_duration_s: float | None = None,
+) -> tuple[int, float]:
+    """Clamps configurable task limits safely inside hard ceilings (Phase 11.4)."""
+    steps = MAX_TASK_STEPS if max_steps is None else int(max_steps)
+    dur = MAX_TASK_DURATION_S if max_duration_s is None else float(max_duration_s)
+    steps = max(1, min(MAX_TASK_STEPS_CEILING, steps))
+    dur = max(10.0, min(MAX_TASK_DURATION_S_CEILING, dur))
+    return steps, dur
 CONTEXT_MAX_TASKS = 6
 CONTEXT_TTL_S = 1800.0
 
@@ -48,17 +62,34 @@ class ContextEntry:
     user_text: str
     target_device: str
     summary: str
+    task_id: str | None = None
 
 
 class ContextMemory:
-    """Keeps the last 6 tasks for 30 minutes so follow-ups work across turns."""
+    """Keeps the last 6 tasks for 30 minutes and tracks the active task ID for unified follow-ups/steering."""
 
     def __init__(self, *, max_items: int = CONTEXT_MAX_TASKS, ttl_s: float = CONTEXT_TTL_S) -> None:
         self.max_items = max_items
         self.ttl_s = ttl_s
         self._items: deque[ContextEntry] = deque(maxlen=max_items)
+        self.active_task_id: str | None = None
 
-    def add(self, *, user_text: str, target_device: str, summary: str, now: float | None = None) -> None:
+    def set_active_task(self, task_id: str | None) -> None:
+        self.active_task_id = task_id or None
+
+    def clear_active_task(self, task_id: str | None = None) -> None:
+        if task_id is None or self.active_task_id == task_id:
+            self.active_task_id = None
+
+    def add(
+        self,
+        *,
+        user_text: str,
+        target_device: str,
+        summary: str,
+        task_id: str | None = None,
+        now: float | None = None,
+    ) -> None:
         ts = time.monotonic() if now is None else float(now)
         self._items.append(
             ContextEntry(
@@ -66,6 +97,7 @@ class ContextMemory:
                 user_text=user_text[:240],
                 target_device=target_device,
                 summary=redact_otp(summary[:320]),
+                task_id=task_id,
             )
         )
 
@@ -107,8 +139,9 @@ class DailyBudgetTracker:
             self.total_tokens = 0
 
     def can_spend(self) -> bool:
+        # No artificial local request/token cap; real provider quotas (HTTP 429) are handled cleanly.
         self._roll_day_if_needed()
-        return self.requests < self.daily_request_budget
+        return True
 
     def record(self, usage: dict[str, int] | None = None) -> None:
         self._roll_day_if_needed()
@@ -416,13 +449,14 @@ class AssistantBrain:
                 "message": f"Guide mode: explained '{name}' without executing it.",
             }, False, ""
 
-        # Dry-run checks: R0 read-only executes normally; R1+ reports would-do
+        # Dry-run checks: R0 read-only executes normally; R1+ reports plain would-do wording (no raw JSON)
         if tool_ctx.dry_run and spec.risk != "R0":
+            friendly = name.replace("_", " ").strip()
             return {
                 "ok": True,
                 "dry_run": True,
                 "would_do": name,
-                "message": f"Dry-run: would run {name} with {args}",
+                "message": f"Dry-run: would {friendly} (no action performed).",
             }, False, ""
 
         if verdict.decision == "confirm":
@@ -789,13 +823,15 @@ class AssistantBrain:
         phone_link: Any = None,
         android_dispatcher: Any = None,
         tools_only: bool = False,
+        correction_of: str | None = None,
+        completed_steps: list[str] | None = None,
         on_update: Callable[[str, list[str], str], Awaitable[None]] | None = None,
         on_say: Callable[[str], Awaitable[None]] | None = None,
         request_confirm: Callable[[str, str, str], Awaitable[bool]] | None = None,
         ask_user_cb: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> TaskOutcome:
         start_mono = time.monotonic()
-        steps: list[str] = []
+        steps: list[str] = list(completed_steps) if completed_steps else []
         typing_buffer = SplitTypingBuffer()
         denials_ref = [0]
         repeat_tracker: dict[str, Any] = {"sig": "", "count": 0}
@@ -838,6 +874,24 @@ class AssistantBrain:
             allow_terminal_setting=allow_terminal_setting,
             dry_run=(mode == "dry-run"),
         )
+
+        # Tier 0: Exact local system info (CPU / RAM / battery) — zero Gemini tokens, < 200 ms
+        if target_node.platform == "windows" and not correction_of:
+            from assistant.local_info import collect_local_info_summary, is_local_info_query
+
+            if is_local_info_query(text):
+                first_action_ts = time.time()
+                summary = collect_local_info_summary(text)
+                await _emit_say(summary)
+                await _emit_update("done", f"Local metrics: {summary}", summary)
+                return TaskOutcome(
+                    task_id=task_id,
+                    state="done",
+                    summary=summary,
+                    steps=steps,
+                    tier_used="tier0",
+                    first_action_ts=first_action_ts,
+                )
 
         # Tier 1: Instant grammar (zero model calls)
         if not tools_only:
@@ -895,7 +949,18 @@ class AssistantBrain:
             tools_only=tools_only,
         )
         mem_block = self.memory.format_prompt_block()
-        initial_text = f"{mem_block}\n\nUser request: {text}" if mem_block else text
+        parts: list[str] = []
+        if mem_block:
+            parts.append(mem_block)
+        if correction_of and completed_steps:
+            kept_txt = "\n".join(f"- {s}" for s in completed_steps[-10:])
+            parts.append(f"Completed steps already performed (keep them, re-plan from current state):\n{kept_txt}")
+        if correction_of:
+            corr_line = text if text.lower().startswith("user correction:") else f"User correction: {text}"
+            parts.append(corr_line)
+        else:
+            parts.append(f"User request: {text}" if mem_block else text)
+        initial_text = "\n\n".join(parts)
         messages: list[dict[str, Any]] = [{"role": "user", "text": initial_text}]
 
         decls = self.tools.list_for_gemini(

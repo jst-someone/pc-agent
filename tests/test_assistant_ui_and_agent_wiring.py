@@ -148,11 +148,10 @@ class AssistantUIAndTrayTests(unittest.TestCase):
             page.refresh()
             self.assertIn("ON", page.switch_pill.cget("text"))
 
-            # Prompt submit & stop
+            # Prompt submit & stop (UI runs live in drive mode directly)
             page.prompt_var.set("What is my laptop battery?")
-            page.mode_var.set("background")
             page._submit_prompt()
-            self.assertEqual(ctrl.submitted[-1], ("What is my laptop battery?", "pc", "background", "private"))
+            self.assertEqual(ctrl.submitted[-1], ("What is my laptop battery?", "pc", "drive", "private"))
             page._stop_all()
             self.assertEqual(ctrl.stops, 1)
 

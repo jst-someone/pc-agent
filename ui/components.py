@@ -8,7 +8,29 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
-from ui.theme import SPACE_MD, SPACE_SM, SPACE_XS, theme_mgr
+from ui.theme import SPACE_MD, SPACE_SM, SPACE_XS, px, theme_mgr
+from ui.window_manager import auto_size_dialog
+
+
+def bind_responsive_wrap(label, container=None, *, margin_px: int = 32, min_wrap: int = 140) -> None:
+    """Keeps a Tkinter Label's wraplength synced to its container width scaled by DPI."""
+    host = container if container is not None else (label.master if getattr(label, "master", None) is not None else label)
+
+    def _update(ev=None):
+        try:
+            if not label.winfo_exists():
+                return
+            w = int(getattr(ev, "width", 0) or host.winfo_width() or 0)
+            if w > 1:
+                label.configure(wraplength=max(px(min_wrap, label), w - px(margin_px, label)))
+        except Exception:
+            pass
+
+    try:
+        host.bind("<Configure>", _update, add="+")
+    except Exception:
+        pass
+    _update()
 
 
 def _pal():
@@ -231,35 +253,62 @@ class SectionHeader(tk.Frame):
         p = _pal()
         use_bg = bg or p.SURFACE
         super().__init__(parent, bg=use_bg)
+        self.actions = tk.Frame(self, bg=use_bg)
+        self.actions.pack(side="right", padx=(px(8, self), 0))
         left = tk.Frame(self, bg=use_bg)
         left.pack(side="left", fill="x", expand=True)
         self.title_lbl = tk.Label(
-            left, text=title, bg=use_bg, fg=p.FG, font=theme_mgr.font(size, bold=True), anchor="w"
+            left, text=title, bg=use_bg, fg=p.FG, font=theme_mgr.font(size, bold=True), anchor="w", justify="left"
         )
-        self.title_lbl.pack(anchor="w")
+        self.title_lbl.pack(fill="x", anchor="w")
+        bind_responsive_wrap(self.title_lbl, left, margin_px=8, min_wrap=140)
         self.sub_lbl = None
         if subtitle:
             self.sub_lbl = tk.Label(
-                left, text=subtitle, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(9), anchor="w"
+                left, text=subtitle, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(9), anchor="w", justify="left"
             )
-            self.sub_lbl.pack(anchor="w", pady=(2, 0))
-        self.actions = tk.Frame(self, bg=use_bg)
-        self.actions.pack(side="right")
+            self.sub_lbl.pack(fill="x", anchor="w", pady=(2, 0))
+            bind_responsive_wrap(self.sub_lbl, left, margin_px=8, min_wrap=140)
+
+
+TONE_GLYPHS: dict[str, str] = {
+    "good": "●",
+    "warn": "▲",
+    "bad": "✕",
+    "info": "◆",
+    "neutral": "○",
+    "muted": "○",
+}
+
+
+def tone_glyph(tone: str) -> str:
+    return TONE_GLYPHS.get((tone or "").lower(), "•")
 
 
 class StatusBadge(tk.Label):
     """Semantic status pill (good / warn / bad / info / neutral)."""
 
-    def __init__(self, parent, text: str = "", tone: str = "neutral", size: int = 9, **kw):
+    def __init__(
+        self,
+        parent,
+        text: str = "",
+        tone: str = "neutral",
+        size: int = 9,
+        prefix_glyph: bool = False,
+        **kw,
+    ):
+        self._tone = tone
+        self._prefix_glyph = bool(prefix_glyph)
         bg, fg = self._colors(tone)
+        display = f"{tone_glyph(tone)} {text}".strip() if (self._prefix_glyph and text) else text
         super().__init__(
             parent,
-            text=text,
+            text=display,
             bg=bg,
             fg=fg,
             font=theme_mgr.font(size, bold=True),
-            padx=10,
-            pady=4,
+            padx=theme_mgr.px(10),
+            pady=theme_mgr.px(4),
             **kw,
         )
 
@@ -269,15 +318,19 @@ class StatusBadge(tk.Label):
         mapping = {
             "good": (p.GOOD_BG, p.GOOD),
             "warn": (p.WARN_BG, p.WARN),
-            "bad": (p.BAD_BG, p.BAD if not p.is_dark else "#FCA5A5"),
+            "bad": (p.BAD_BG, p.BAD_FG if p.is_dark else p.BAD),
             "info": (p.PRIMARY, p.PRIMARY_FG),
             "neutral": (p.SURFACE_ALT, p.MUTED),
         }
         return mapping.get(tone, mapping["neutral"])
 
-    def set_status(self, text: str, tone: str = "neutral"):
+    def set_status(self, text: str, tone: str = "neutral", prefix_glyph: bool | None = None):
+        self._tone = tone
+        if prefix_glyph is not None:
+            self._prefix_glyph = bool(prefix_glyph)
         bg, fg = self._colors(tone)
-        self.configure(text=text, bg=bg, fg=fg)
+        display = f"{tone_glyph(tone)} {text}".strip() if (self._prefix_glyph and text) else text
+        self.configure(text=display, bg=bg, fg=fg)
 
 
 def FluentButton(
@@ -297,7 +350,7 @@ def FluentButton(
     styles = {
         "primary": (p.PRIMARY, p.PRIMARY_FG, p.PRIMARY_HOVER, p.PRIMARY),
         "secondary": (p.CARD_HOVER if not p.is_dark else p.CARD, p.FG, p.CARD_HOVER, p.BORDER_STRONG),
-        "danger": (p.BAD_BG, p.BAD_FG, "#991B1B" if p.is_dark else "#FECACA", p.BAD),
+        "danger": (p.BAD_BG, p.BAD_FG, "#7F1D1D" if p.is_dark else "#FECACA", p.BAD),
         "good": (p.GOOD_BG, p.GOOD, p.GOOD_BG, p.GOOD),
         "ghost": (p.SURFACE, p.MUTED, p.CARD, p.SURFACE),
     }
@@ -313,7 +366,7 @@ def FluentButton(
         disabledforeground=p.SUBTLE,
         relief="flat",
         bd=0,
-        highlightthickness=1,
+        highlightthickness=2,
         highlightbackground=base_border,
         highlightcolor=p.ACCENT,
         padx=theme_mgr.pad(padx),
@@ -348,9 +401,10 @@ def FluentButton(
     btn.set_variant = _set_variant  # type: ignore[attr-defined]
     btn.bind("<Enter>", lambda _e: btn.configure(bg=btn._hover_bg) if str(btn.cget("state")) != "disabled" else None, add="+")
     btn.bind("<Leave>", lambda _e: btn.configure(bg=btn._base_bg), add="+")
-    btn.bind("<FocusIn>", lambda _e: btn.configure(highlightbackground=p.ACCENT), add="+")
+    btn.bind("<FocusIn>", lambda _e: btn.configure(highlightbackground=_pal().ACCENT), add="+")
     btn.bind("<FocusOut>", lambda _e: btn.configure(highlightbackground=btn._base_border), add="+")
     btn.bind("<Return>", lambda _e: btn.invoke() if str(btn.cget("state")) != "disabled" else None, add="+")
+    btn.bind("<space>", lambda _e: (btn.invoke(), "break")[1] if str(btn.cget("state")) != "disabled" else "break", add="+")
     if tooltip:
         Tooltip(btn, tooltip)
     return btn
@@ -401,13 +455,25 @@ class ToggleSwitch(tk.Frame):
             self.sub_lbl.pack(anchor="w", fill="x", pady=(1, 0))
 
         self.canvas = tk.Canvas(
-            self, width=44, height=24, bg=use_bg, highlightthickness=0, cursor="hand2", takefocus=True
+            self,
+            width=44,
+            height=24,
+            bg=use_bg,
+            highlightthickness=2,
+            highlightbackground=use_bg,
+            highlightcolor=p.ACCENT,
+            cursor="hand2",
+            takefocus=True,
         )
         self.canvas.pack(side="right", padx=(SPACE_SM, 0))
         self.canvas.bind("<Button-1>", self._toggle)
         self.canvas.bind("<space>", self._toggle)
         self.canvas.bind("<Return>", self._toggle)
+        self.canvas.bind("<FocusIn>", lambda _e: self.canvas.configure(highlightbackground=_pal().ACCENT))
+        self.canvas.bind("<FocusOut>", lambda _e: self.canvas.configure(highlightbackground=use_bg))
         self.label_lbl.bind("<Button-1>", self._toggle)
+        if self.sub_lbl is not None:
+            self.sub_lbl.bind("<Button-1>", self._toggle)
         txt_col.bind("<Configure>", self._sync_wrap, add="+")
         self._draw()
 
@@ -563,9 +629,9 @@ class EmptyState(tk.Frame):
         tk.Label(self, text=icon, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(24)).pack()
         tk.Label(self, text=title, bg=use_bg, fg=p.FG, font=theme_mgr.font(11, bold=True)).pack(pady=(SPACE_SM, 2))
         if subtitle:
-            sub_lbl = tk.Label(self, text=subtitle, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(9), wraplength=380, justify="center")
+            sub_lbl = tk.Label(self, text=subtitle, bg=use_bg, fg=p.MUTED, font=theme_mgr.font(9), wraplength=px(380, self), justify="center")
             sub_lbl.pack(fill="x")
-            self.bind("<Configure>", lambda e: sub_lbl.configure(wraplength=max(200, int(e.width) - 32)), add="+")
+            bind_responsive_wrap(sub_lbl, self, margin_px=32, min_wrap=180)
         if action_text and action_cmd is not None:
             PrimaryButton(self, action_text, action_cmd, padx=16, pady=6).pack(pady=(SPACE_MD, 0))
 
@@ -606,19 +672,21 @@ class ConfirmDialog:
         dlg.minsize(340, 150)
         dlg.resizable(True, True)
 
-        box = ModernCard(dlg, bg=p.SURFACE, border=p.BORDER_STRONG, padx=20, pady=18)
-        box.pack(fill="both", expand=True, padx=14, pady=14)
+        box = ModernCard(dlg, bg=p.SURFACE, border=p.BORDER_STRONG, padx=px(20, dlg), pady=px(18, dlg))
+        box.pack(fill="both", expand=True, padx=px(14, dlg), pady=px(14, dlg))
         tk.Label(box, text=title, bg=p.SURFACE, fg=p.FG, font=theme_mgr.font(13, bold=True), anchor="w").pack(fill="x")
-        tk.Label(
+        msg_lbl = tk.Label(
             box,
             text=message,
             bg=p.SURFACE,
             fg=p.MUTED,
             font=theme_mgr.font(10),
-            wraplength=360,
+            wraplength=px(360, dlg),
             justify="left",
             anchor="w",
-        ).pack(fill="x", pady=(SPACE_SM, SPACE_MD))
+        )
+        msg_lbl.pack(fill="x", pady=(px(SPACE_SM, dlg), px(SPACE_MD, dlg)))
+        bind_responsive_wrap(msg_lbl, box, margin_px=40, min_wrap=180)
 
         btns = tk.Frame(box, bg=p.SURFACE)
         btns.pack(fill="x")
@@ -637,18 +705,9 @@ class ConfirmDialog:
             PrimaryButton(btns, confirm_text, _accept, padx=16, pady=7).pack(side="right", padx=(SPACE_SM, 0))
         SecondaryButton(btns, cancel_text, _cancel, padx=14, pady=7).pack(side="right")
 
-        dlg.bind("<Escape>", lambda _e: _cancel())
         dlg.bind("<Return>", lambda _e: _accept())
-        dlg.update_idletasks()
-        w = max(360, dlg.winfo_reqwidth())
-        h = max(160, dlg.winfo_reqheight())
-        try:
-            px = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
-            py = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
-        except Exception:
-            px = max(0, (dlg.winfo_screenwidth() - w) // 2)
-            py = max(0, (dlg.winfo_screenheight() - h) // 2)
-        dlg.geometry(f"{w}x{h}+{max(0, px)}+{max(0, py)}")
+        dlg.protocol("WM_DELETE_WINDOW", _cancel)
+        auto_size_dialog(dlg, parent, min_w=360, min_h=160, resizable=True, bind_esc=True, on_cancel=_cancel)
         dlg.wait_window()
         return res["ok"]
 
@@ -833,14 +892,21 @@ class DeviceCard(ModernCard):
         info = tk.Frame(top, bg=p.CARD)
         head_line = tk.Frame(info, bg=p.CARD)
         head_line.pack(fill="x")
-        tk.Label(head_line, text=f"▤  {dname}", bg=p.CARD, fg=p.FG, font=theme_mgr.font(11, bold=True)).pack(side="left")
-        StatusBadge(head_line, preset, tone="info", size=8).pack(side="left", padx=(SPACE_SM, 0))
+        name_lbl = tk.Label(head_line, text=f"▤  {dname}", bg=p.CARD, fg=p.FG, font=theme_mgr.font(11, bold=True), anchor="w", justify="left")
+        name_lbl.pack(fill="x", anchor="w")
+        bind_responsive_wrap(name_lbl, head_line, margin_px=8, min_wrap=140)
+
+        badge_line = tk.Frame(info, bg=p.CARD)
+        badge_line.pack(fill="x", pady=(px(4, self), 0))
+        StatusBadge(badge_line, preset, tone="info", size=8).pack(side="left")
         if exp_label.lower() == "never":
-            StatusBadge(head_line, "Token Expiry: Never", tone="warn", size=8).pack(side="left", padx=(6, 0))
+            StatusBadge(badge_line, "Token Expiry: Never", tone="warn", size=8).pack(side="left", padx=(px(6, self), 0))
 
         model_part = f"{model_sub}  •  " if model_sub else ""
         meta = f"{model_part}ID: {did}  •  Last seen: {device.get('last_seen') or device.get('paired_at') or '-'}  •  Expiry: {exp_label}"
-        tk.Label(info, text=meta, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="w").pack(fill="x", pady=(3, 0))
+        meta_lbl = tk.Label(info, text=meta, bg=p.CARD, fg=p.MUTED, font=theme_mgr.font(8), anchor="w", justify="left")
+        meta_lbl.pack(fill="x", pady=(px(4, self), 0))
+        bind_responsive_wrap(meta_lbl, info, margin_px=8, min_wrap=140)
 
         btns = tk.Frame(top, bg=p.CARD)
         if narrow:

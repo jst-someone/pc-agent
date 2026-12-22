@@ -107,7 +107,7 @@ class WakePhraseAndHarnessTests(unittest.TestCase):
         fake_oww_model.Model = lambda **kw: object()
 
         with mock.patch.dict(sys.modules, {"openwakeword": fake_oww, "openwakeword.model": fake_oww_model}):
-            eng = OpenWakeWordEngine(wake_phrase="hey onyx")
+            eng = OpenWakeWordEngine(wake_phrase="hey nova")  # no bundled model; hey onyx v3 is bundled
             with self.assertRaises(WakeModelUnavailableError) as ctx:
                 eng.start(lambda _s: None)
             self.assertIn("push-to-talk", str(ctx.exception).lower())

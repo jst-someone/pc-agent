@@ -13,7 +13,7 @@ from typing import Iterable
 
 @dataclass(frozen=True)
 class OverlayShape:
-    kind: str  # "point" | "circle" | "arrow" | "highlight"
+    kind: str  # "point" | "circle" | "arrow" | "highlight" | "cursor" | "underline" | "text_bubble" | "badge" | "path"
     coords: tuple[int, ...]
     label: str = ""
     color: str = "#38BDF8"
@@ -52,6 +52,23 @@ def _shape_bbox(shape: OverlayShape) -> tuple[int, int, int, int] | None:
     if shape.kind == "highlight" and len(c) >= 4:
         x, y, w, h = c[0], c[1], max(4, c[2]), max(4, c[3])
         return (x, y, x + w, y + h)
+    if shape.kind == "cursor" and len(c) >= 2:
+        x, y = c[0], c[1]
+        return (x - 4, y - 4, x + 20, y + 24)
+    if shape.kind == "underline" and len(c) >= 3:
+        x, y, w = c[0], c[1], max(8, c[2])
+        return (x, y - 4, x + w, y + 6)
+    if shape.kind == "text_bubble" and len(c) >= 2:
+        x, y = c[0], c[1]
+        est_w = max(80, min(320, len(shape.label) * 9 + 20))
+        return (x, y, x + est_w, y + 34)
+    if shape.kind == "badge" and len(c) >= 3:
+        x, y = c[0], c[1]
+        return (x - 16, y - 16, x + 16, y + 16)
+    if shape.kind == "path" and len(c) >= 4:
+        xs = c[0::2]
+        ys = c[1::2]
+        return (min(xs) - 4, min(ys) - 4, max(xs) + 4, max(ys) + 4)
     return None
 
 
@@ -100,6 +117,47 @@ class AssistantOverlayBase(ABC):
     def highlight(self, x: int, y: int, w: int, h: int, label: str = "") -> None:
         """Draws a bounding highlight rectangle."""
 
+    def cursor(self, x: int, y: int, label: str = "") -> None:
+        """Draws the assistant cursor glyph at `(x, y)` (default no-op for legacy subclasses)."""
+
+    def underline(self, x: int, y: int, width: int, label: str = "") -> None:
+        """Draws an underline callout starting at `(x, y)`."""
+
+    def text_bubble(self, x: int, y: int, text: str, color: str = "#38BDF8") -> None:
+        """Draws a floating text bubble callout at `(x, y)`."""
+
+    def badge(self, x: int, y: int, number: int, label: str = "") -> None:
+        """Draws a numbered circular step badge at `(x, y)`."""
+
+    def path(self, points: Iterable[tuple[int, int]], label: str = "") -> None:
+        """Draws a polyline connecting screen coordinates."""
+
+    def move_cursor_smooth(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        speed: float = 1.0,
+        steps: int = 8,
+        sleep_fn=time.sleep,
+    ) -> list[tuple[int, int]]:
+        """Animates the assistant cursor from `(x1, y1)` to `(x2, y2)` before acting."""
+        clamped_speed = max(0.25, min(3.0, float(speed)))
+        total_steps = max(1, int(steps))
+        step_delay = 0.025 / clamped_speed
+        visited: list[tuple[int, int]] = []
+        for i in range(1, total_steps + 1):
+            t = i / total_steps
+            cx = int(round(x1 + (x2 - x1) * t))
+            cy = int(round(y1 + (y2 - y1) * t))
+            self.cursor(cx, cy)
+            visited.append((cx, cy))
+            if i < total_steps and step_delay > 0 and sleep_fn is not None:
+                sleep_fn(step_delay)
+        return visited
+
     @abstractmethod
     def clear(self) -> None:
         """Removes all active overlay annotations."""
@@ -133,6 +191,25 @@ class FakeOverlay(AssistantOverlayBase):
 
     def highlight(self, x: int, y: int, w: int, h: int, label: str = "") -> None:
         self._record(OverlayShape(kind="highlight", coords=(int(x), int(y), max(4, int(w)), max(4, int(h))), label=str(label)))
+
+    def cursor(self, x: int, y: int, label: str = "") -> None:
+        self._record(OverlayShape(kind="cursor", coords=(int(x), int(y)), label=str(label), color="#A855F7"))
+
+    def underline(self, x: int, y: int, width: int, label: str = "") -> None:
+        self._record(OverlayShape(kind="underline", coords=(int(x), int(y), max(8, int(width))), label=str(label), color="#38BDF8"))
+
+    def text_bubble(self, x: int, y: int, text: str, color: str = "#38BDF8") -> None:
+        self._record(OverlayShape(kind="text_bubble", coords=(int(x), int(y)), label=str(text)[:80], color=color))
+
+    def badge(self, x: int, y: int, number: int, label: str = "") -> None:
+        self._record(OverlayShape(kind="badge", coords=(int(x), int(y), int(number)), label=str(label)[:48], color="#F59E0B"))
+
+    def path(self, points: Iterable[tuple[int, int]], label: str = "") -> None:
+        flat: list[int] = []
+        for px, py in points:
+            flat.extend((int(px), int(py)))
+        if len(flat) >= 4:
+            self._record(OverlayShape(kind="path", coords=tuple(flat), label=str(label)[:48], color="#22C55E"))
 
     def clear(self) -> None:
         self.shapes.clear()
@@ -213,6 +290,35 @@ class WindowsOverlay(AssistantOverlayBase):
 
     def highlight(self, x: int, y: int, w: int, h: int, label: str = "") -> None:
         self._push(OverlayShape("highlight", (int(x), int(y), max(6, int(w)), max(6, int(h))), str(label)[:48], "#38BDF8"))
+
+    def cursor(self, x: int, y: int, label: str = "") -> None:
+        shape = OverlayShape("cursor", (int(x), int(y)), str(label)[:32], "#A855F7")
+        if self._is_shape_excluded(shape):
+            return
+        self._ensure_started()
+        now = time.monotonic()
+        with self._lock:
+            # Keep at most one live cursor glyph so animations do not flood shapes
+            self._shapes = [s for s in self._shapes if s.kind != "cursor"] + [shape]
+            self._updated_at = now
+            self._expire_at = now + self.ttl_s
+        self._notify_window(self._WM_REFRESH)
+
+    def underline(self, x: int, y: int, width: int, label: str = "") -> None:
+        self._push(OverlayShape("underline", (int(x), int(y), max(8, int(width))), str(label)[:48], "#38BDF8"))
+
+    def text_bubble(self, x: int, y: int, text: str, color: str = "#38BDF8") -> None:
+        self._push(OverlayShape("text_bubble", (int(x), int(y)), str(text)[:80], color))
+
+    def badge(self, x: int, y: int, number: int, label: str = "") -> None:
+        self._push(OverlayShape("badge", (int(x), int(y), int(number)), str(label)[:48], "#F59E0B"))
+
+    def path(self, points: Iterable[tuple[int, int]], label: str = "") -> None:
+        flat: list[int] = []
+        for px, py in points:
+            flat.extend((int(px), int(py)))
+        if len(flat) >= 4:
+            self._push(OverlayShape("path", tuple(flat), str(label)[:48], "#22C55E"))
 
     def clear_after(self, delay_s: float) -> None:
         if delay_s <= 0:
@@ -391,6 +497,49 @@ class WindowsOverlay(AssistantOverlayBase):
                         gdi32.RoundRect(hdc, rx, ry, rx + rw, ry + rh, 6, 6)
                         if s.label:
                             _draw_label(hdc, rx, max(6, ry - 28), s.label, fg)
+                    elif s.kind == "cursor" and len(c) >= 2:
+                        px, py = c[0] - vx, c[1] - vy
+                        pts = (wintypes.POINT * 4)(
+                            wintypes.POINT(px, py),
+                            wintypes.POINT(px, py + 22),
+                            wintypes.POINT(px + 6, py + 16),
+                            wintypes.POINT(px + 16, py + 15),
+                        )
+                        cur_b = gdi32.CreateSolidBrush(fg)
+                        gdi32.SelectObject(hdc, cur_b)
+                        gdi32.Polygon(hdc, pts, 4)
+                        gdi32.SelectObject(hdc, hollow_brush)
+                        gdi32.DeleteObject(cur_b)
+                        if s.label:
+                            _draw_label(hdc, px + 18, py + 12, s.label, fg)
+                    elif s.kind == "underline" and len(c) >= 3:
+                        px, py, uw = c[0] - vx, c[1] - vy, max(8, c[2])
+                        gdi32.MoveToEx(hdc, px, py, None)
+                        gdi32.LineTo(hdc, px + uw, py)
+                        if s.label:
+                            _draw_label(hdc, px, py + 6, s.label, fg)
+                    elif s.kind == "text_bubble" and len(c) >= 2:
+                        px, py = c[0] - vx, c[1] - vy
+                        _draw_label(hdc, px, py, s.label, fg)
+                    elif s.kind == "badge" and len(c) >= 3:
+                        px, py, num = c[0] - vx, c[1] - vy, c[2]
+                        bdg_b = gdi32.CreateSolidBrush(fg)
+                        gdi32.SelectObject(hdc, bdg_b)
+                        gdi32.Ellipse(hdc, px - 14, py - 14, px + 14, py + 14)
+                        gdi32.SelectObject(hdc, hollow_brush)
+                        gdi32.DeleteObject(bdg_b)
+                        gdi32.SetBkMode(hdc, TRANSPARENT_BK)
+                        gdi32.SetTextColor(hdc, 0x00111111)
+                        txt = str(num)
+                        gdi32.TextOutW(hdc, px - 4 * len(txt), py - 8, txt, len(txt))
+                        if s.label:
+                            _draw_label(hdc, px + 18, py - 12, s.label, fg)
+                    elif s.kind == "path" and len(c) >= 4:
+                        gdi32.MoveToEx(hdc, c[0] - vx, c[1] - vy, None)
+                        for idx in range(2, len(c) - 1, 2):
+                            gdi32.LineTo(hdc, c[idx] - vx, c[idx + 1] - vy)
+                        if s.label:
+                            _draw_label(hdc, c[-2] - vx + 10, c[-1] - vy - 12, s.label, fg)
                     gdi32.SelectObject(hdc, old_b)
                     gdi32.SelectObject(hdc, old_p)
                     gdi32.DeleteObject(pen)

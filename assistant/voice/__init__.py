@@ -30,6 +30,7 @@ from assistant.voice.voiceprint import (
     dtw_cosine_similarity,
     extract_log_mel_features,
 )
+from assistant.voice.wake_tuning import WakeTuning
 from assistant.voice.wake import (
     FakeWakeEngine,
     OpenWakeWordEngine,
@@ -40,6 +41,7 @@ from assistant.voice.wake import (
 )
 
 __all__ = [
+    "WakeTuning",
     "CHUNK_BYTES",
     "CHUNK_SAMPLES",
     "DEFAULT_VOICEPRINT_PATH",

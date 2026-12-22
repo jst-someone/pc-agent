@@ -28,6 +28,7 @@ python -m PyInstaller `
     --add-data "app_logo.png;." `
     --add-data "app_logo.ico;." `
     --add-data "protocol\assistant-protocol.v1.json;protocol" `
+    --add-data "assistant\voice\models\hey_onyx.onnx;assistant\voice\models" `
     --collect-submodules assistant `
     --hidden-import adb_bridge `
     --hidden-import capture `
@@ -62,8 +63,8 @@ python -m PyInstaller `
     --hidden-import pyautogui `
     --hidden-import numpy `
     --hidden-import send2trash `
-    --exclude-module openwakeword `
-    --exclude-module onnxruntime `
+    --collect-all openwakeword `
+    --collect-all onnxruntime `
     --exclude-module scipy `
     --exclude-module sklearn `
     --exclude-module matplotlib `
